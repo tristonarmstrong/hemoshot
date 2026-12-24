@@ -1,0 +1,90 @@
+/// The contract: what the core can ask from the recorder part. Both sides compile only this package.
+namespace part
+
+/// The version of the contract. Change it when `Request` or its words change.
+pub const CONTRACT: str = "1"
+
+/// The exit status of a part that does not know the contract of the core.
+pub const WRONG_CONTRACT: u8 = 3
+
+/// An area that the user selected on a picture of the desktop.
+@derive(Copy, Eq) pub struct Area {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The size of the picture.
+    pub image_w: u32 = 0
+    pub image_h: u32 = 0
+    /// The desktop in the units of the compositor. A width of 0 means that it is not known.
+    pub desktop_x: i32 = 0
+    pub desktop_y: i32 = 0
+    pub desktop_w: u32 = 0
+}
+
+@derive(Eq) pub enum Request {
+    /// Open the recorder. If a recording runs and there is no area, stop that recording.
+    Record { area: Option<Area> }
+    /// "stop", "pause" or "discard" for the recording that runs.
+    Control { word: str }
+    /// Open the video editor. An empty file lets the user choose one.
+    Video { file: str }
+}
+
+/// The arguments for the part program.
+pub fn Request.args(r: Request) -> Vec<str> {
+    let out: Vec<str> = [CONTRACT]
+    match r {
+        .Record { area } => {
+            out.push("record")
+            if area is .Some(a) {
+                for n in [a.x, a.y, a.w, a.h, a.image_w, a.image_h, a.desktop_w] { out.push("$n") }
+                out.push("${a.desktop_x}")
+                out.push("${a.desktop_y}")
+            }
+        }
+        .Control { word } => { out.push("control"); out.push(word.clone()) }
+        .Video { file } => { out.push("video"); out.push(file.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq) pub enum BadRequest { Contract, Words }
+
+priv fn count(text: str) -> u32 fails { BadRequest } {
+    let n = std.num.parse_u64(text) catch { _ => fail .Words }
+    if n > std.u32.MAX.to_u64() { fail .Words }
+    n.to_u32()
+}
+
+priv fn place(text: str) -> i32 fails { BadRequest } {
+    let n = std.num.parse_i64(text) catch { _ => fail .Words }
+    if n < -1_000_000 || n > 1_000_000 { fail .Words }
+    n.to_i32()
+}
+
+/// Reads the arguments that `Request.args` made.
+pub fn parse_request(args: [str]) -> Request fails { BadRequest } {
+    if args.len() == 0 || args[0] != CONTRACT { fail .Contract }
+    if args.len() < 2 { fail .Words }
+    match args[1] {
+        "record" => {
+            if args.len() == 2 { return .Record { area: .None } }
+            if args.len() != 11 { fail .Words }
+            .Record { area: .Some(Area {
+                x: count(args[2])?, y: count(args[3])?, w: count(args[4])?, h: count(args[5])?
+                image_w: count(args[6])?, image_h: count(args[7])?, desktop_w: count(args[8])?
+                desktop_x: place(args[9])?, desktop_y: place(args[10])?
+            }) }
+        }
+        "control" => {
+            if args.len() != 3 { fail .Words }
+            .Control { word: args[2].clone() }
+        }
+        "video" => {
+            if args.len() != 3 { fail .Words }
+            .Video { file: args[2].clone() }
+        }
+        _ => fail .Words
+    }
+}

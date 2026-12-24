@@ -1,0 +1,380 @@
+/// A command to look at the editor without a display. The app does not use it.
+/// Build: `tools/probe editor.probe.main build/editor-probe`
+/// Run: `LD_LIBRARY_PATH=build/lib build/editor-probe shots build` writes `build/editor-*.png`.
+/// `routes` sends real window events and compares the results. `time` measures a drag.
+namespace editor.probe
+
+/// A picture of a desktop with two windows, text lines and a chart.
+pub fn picture(w: u32, h: u32) -> image.Image {
+    let px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    let k = std.f32.max(w.to_f32() / 1600.0, 0.1)
+    let i: u64 = 0
+    for y in 0..h {
+        let uy = (y.to_f32() / k).to_u32()
+        for x in 0..w {
+            let c = color((x.to_f32() / k).to_u32(), uy)
+            px[i] = (c >> 16).to_u8()
+            px[i + 1] = ((c >> 8) & 255).to_u8()
+            px[i + 2] = (c & 255).to_u8()
+            px[i + 3] = 255
+            i += 4
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+priv fn color(x: u32, y: u32) -> u32 {
+    if x >= 90 && x < 1040 && y >= 80 && y < 860 {
+        if y < 120 {
+            if x < 170 && (x - 90) % 24 > 10 && y > 94 && y < 107 { return 0xc8ccd4 }
+            return 0xeceef2
+        }
+        if x < 300 { return if (y - 120) % 34 > 12 && (y - 120) % 34 < 22 && x > 114 && x < 180 + (y / 34 * 37) % 90 { 0x9aa3b2 } else { 0xf4f5f8 } }
+        let row = (y - 120) / 28
+        let at = (y - 120) % 28
+        if row > 0 && row < 24 && row % 7 != 0 && at > 9 && at < 18 && x > 336 && x < 520 + (row * 7919) % 470 {
+            return if row % 7 == 1 { 0x20242e } else { 0xaeb4c0 }
+        }
+        return 0xffffff
+    }
+    if x >= 900 && x < 1500 && y >= 300 && y < 940 {
+        if y < 336 { return 0x2b2f3a }
+        if x > 950 && x < 1450 && y > 420 && y < 860 {
+            let bar = (x - 950) / 62
+            if (x - 950) % 62 > 14 && y > 860 - 90 - (bar * bar * 97) % 320 { return if bar == 5 { 0x4f8cff } else { 0x3d4660 } }
+            if (y - 420) % 88 == 0 { return 0x2c3140 }
+        }
+        return 0x1e222c
+    }
+    ((38 + x * 60 / 1600) << 16) | ((78 + y * 50 / 1000) << 8) | (128 + x * 40 / 1600)
+}
+
+/// The user of the test: a mouse and a keyboard.
+pub struct Hand { pub ed: editor.Editor, priv x: i32 = 0, priv y: i32 = 0, pub mods: u32 = 0 }
+
+pub fn Hand.new(img_w: u32, img_h: u32, w: f32, h: f32) -> Hand needs { ui.WindowHost, paint.Glyphs } {
+    let s = if img_w == 0 { editor.State.empty() } else { editor.State.new(picture(img_w, img_h), "Screenshot 2026-12-23.png") }
+    let hand = Hand { ed: editor.Editor.open_headless(move s, w, h, .Retina2x) }
+    hand.turns(3)
+    hand
+}
+
+pub fn Hand.turns(mut h: Hand, n: u64) needs { ui.WindowHost, paint.Glyphs } { for _ in 0..n { let _ = h.ed.next() } }
+
+fn Hand.post(mut h: Hand, kind: u32, a: i32, b: i32) needs { ui.WindowHost, paint.Glyphs } {
+    let mods = h.mods
+    h.ed.r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(kind, mods, a, b) }
+    h.turns(2)
+}
+
+/// Moves the mouse. The position is in points of the window.
+pub fn Hand.go(mut h: Hand, x: f32, y: f32) needs { ui.WindowHost, paint.Glyphs } {
+    h.x = (x * 16.0).to_i32()
+    h.y = (y * 16.0).to_i32()
+    h.post(ui.engine.EV_MOVE, h.x, h.y)
+}
+
+/// Moves the mouse to a pixel of the image.
+pub fn Hand.over(mut h: Hand, x: f32, y: f32) needs { ui.WindowHost, paint.Glyphs } {
+    let p = h.ed.s.stage.to_canvas(mark.Pt { x, y })
+    h.go(p.x + editor.RAIL_W, p.y + editor.TOP_H + editor.PROPS_H)
+}
+
+pub fn Hand.press(mut h: Hand) needs { ui.WindowHost, paint.Glyphs } { h.post(ui.engine.EV_DOWN, h.x, h.y) }
+pub fn Hand.lift(mut h: Hand) needs { ui.WindowHost, paint.Glyphs } { h.post(ui.engine.EV_UP, h.x, h.y) }
+
+pub fn Hand.click(mut h: Hand, x: f32, y: f32) needs { ui.WindowHost, paint.Glyphs } {
+    h.go(x, y)
+    h.press()
+    h.lift()
+}
+
+/// A drag between two pixels of the image.
+pub fn Hand.drag(mut h: Hand, x0: f32, y0: f32, x1: f32, y1: f32) needs { ui.WindowHost, paint.Glyphs } {
+    h.over(x0, y0)
+    h.press()
+    h.over(x0 + (x1 - x0) * 0.4, y0 + (y1 - y0) * 0.4)
+    h.over(x1, y1)
+    h.lift()
+}
+
+pub fn Hand.key(mut h: Hand, code: i32) needs { ui.WindowHost, paint.Glyphs } { h.post(ui.engine.EV_KEY, code, 0) }
+
+/// A key with Ctrl.
+pub fn Hand.ctrl(mut h: Hand, code: i32) needs { ui.WindowHost, paint.Glyphs } {
+    let old = h.mods
+    h.mods = old | 1
+    h.key(code)
+    h.mods = old
+}
+
+pub fn Hand.say(mut h: Hand, text: str) needs { ui.WindowHost, paint.Glyphs } {
+    for c in text.chars() {
+        if c == '\n' { h.key(ui.engine.HOST_KEY_ENTER) } else if c == ' ' { h.key(32) } else { h.post(ui.engine.EV_TEXT, 0, c.to_i32()) }
+    }
+}
+
+pub fn Hand.shot(mut h: Hand, path: str) -> bool needs { ui.WindowHost, paint.Glyphs } {
+    // The fades must end first.
+    let until = ui.WindowHost.now_ns() + 400_000_000
+    while ui.WindowHost.now_ns() < until { h.turns(1) }
+    let ok = false
+    h.ed.r.with_window(ui.app.MAIN) { mut win => ok = win.screenshot(path) }
+    ok
+}
+
+/// Draws one mark with each tool.
+priv fn tour(mut h: Hand) needs { ui.WindowHost, paint.Glyphs } {
+    h.say("f")
+    h.drag(300.0, 100.0, 1480.0, 930.0)
+    h.say("h")
+    h.drag(340.0, 163.0, 700.0, 163.0)
+    h.say("r")
+    h.drag(960.0, 540.0, 1200.0, 850.0)
+    h.say("c")
+    h.drag(340.0, 330.0, 760.0, 440.0)
+    h.say("b")
+    h.drag(340.0, 480.0, 760.0, 620.0)
+    h.say("a")
+    h.drag(860.0, 240.0, 1230.0, 560.0)
+    h.say("p")
+    h.over(360.0, 720.0)
+    h.press()
+    for i in 0..24u32 { h.over(360.0 + i.to_f32() * 14.0, 720.0 + (i.to_f32() * 0.55).sin() * 30.0) }
+    h.lift()
+    h.say("n")
+    for i in 0..3u32 {
+        h.over(330.0 + i.to_f32() * 70.0, 800.0)
+        h.press()
+        h.lift()
+    }
+    h.say("t")
+    h.over(620.0, 200.0)
+    h.press()
+    h.lift()
+    h.say("Look at this bar")
+    h.key(ui.engine.HOST_KEY_ESCAPE)
+    h.say("v")
+}
+
+/// Saves the window in many states.
+priv fn shots(dir: str) -> str needs { ui.WindowHost, paint.Glyphs } {
+    let bad: u64 = 0
+    for (tag, w, hh) in [("big", 1600.0f32, 1000.0f32), ("small", 900.0, 600.0)] {
+        let h = Hand.new(1600, 1000, w, hh)
+        defer h.ed.close()
+        if !h.shot("$dir/editor-$tag-plain.png") { bad += 1 }
+        tour(mut h)
+        if !h.shot("$dir/editor-$tag-marks.png") { bad += 1 }
+        h.over(1100.0, 540.0)
+        h.press()
+        h.lift()
+        h.go(26.0, 200.0)
+        if !h.shot("$dir/editor-$tag-select.png") { bad += 1 }
+        h.click(w - 300.0, 26.0)
+        h.click(w - 200.0, 200.0)
+        if !h.shot("$dir/editor-$tag-backdrop.png") { bad += 1 }
+        h.click(w - 300.0, 26.0)
+        h.say("t")
+        h.over(620.0, 640.0)
+        h.press()
+        h.lift()
+        h.say("Two lines\nof text")
+        h.mods = 2
+        h.key(ui.engine.HOST_KEY_LEFT)
+        h.key(ui.engine.HOST_KEY_LEFT)
+        h.mods = 0
+        if !h.shot("$dir/editor-$tag-typing.png") { bad += 1 }
+        h.key(ui.engine.HOST_KEY_ESCAPE)
+        h.say("r")
+        h.click(312.0, 70.0)
+        if !h.shot("$dir/editor-$tag-color.png") { bad += 1 }
+        h.key(ui.engine.HOST_KEY_ESCAPE)
+        h.click(w - 215.0, 26.0)
+        if !h.shot("$dir/editor-$tag-menu.png") { bad += 1 }
+        h.key(ui.engine.HOST_KEY_ESCAPE)
+        h.say("x")
+        h.drag(320.0, 90.0, 1200.0, 700.0)
+        if !h.shot("$dir/editor-$tag-crop.png") { bad += 1 }
+        h.key(ui.engine.HOST_KEY_ENTER)
+        h.ctrl(115)
+        let _ = h.ed.s.take_job()
+        let _ = h.ed.s.take_job()
+        if !h.shot("$dir/editor-$tag-cropped.png") { bad += 1 }
+        h.ed.s.done(.Done("Saved to Pictures"))
+        h.ctrl(49)
+        h.turns(2)
+        if !h.shot("$dir/editor-$tag-zoomed.png") { bad += 1 }
+        h.say("n")
+        h.over(600.0, 400.0)
+        h.press()
+        h.lift()
+        h.post(ui.engine.EV_QUIT, 0, 0)
+        if !h.shot("$dir/editor-$tag-ask.png") { bad += 1 }
+    }
+    let h = Hand.new(0, 0, 900.0, 600.0)
+    defer h.ed.close()
+    if !h.shot("$dir/editor-empty.png") { bad += 1 }
+    "$bad pictures failed\n"
+}
+
+priv fn check(mut out: str, ok: bool, name: str) { if !ok { out.push("FAIL $name\n") } }
+
+/// Sends real window events and lists the results that are wrong.
+pub fn routes() -> str needs { ui.WindowHost, paint.Glyphs } {
+    let out: str = ""
+    let h = Hand.new(800, 500, 1000.0, 700.0)
+    defer h.ed.close()
+    h.say("r")
+    check(mut out, h.ed.s.tool is .Rect, "a letter selects a tool")
+    h.drag(100.0, 100.0, 300.0, 200.0)
+    check(mut out, h.ed.s.scene.marks.len() == 1, "draw a box")
+    h.say("v")
+    h.drag(200.0, 100.0, 240.0, 130.0)
+    check(mut out, (h.ed.s.scene.marks[0].frame().x - 140.0).abs() < 1.5, "move the box")
+    h.drag(340.0, 230.0, 400.0, 260.0)
+    check(mut out, (h.ed.s.scene.marks[0].frame().w - 260.0).abs() < 1.5, "resize the box")
+    h.ctrl(122)
+    check(mut out, (h.ed.s.scene.marks[0].frame().w - 200.0).abs() < 1.5, "Ctrl+Z")
+    h.ctrl(121)
+    check(mut out, (h.ed.s.scene.marks[0].frame().w - 260.0).abs() < 1.5, "Ctrl+Y")
+    h.key(ui.engine.HOST_KEY_RIGHT)
+    check(mut out, (h.ed.s.scene.marks[0].frame().x - 141.0).abs() < 1.5, "nudge")
+    h.ctrl(100)
+    check(mut out, h.ed.s.scene.marks.len() == 2, "Ctrl+D")
+    h.key(63272)
+    check(mut out, h.ed.s.scene.marks.len() == 1, "Delete")
+    h.say("t")
+    h.over(500.0, 60.0)
+    h.press()
+    h.lift()
+    h.say("rav\nx v")
+    check(mut out, h.ed.s.scene.marks.len() == 2 && h.ed.s.scene.marks[1].text == "rav\nx v", "type text on the canvas")
+    h.mods = 2
+    h.key(ui.engine.HOST_KEY_LEFT)
+    h.mods = 0
+    let spans: u64 = if h.ed.s.mark_caret is .Some(c) { c.spans.len() } else { 0 }
+    check(mut out, spans == 1, "Shift+Left selects text")
+    h.post(ui.engine.EV_COMMIT, 0, 0)
+    // A button takes the focus. The canvas must get it back.
+    h.click(110.0 + 24.0 * 2.0, 70.0)
+    h.say("k")
+    check(mut out, h.ed.s.scene.marks[1].text == "rav\nx k", "the text keeps the keys after a click on a color")
+    h.key(ui.engine.HOST_KEY_ESCAPE)
+    h.ctrl(115)
+    h.turns(1)
+    let _ = h.ed.s.take_job()
+    check(mut out, h.ed.s.running is .Some(.Save) || h.ed.s.take_job() == .Some(.Save), "Ctrl+S")
+    h.ed.s.done(.Done("Saved"))
+    check(mut out, !h.ed.s.dirty(), "a save clears the changes")
+    h.click(312.0, 70.0)
+    check(mut out, h.ed.s.menu is .Color, "the color button opens the colors")
+    h.key(ui.engine.HOST_KEY_ESCAPE)
+    check(mut out, h.ed.s.menu is .None, "Escape closes the menu")
+    h.click(312.0, 70.0)
+    let count = h.ed.s.scene.marks.len()
+    h.click(800.0, 500.0)
+    check(mut out, h.ed.s.menu is .None && h.ed.s.scene.marks.len() == count, "a click next to the menu only closes it")
+    h.mods = 2
+    h.say("L")
+    h.drag(100.0, 400.0, 300.0, 412.0)
+    h.mods = 0
+    let last = h.ed.s.scene.marks.len() - 1
+    check(mut out, h.ed.s.scene.marks[last].kind is .Line && (h.ed.s.scene.marks[last].a.y - h.ed.s.scene.marks[last].b.y).abs() < 1.0, "Shift with a line")
+    h.over(400.0, 250.0)
+    h.mods = 1
+    let z = h.ed.s.stage.z
+    h.post(ui.engine.EV_SCROLL, 0, 24 * 16)
+    h.mods = 0
+    check(mut out, h.ed.s.stage.z > z, "Ctrl and the wheel")
+    let before = h.ed.s.stage.to_canvas(mark.Pt {}).y
+    h.ctrl(61)
+    h.ctrl(61)
+    h.ctrl(61)
+    before = h.ed.s.stage.to_canvas(mark.Pt {}).y
+    h.post(ui.engine.EV_SCROLL, 0, 24 * 16)
+    check(mut out, h.ed.s.stage.to_canvas(mark.Pt {}).y != before, "the wheel moves a large picture")
+    check(mut out, h.ed.s.shot_at.w <= h.ed.s.stage.w + 2.0, "only the visible part is on the GPU")
+    h.ctrl(48)
+    h.click(312.0, 70.0)
+    h.click(370.0, 240.0)
+    h.ctrl(97)
+    for c in "00FF80".chars() { h.post(ui.engine.EV_TEXT, 0, c.to_i32()) }
+    check(mut out, editor.rgb_of(h.ed.s.scene.marks[last].ink) == 0x00ff80, "type a color")
+    h.key(ui.engine.HOST_KEY_ENTER)
+    check(mut out, h.ed.s.menu is .None, "Enter closes the colors")
+    let width = h.ed.s.value(.Width)
+    h.go(400.0, 70.0)
+    h.press()
+    h.go(440.0, 70.0)
+    h.go(450.0, 70.0)
+    h.lift()
+    check(mut out, h.ed.s.value(.Width) > width, "drag the width slider")
+    h.say("x")
+    h.drag(0.0, 0.0, 200.0, 100.0)
+    h.key(ui.engine.HOST_KEY_ENTER)
+    check(mut out, h.ed.s.scene.visible(800, 500).w.to_u32() == 600, "crop")
+    h.post(ui.engine.EV_QUIT, 0, 0)
+    check(mut out, h.ed.s.ask is .Close, "the close button asks")
+    h.click(26.0, 150.0)
+    check(mut out, h.ed.s.ask is .Close && h.ed.s.tool is .Select, "the question blocks the window")
+    h.key(ui.engine.HOST_KEY_ESCAPE)
+    check(mut out, h.ed.s.ask is .None && !h.ed.s.quit, "Escape keeps the window")
+    if out.is_empty() { "all routes are correct\n" } else { out }
+}
+
+/// The time of a full turn during a drag on a large image.
+priv fn timing() -> str needs { ui.WindowHost, paint.Glyphs } {
+    let out: str = ""
+    for (name, tool, dressed, busy, scale) in [
+        ("one arrow, scale 1", "a", false, false, ui.BackingScale.Scale1x), ("arrow, scale 1", "a", false, true, .Scale1x), ("arrow with backdrop, scale 1", "a", true, true, .Scale1x),
+        ("one arrow, scale 2", "a", false, false, .Retina2x), ("arrow, scale 2", "a", false, true, .Retina2x), ("blur, scale 2", "b", false, true, .Retina2x),
+    ] {
+        let h = Hand { ed: editor.Editor.open_headless(editor.State.new(picture(3840, 2400), "large.png"), 1600.0, 1000.0, scale) }
+        h.turns(3)
+        defer h.ed.close()
+        if busy { tour(mut h) }
+        if dressed { h.ed.s.update(editor.Msg.Wall { style: 2, wall: editor.GRADIENTS[0] }) }
+        h.turns(4)
+        h.say(tool)
+        h.over(700.0, 700.0)
+        h.press()
+        h.over(760.0, 760.0)
+        let worst: u64 = 0
+        let all: u64 = 0
+        let render: u64 = 0
+        let upload: u64 = 0
+        let n: u64 = 60
+        for i in 0..n {
+            let p = h.ed.s.stage.to_canvas(mark.Pt { x: 800.0 + i.to_f32() * 40.0, y: 800.0 + i.to_f32() * 20.0 })
+            h.ed.r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(ui.engine.EV_MOVE, 0, ((p.x + editor.RAIL_W) * 16.0).to_i32(), ((p.y + editor.TOP_H + editor.PROPS_H) * 16.0).to_i32()) }
+            // The turn that shows the last picture and reads the event.
+            let t = ui.WindowHost.now_ns()
+            let _ = h.ed.next()
+            let d = ui.WindowHost.now_ns() - t
+            all += d
+            worst = std.num.max(worst, d)
+            render += h.ed.render_ns
+            upload += h.ed.upload_ns
+        }
+        out.push("$name at ${h.ed.s.shot_at.w}x${h.ed.s.shot_at.h} pt: turn ${all / n / 1000} us, worst ${worst / 1000} us, render ${render / n / 1000} us, upload ${upload / n / 1000} us\n")
+        h.lift()
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let dir = if args.len() > 1 { args[1].clone() } else { "build" }
+    let out: str = "usage: editor-probe shots DIR | routes | time\n"
+    provide { ui.WindowHost, paint.Glyphs } {
+        if what == "shots" { out = shots(dir) }
+        if what == "routes" { out = routes() }
+        if what == "time" { out = timing() }
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}

@@ -1,0 +1,36 @@
+/// The `history` and `settings` commands.
+namespace bloodshot
+
+/// Shows the history window until the user closes it. "Open" shows the file, then the window comes back.
+priv fn history() needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let s = base.load()
+    loop {
+        let open: str = ""
+        shelf.history(shelf.history_options(s)) { p, go_on =>
+            if p.action == .Open {
+                open = p.path.clone()
+                shelf.Report { close: true }
+            } else { shelf.perform(p, s, go_on) }
+        } catch { shelf.NoWindow {} => fail base.Stop.Why("cannot open a window") }
+        if open == "" { return }
+        show(open)?
+    }
+}
+
+priv fn settings() needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let path = desk.settings_path()
+    let me = program()
+    let options = shelf.settings_options()
+    options.recorder = part.Recorder.ready()
+    shelf.settings(options) { c =>
+        if c is .InstallShortcuts { settings: s } { shelf.apply(.InstallShortcuts { settings: usable(s.clone()) }, path, me) } else { shelf.apply(c, path, me) }
+    } catch {
+        shelf.NoWindow {} => fail base.Stop.Why("cannot open a window")
+    }
+}
+
+/// Opens an image, a project or a video in its editor.
+priv fn show(path: str) needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let is_video = path.ends_with(".mp4") || path.ends_with(".webm") || path.ends_with(".mkv")
+    if is_video { ask_recorder(.Video { file: path.clone() })? } else { edit(path)? }
+}

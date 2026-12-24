@@ -1,0 +1,292 @@
+/// Video edits, frames and thumbnails through `ffmpeg`.
+namespace desk
+
+@derive(Copy, Eq) pub enum ExportFormat { Mp4, Webm, Gif }
+
+pub fn ExportFormat.extension(f: ExportFormat) -> str {
+    match f {
+        .Mp4 => "mp4"
+        .Webm => "webm"
+        .Gif => "gif"
+    }
+}
+
+/// A rectangle in pixels of the input video.
+@derive(Copy, Eq) pub struct CropBox {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+@derive(Copy, Eq) pub struct Edit {
+    pub start_ms: u64 = 0
+    /// 0 means the end of the video.
+    pub end_ms: u64 = 0
+    pub speed: f64 = 1.0
+    pub crop: Option<CropBox> = .None
+    /// Output size. With one value 0, the other side keeps the shape. Both 0 keep the size.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mute: bool = false
+    pub format: ExportFormat = .Mp4
+    pub gif_fps: u32 = 15
+}
+
+/// The encoder names to use. An empty name means that ffmpeg has none.
+pub struct Encoders {
+    pub h264: str = "libopenh264"
+    pub aac: str = "aac"
+    pub vp9: str = "libvpx-vp9"
+    pub opus: str = "libopus"
+}
+
+priv fn first_of(have: Vec<str>, wanted: [str]) -> str {
+    for w in wanted {
+        if have.contains(w.clone()) { return w.clone() }
+    }
+    ""
+}
+
+/// Reads the output of `ffmpeg -encoders`.
+pub fn parse_encoders(text: str) -> Encoders {
+    let have: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() >= 2 && parts[0].len() == 6 { have.push(parts[1].clone()) }
+    }
+    Encoders {
+        h264: first_of(have, ["libx264", "libopenh264", "mpeg4"]),
+        aac: first_of(have, ["aac", "libfdk_aac"]),
+        vp9: first_of(have, ["libvpx-vp9", "libvpx"]),
+        opus: first_of(have, ["libopus", "libvorbis"]),
+    }
+}
+
+pub fn detect_encoders() -> Encoders needs { std.sys.Process } fails { Error } {
+    let r = run(["ffmpeg", "-hide_banner", "-encoders"], 30)?
+    parse_encoders(std.bytes.to_str(r.out.view_of()) ?? "")
+}
+
+/// Seconds with three decimals.
+priv fn seconds(ms: u64) -> str {
+    let frac = "${ms % 1000}"
+    while frac.len() < 3 { frac = "0$frac" }
+    "${ms / 1000}.$frac"
+}
+
+/// A speed factor as text with three decimals.
+priv fn factor(x: f64) -> str {
+    seconds((x * 1000.0 + 0.5).to_u64())
+}
+
+priv fn check_edit(e: Edit) fails { Error } {
+    if !(e.speed >= 0.1 && e.speed <= 16.0) { fail .Invalid { message: "the speed must be from 0.1 to 16" } }
+    if e.end_ms != 0 && e.end_ms <= e.start_ms { fail .Invalid { message: "the end must be after the start" } }
+    if e.crop is .Some(c) && (c.w < 2 || c.h < 2) { fail .Invalid { message: "the crop is too small" } }
+}
+
+/// The length of the result in milliseconds. `duration_ms` is the length of the input.
+pub fn output_ms(e: Edit, duration_ms: u64) -> u64 {
+    let end = if e.end_ms == 0 || e.end_ms > duration_ms { duration_ms } else { e.end_ms }
+    if end <= e.start_ms || e.speed <= 0.0 { return 0 }
+    ((end - e.start_ms).to_f64() / e.speed).to_u64()
+}
+
+/// `atempo` takes 0.5 to 100, so a slower speed needs a chain.
+priv fn tempo_filter(speed: f64) -> str {
+    let parts: Vec<str> = []
+    let left = speed
+    while left < 0.5 {
+        parts.push("atempo=0.500")
+        left = left * 2.0
+    }
+    parts.push("atempo=${factor(left)}")
+    std.text.join(parts, ",")
+}
+
+priv fn video_filters(e: Edit) -> Vec<str> {
+    let f: Vec<str> = []
+    if e.crop is .Some(c) { f.push("crop=${c.w}:${c.h}:${c.x}:${c.y}") }
+    if e.speed != 1.0 { f.push("setpts=PTS/${factor(e.speed)}") }
+    if e.format == .Gif { f.push("fps=${std.num.clamp(e.gif_fps, 1, 50)}") }
+    if e.width != 0 || e.height != 0 {
+        let w = if e.width == 0 { "-2" } else { "${e.width}" }
+        let h = if e.height == 0 { "-2" } else { "${e.height}" }
+        f.push("scale=$w:$h:flags=lanczos")
+    }
+    if e.format != .Gif { f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2") }
+    f
+}
+
+priv fn add_audio(mut out: Vec<str>, e: Edit, encoder: str, has_audio: bool) fails { Error } {
+    if e.mute || !has_audio {
+        out.push("-an")
+        return
+    }
+    if encoder == "" { fail .Failed { program: "ffmpeg", message: "no audio encoder" } }
+    if e.speed != 1.0 {
+        out.push("-af")
+        out.push(tempo_filter(e.speed))
+    }
+    words(mut out, ["-c:a", encoder.clone(), "-b:a", "160k"])
+    // The native opus and vorbis encoders need this flag. It does not change the others.
+    words(mut out, ["-strict", "-2"])
+}
+
+/// The command for one export. It writes progress to standard output and never replaces a file.
+pub fn export_argv(input: str, output: str, e: Edit, has_audio: bool, enc: Encoders) -> Vec<str> fails { Error } {
+    check_edit(e)?
+    let out: Vec<str> = ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-v", "error", "-nostats", "-progress", "pipe:1"]
+    if e.start_ms != 0 { words(mut out, ["-ss", seconds(e.start_ms)]) }
+    if e.end_ms != 0 { words(mut out, ["-t", seconds(e.end_ms - e.start_ms)]) }
+    words(mut out, ["-i", media_path(input)])
+    let filters = std.text.join(video_filters(e), ",")
+    match e.format {
+        .Gif => {
+            let chain = if filters == "" { "" } else { "$filters," }
+            words(mut out, ["-filter_complex", "[0:v]${chain}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3", "-an", "-loop", "0", "-f", "gif"])
+        }
+        .Mp4 => {
+            if enc.h264 == "" { fail .Failed { program: "ffmpeg", message: "no MP4 video encoder" } }
+            words(mut out, ["-map", "0:v:0", "-map", "0:a?", "-vf", filters, "-c:v", enc.h264.clone(), "-b:v", "8M", "-pix_fmt", "yuv420p"])
+            add_audio(mut out, e, enc.aac, has_audio)?
+            words(mut out, ["-movflags", "+faststart", "-f", "mp4"])
+        }
+        .Webm => {
+            if enc.vp9 == "" { fail .Failed { program: "ffmpeg", message: "no WebM video encoder" } }
+            words(mut out, ["-map", "0:v:0", "-map", "0:a?", "-vf", filters, "-c:v", enc.vp9.clone(), "-b:v", "0", "-crf", "32", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-pix_fmt", "yuv420p"])
+            add_audio(mut out, e, enc.opus, has_audio)?
+            words(mut out, ["-f", "webm"])
+        }
+    }
+    out.push(media_path(output))
+    out
+}
+
+/// The output time in one line of `-progress`, in milliseconds.
+pub fn progress_ms(line: str) -> Option<u64> {
+    let t = line.trim().clone()
+    if !t.starts_with("out_time_us=") { return .None }
+    let us = std.num.parse_u64(t["out_time_us=".len()..t.len()].clone()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(us / 1000)
+}
+
+/// How long an export waits for a report before it asks whether to go on.
+priv const QUIET_NS: u64 = 200_000_000
+
+/// Runs a command from `export_argv`. `on_progress` gets 0 to 1000, a few times in each second. It
+/// also runs while ffmpeg reports nothing, as in the first pass of a GIF. If it gives false, the export
+/// stops and the result is false. A failed or stopped export leaves no output file.
+pub fn run_export(argv: Vec<str>, output: str, total_ms: u64, on_progress: u32 -> bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if file_exists(output) { fail .File { path: output.clone(), message: "File exists" } }
+    let cmd = command(argv)?
+    try {
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = std.sys.StdinMode.Null
+        let child = std.sys.spawn_io(cmd, options)?
+        let pending = ""
+        let part = std.bytes.Bytes.new()
+        let stopped = false
+        let permille: u64 = 0
+        loop {
+            part.clear()
+            let got = try child.read_stdout_within(mut part, QUIET_NS)
+            if got is .Err(e) && e.kind is .TimedOut {
+                if on_progress(permille.to_u32()) { continue }
+                stopped = true
+                break
+            }
+            if (got.ok() ?? 0) == 0 { break }
+            pending.push(std.bytes.to_str(part.view_of()) ?? "")
+            let lines = pending.split("\n")
+            // The last piece has no line end yet.
+            pending = lines[lines.len() - 1].clone()
+            for i in 0..lines.len() - 1 {
+                if progress_ms(lines[i]) is .Some(ms) { permille = if total_ms == 0 { 0 } else { std.num.min(ms * 1000 / total_ms, 1000) } }
+            }
+            if !on_progress(permille.to_u32()) {
+                stopped = true
+                break
+            }
+        }
+        if stopped {
+            child.abort()
+            let _ = remove_quiet(output)
+            return false
+        }
+        let end = child.close()?
+        if exit_code(end.status) != 0 {
+            let _ = remove_quiet(output)
+            fail failed(argv[0], Ran { code: exit_code(end.status), err: end.stderr.clone() })
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail spawn_error(argv[0], std.sys.io(kind, path))
+        _ => ?
+    }
+}
+
+/// Joins recordings with the same settings, for pause and resume. `list` is a file that this
+/// function writes and removes.
+pub fn concat_videos(parts: Vec<str>, list: str, output: str) needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    if parts.len() == 0 { fail .Invalid { message: "no video to join" } }
+    let text = ""
+    for p in parts {
+        if p.contains("\n") { fail .Invalid { message: "a file name has a line break" } }
+        let quoted = media_path(p).replace("'", "'\\''")
+        text.push("file '$quoted'\n")
+    }
+    write_new(list, std.bytes.of_str(text).view_of())?
+    defer drop_file(list)
+    let _ = run(["ffmpeg", "-hide_banner", "-nostdin", "-n", "-v", "error", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file", "-i", media_path(list), "-c", "copy", media_path(output)], 600)?
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+}
+
+priv fn frame_input(input: str, at_ms: u64) -> Vec<str> {
+    ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", seconds(at_ms), "-i", media_path(input), "-frames:v", "1", "-an"]
+}
+
+/// The command that writes one frame as PNG to standard output.
+pub fn frame_png_argv(input: str, at_ms: u64) -> Vec<str> {
+    let out = frame_input(input, at_ms)
+    words(mut out, ["-f", "image2pipe", "-c:v", "png", "pipe:1"])
+    out
+}
+
+/// The command that writes one frame as raw RGBA of exactly `w` by `h` to standard output.
+pub fn frame_rgba_argv(input: str, at_ms: u64, w: u32, h: u32) -> Vec<str> {
+    let out = frame_input(input, at_ms)
+    words(mut out, ["-vf", "scale=$w:$h", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+    out
+}
+
+pub fn frame_png(input: str, at_ms: u64) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    let r = run(frame_png_argv(input, at_ms), 60)?
+    if r.out.len() == 0 { fail .Failed { program: "ffmpeg", message: "no frame at this time" } }
+    r.out.clone()
+}
+
+pub fn frame_rgba(input: str, at_ms: u64, w: u32, h: u32) -> image.Image needs { std.sys.Process } fails { Error } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { fail .Invalid { message: "bad frame size" } }
+    let r = run(frame_rgba_argv(input, at_ms, w, h), 60)?
+    if r.out.len() != w.to_u64() * h.to_u64() * 4 { fail .Failed { program: "ffmpeg", message: "no frame at this time" } }
+    image.Image { w, h, pixels: r.out.clone() }
+}
+
+/// `count` frames at equal distances, each `w` by `h`.
+pub fn thumbnails(input: str, duration_ms: u64, count: u32, w: u32, h: u32) -> Vec<image.Image> needs { std.sys.Process } fails { Error } {
+    let out: Vec<image.Image> = []
+    for i in 0..count {
+        // The middle of each slice. The last one stays inside the video.
+        let at = duration_ms * (2 * i.to_u64() + 1) / (2 * count.to_u64())
+        out.push(frame_rgba(input, at, w, h)?)
+    }
+    out
+}

@@ -1,0 +1,14 @@
+/// Scroll capture: the user scrolls a page, and the package joins the frames into one tall picture.
+Package {
+    name: "scroll"
+    entry: "scroll.probe.main"
+    caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "image" }
+        Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "scroll.stitch" }
+    ]
+}

@@ -1,0 +1,22 @@
+/// The jobs for the recorder part. The core has no recorder code: it only asks `part.Recorder`.
+namespace bloodshot
+
+/// The program of the recorder part. It is in the folder of this program.
+priv fn recorder_path() -> str needs { std.sys.Fs } {
+    std.path.join(std.path.parent(program()) ?? ".", "bloodshot-recorder")
+}
+
+priv fn ask_recorder(r: part.Request) needs { part.Recorder } fails { base.Stop } {
+    part.Recorder.ask(r) catch { e => fail if e == .Told { base.Stop.Told } else { base.Stop.Why(e.message()) } }
+}
+
+/// `record`: a second `record` stops the running one. The recorder part decides that.
+priv fn record_command(word: str) needs { part.Recorder } fails { base.Stop } {
+    ask_recorder(if word == "" { .Record { area: .None } } else { .Control { word: word.clone() } })?
+}
+
+/// The shortcuts to install. Without the recorder, its shortcut has no use.
+priv fn usable(move s: desk.Settings) -> desk.Settings needs { part.Recorder } {
+    if !part.Recorder.ready() { s.hotkey_record = "" }
+    s
+}

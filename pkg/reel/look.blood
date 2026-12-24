@@ -1,0 +1,195 @@
+/// Colors, buttons and other parts that both windows use. The image editor has the same look.
+namespace reel
+
+const ACCENT: u32 = 0xff3b30
+const GROUND: u32 = 0x101012
+const CHROME: u32 = 0x1b1b1e
+const RAISED: u32 = 0x26262a
+const INK: u32 = 0xf0f0f3
+const SOFT: u32 = 0xb4b4bc
+const FAINT: u32 = 0x85858f
+/// The text of something that the user cannot use now.
+const DEAD: u32 = 0x55555c
+/// Red text on a dark ground.
+const ROSE: u32 = 0xff7a72
+
+@derive(Copy, Eq) struct Spot { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+fn Spot.holds(r: Spot, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+fn rgb(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+
+fn paint_box(c: u32, a: f32) -> ui.Style { ui.Style { bg: .Some(rgb(c, a)), pad: ui.Insets.zero() } }
+
+fn words(c: u32, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(rgb(c, 1.0)), font: ui.Font { size_pt, scale: size_pt / 13.0, face, explicit_face: true } }
+}
+
+fn write<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: ui.Style) {
+    v.text(key, text, v.style(look))
+}
+
+fn float_style() -> ui.Style {
+    ui.Style {
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(rgb(0xffffff, 0.12))
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.4
+        ..paint_box(RAISED, 1.0)
+    }
+}
+
+/// A box at a fixed place of its stack.
+fn put<Msg>(mut v: ui.View<Msg>, key: str, r: Spot, style: ui.Style) { panel(mut v, key, r, style) { _v => {} } }
+
+/// A box at a fixed place of its stack, with things in it.
+@inline
+fn panel<Msg>(mut v: ui.View<Msg>, key: str, r: Spot, style: ui.Style, body: |mut ui.View<Msg>| -> ()) {
+    let x = std.f32.max(r.x, 0.0)
+    let y = std.f32.max(r.y, 0.0)
+    let w = r.x + r.w - x
+    let h = r.y + r.h - y
+    if w <= 0.0 || h <= 0.0 { return }
+    let st = v.style(style)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v => body(mut v) }
+    }
+}
+
+fn icon<Msg>(mut v: ui.View<Msg>, key: str, i: Icon, c: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 20.0, h: 20.0 }) { mut g => draw_icon(mut g, i, c) }
+}
+
+/// How a button looks.
+@derive(Copy, Eq) enum Kind { Quiet, On, Soft, Plain, Main }
+
+/// The color of the text and the icon of a button.
+fn Kind.ink(k: Kind) -> ui.Color {
+    match k {
+        .On => rgb(ROSE, 1.0)
+        .Main => rgb(0xffffff, 1.0)
+        .Quiet => rgb(INK, 0.86)
+        .Soft | .Plain => rgb(INK, 1.0)
+    }
+}
+
+@derive(Copy) struct Look {
+    pub kind: Kind = .Quiet
+    pub enabled: bool = true
+    pub w: f32 = 36.0
+    pub h: f32 = 36.0
+}
+
+/// A button of a fixed size. `body` draws its content in the center. Its id is `key` / `hit`.
+@inline
+fn button<Msg>(mut v: ui.View<Msg>, key: str, name: str, l: Look, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let (rest, hover, press) = match l.kind {
+        .Quiet => (rgb(0xffffff, 0.0), rgb(0xffffff, 0.08), rgb(0xffffff, 0.14))
+        .On => (rgb(ACCENT, 0.2), rgb(ACCENT, 0.26), rgb(ACCENT, 0.3))
+        .Soft => (rgb(0xffffff, 0.035), rgb(0xffffff, 0.06), rgb(0xffffff, 0.09))
+        .Plain => (rgb(0xffffff, 0.09), rgb(0xffffff, 0.14), rgb(0xffffff, 0.18))
+        .Main => (rgb(ACCENT, 1.0), rgb(0xff5147, 1.0), rgb(0xdb2f25, 1.0))
+    }
+    let hit = v.style(ui.Style {
+        bg: .Some(rest)
+        hover_bg: .Some(if l.enabled { hover } else { rest })
+        pressed_bg: .Some(if l.enabled { press } else { rest })
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0)
+    })
+    let dim = v.style(ui.Style { opacity: if l.enabled { 1.0 } else { 0.32 } })
+    v.stack(key, ui.Box { w: .Fixed(l.w), h: .Fixed(l.h), style: dim }) { mut v =>
+        if l.enabled { v.button_box("hit", name, .Fill, .Fill, hit, move msg) } else { v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: hit }) }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            v.decorative()
+            body(mut v)
+        }
+    }
+}
+
+fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, name: str, i: Icon, l: Look, move msg: Msg) {
+    button(mut v, key, name, l, move msg) { mut v => icon(mut v, "icon", i, l.kind.ink()) }
+}
+
+fn word_button<Msg>(mut v: ui.View<Msg>, key: str, name: str, i: Option<Icon>, l: Look, move msg: Msg) {
+    button(mut v, key, name, l, move msg) { mut v =>
+        let c = l.kind.ink()
+        if i is .Some(it) { icon(mut v, "icon", it, c) }
+        write(mut v, "name", name, ui.Style { color: .Some(c), ..words(INK, 13.0, ui.FACE_MEDIUM) })
+    }
+}
+
+/// One of several choices.
+struct Pick<Msg> { pub name: str, pub on: bool, pub msg: Msg, pub off: bool = false }
+
+/// Choices side by side in one box. Exactly one is on.
+fn segments<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, item_w: f32, items: Vec<Pick<Msg>>) {
+    let back = v.style(ui.Style { radius: 8.0, ..paint_box(0xffffff, 0.025) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 2.0, pad: ui.Insets.all(2.0), style: back }) { mut v =>
+        for i in items {
+            let hit = v.style(ui.Style {
+                radius: 6.0
+                pad: ui.Insets.zero()
+                font: ui.Font.sized(0.0, 0)
+                bg: .Some(rgb(0xffffff, if i.on { 0.11 } else { 0.0 }))
+                hover_bg: .Some(rgb(0xffffff, if i.on { 0.13 } else { 0.04 }))
+                pressed_bg: .Some(rgb(0xffffff, 0.2))
+            })
+            v.stack(i.name, ui.Box { w: .Fixed(item_w), h: .Fixed(28.0) }) { mut v =>
+                if !i.off { v.button_box("hit", i.name, .Fill, .Fill, hit, i.msg.clone()) }
+                v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    write(mut v, "name", i.name, words(if i.off { DEAD } else if i.on { INK } else { SOFT }, 12.0, ui.FACE_MEDIUM))
+                }
+            }
+        }
+    }
+}
+
+/// A line between two groups of buttons.
+fn rule<Msg>(mut v: ui.View<Msg>, key: str, h: f32) {
+    let st = v.style(paint_box(0xffffff, 0.1))
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(h), style: st })
+}
+
+/// A layer above the window.
+@inline
+fn over<Msg>(mut v: ui.View<Msg>, key: str, blocks: bool, dim: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: blocks, ..paint_box(0x000000, 0.0) }) }) { mut v =>
+        if dim > 0.0 {
+            v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: v.style(paint_box(0x000000, dim)) })
+        }
+        body(mut v)
+    }
+}
+
+/// The name and the key of a button. `x` is the left end, or the right end if `ends` is true.
+fn tip<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, ends: bool, name: str, key: str) {
+    let w = v.vp().w
+    over(mut v, "tip", false, 0.0) { mut v =>
+        let pad = ui.Insets { left: if ends { 0.0 } else { x }, right: if ends { w - x } else { 0.0 }, top: y, bottom: 0.0 }
+        v.row("place", ui.Box { w: .Fill, h: .Fill, justify: if ends { .End } else { .Start }, pad }) { mut v =>
+            let look = v.style(ui.Style { fade_enter: true, ..float_style() })
+            v.row("box", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: if key == "" { 10.0 } else { 6.0 }, top: 0.0, bottom: 0.0 }, style: look }) { mut v =>
+                write(mut v, "name", name, words(INK, 12.0, ui.FACE_MEDIUM))
+                if key == "" { return }
+                let cap = v.style(ui.Style { radius: 4.0, ..paint_box(0xffffff, 0.12) })
+                v.row("cap", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 }, style: cap }) { mut v => write(mut v, "key", key, words(SOFT, 11.0, ui.FACE_MEDIUM)) }
+            }
+        }
+    }
+}
+
+/// `m:ss`, or `h:mm:ss` from one hour.
+pub fn clock_text(ms: u64) -> str {
+    let s = ms / 1000
+    let two = "${s % 60}"
+    if two.len() < 2 { two = "0$two" }
+    if s < 3600 { return "${s / 60}:$two" }
+    let m = "${s / 60 % 60}"
+    if m.len() < 2 { m = "0$m" }
+    "${s / 3600}:$m:$two"
+}

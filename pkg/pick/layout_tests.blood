@@ -1,0 +1,67 @@
+namespace pick
+
+priv const WIN: Size = Size { w: 1200.0, h: 800.0 }
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> mark.Rect { mark.Rect { x, y, w, h } }
+
+priv fn on_screen(r: mark.Rect, win: Size) -> bool {
+    r.x >= MARGIN && r.y >= MARGIN && r.x + r.w <= win.w - MARGIN && r.y + r.h <= win.h - MARGIN
+}
+
+test "the bar goes below, above, or inside" {
+    let bar = bar_size(true)
+    assert place_bar(rect(600.0, 300.0, 500.0, 200.0), bar, WIN) == rect(1100.0 - bar.w, 512.0, bar.w, bar.h)
+    assert place_bar(rect(600.0, 300.0, 500.0, 480.0), bar, WIN).y == 300.0 - GAP - bar.h
+    assert place_bar(rect(0.0, 0.0, 1200.0, 800.0), bar, WIN).y == 800.0 - GAP - bar.h
+}
+
+test "the label goes above, and below at the top border" {
+    assert place_label(rect(300.0, 300.0, 400.0, 200.0), LABEL, WIN, .None) == rect(300.0, 300.0 - GAP - LABEL.h, LABEL.w, LABEL.h)
+    assert place_label(rect(300.0, 0.0, 400.0, 200.0), LABEL, WIN, .None).y == 212.0
+}
+
+test "the label and the bar stay on the screen and apart for any selection" {
+    let bar = bar_size(true)
+    let sizes: [f32; 6] = [1.0, 8.0, 60.0, 300.0, 700.0, 800.0]
+    for w in sizes { for h in sizes { for i in 0..9u64 { for j in 0..9u64 {
+        let r = rect((WIN.w - w) * i.to_f32() / 8.0, (WIN.h - h) * j.to_f32() / 8.0, w, h)
+        let b = place_bar(r, bar, WIN)
+        let l = place_label(r, LABEL, WIN, .Some(b))
+        assert on_screen(b, WIN) && on_screen(l, WIN)
+        assert !overlaps(b, l)
+    } } } }
+}
+
+test "the label does not cover a small selection" {
+    for (x, y) in [(0.0f32, 0.0f32), (1196.0, 0.0), (0.0, 796.0), (1196.0, 796.0), (600.0, 400.0)] {
+        let r = rect(x, y, 4.0, 4.0)
+        let b = place_bar(r, bar_size(true), WIN)
+        assert !overlaps(place_label(r, LABEL, WIN, .Some(b)), r)
+        assert !overlaps(b, r)
+    }
+}
+
+test "the magnifier stays on the screen and off the pointer" {
+    for x in 0..61u64 { for y in 0..41u64 {
+        let p = mark.Pt { x: x.to_f32() * 20.0, y: y.to_f32() * 20.0 }
+        let r = place_lens(p, WIN)
+        assert on_screen(r, WIN) && !holds(r, p)
+    } }
+}
+
+test "each button has its own place in the bar" {
+    let size = bar_size(true)
+    let bar = rect(40.0, 50.0, size.w, size.h)
+    for i in 0..buttons(true) {
+        let r = button_rect(bar, i, true)
+        assert button_at(bar, mark.Pt { x: r.x + r.w / 2.0, y: r.y + 1.0 }, true) == .Some(i)
+    }
+    assert button_at(bar, mark.Pt { x: 41.0, y: 70.0 }, true) is .None
+    assert button_rect(bar, buttons(true) - 1, true).x + button(buttons(true) - 1, true).w + 5.0 == bar.x + bar.w
+}
+
+test "the desktop is around all outputs" {
+    let a = mark.Rect { x: 1512.0, y: 0.0, w: 2560.0, h: 1440.0 }
+    let b = mark.Rect { x: 0.0, y: 100.0, w: 1512.0, h: 982.0 }
+    assert around([a, b]) == mark.Rect { x: 0.0, y: 0.0, w: 4072.0, h: 1440.0 }
+    assert around([]).w == 0.0
+}

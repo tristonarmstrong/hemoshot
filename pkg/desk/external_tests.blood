@@ -1,0 +1,97 @@
+/// OCR with the real tesseract, and upload against a local mock server.
+namespace desk
+
+test "tesseract reads a fixture and lists languages" {
+    provide { std.sys.Host } {
+        let png = std.sys.Fs.read("pkg/desk/fixtures/ocr.png")?
+        assert recognize_text(png.view_of(), "eng")? == "bloodshot reads text 2026"
+        assert ocr_languages()?.contains("eng")
+        let bad = try { recognize_text(png.view_of(), "zzz")?; "" } catch { e => e.message() }
+        assert bad != ""
+        let option = try { ocr_argv("--help")?; "" } catch { e => e.message() }
+        assert option != ""
+    }
+}
+
+test "upload config and reply" {
+    assert upload_endpoint("https://x.example/")? == "https://x.example/upload"
+    assert upload_endpoint("http://x.example/x/upload")? == "http://x.example/x/upload"
+    for bad in ["", "ftp://x", "x.example", "https://x y"] {
+        let refused = try { upload_endpoint(bad)?; "" } catch { e => e.message() }
+        assert refused != ""
+    }
+    assert upload_argv() == ["curl", "--disable", "--config", "-"]
+    let config = upload_config("http://h/upload", "t\"k", "/a b;c,\"d.png")?
+    assert config.contains("form-string = \"token=t\\\"k\"")
+    let injected = try { upload_config("http://h/upload", "a\nurl = \"http://evil\"", "f")?; "" } catch { e => e.message() }
+    assert injected != ""
+    assert parse_upload_reply("{\"message\":\"OK\",\"url\":\"http://h/a/b\"}\n200")? == "http://h/a/b"
+    let why = try { parse_upload_reply("{\"message\":\"Token not found.\"}\n404")?; "" } catch { e => e.message() }
+    assert why == "upload failed: HTTP 404: Token not found."
+}
+
+// The mock stores what it got. It also records if any process shows the token in its arguments.
+priv const MOCK: str = """
+import glob, json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from email.parser import BytesParser
+from email.policy import default
+out, token = sys.argv[1], sys.stdin.readline().strip()
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        msg = BytesParser(policy=default).parsebytes(b'Content-Type: ' + self.headers['Content-Type'].encode() + bytes([13, 10, 13, 10]) + body)
+        parts = {p.get_param('name', header='content-disposition'): p for p in msg.iter_parts()}
+        seen = False
+        for f in glob.glob('/proc/[0-9]*/cmdline'):
+            try: seen = seen or token.encode() in open(f, 'rb').read()
+            except OSError: pass
+        got = parts['token'].get_payload(decode=True).decode()
+        ok = got == token and self.path == '/upload'
+        if ok: open(out, 'wb').write(parts['upload'].get_payload(decode=True))
+        reply = {'message': 'OK', 'url': 'http://127.0.0.1/x/' + parts['upload'].get_filename()} if ok else {'message': 'Token not found.'}
+        if seen: reply = {'message': 'the token is in a process list'}
+        self.send_response(201 if ok and not seen else 404)
+        self.end_headers()
+        self.wfile.write(json.dumps(reply).encode())
+s = HTTPServer(('127.0.0.1', 0), H)
+print(s.server_port, flush=True)
+s.serve_forever()
+"""
+
+test "upload to a local mock server" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+        let file = "$dir/my shot;1,\"a\".png"
+        std.sys.write_text(file, "PNGDATA")?
+
+        let cmd = std.sys.command("python3")
+        for a in ["-c", MOCK, "$dir/received"] { cmd.args.push(a.clone()) }
+        cmd.timeout_ns = 30_000_000_000
+        let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // The token reaches the mock on standard input, not as an argument.
+        let _ = try server.write_all(b"sekret-token-91\n")
+        let port = std.bytes.Bytes.new()
+        let _ = try server.read_stdout_some(mut port)
+        let text = (port.to_str() ?? "").trim().clone()
+        // Without a port, curl goes to port 80 of this computer.
+        let listening = text != ""
+        if !listening {
+            server.abort()
+            assert listening
+            return
+        }
+        let url = "http://127.0.0.1:$text"
+
+        let good = try { upload_file(url, "sekret-token-91", file)? } catch { e => e.message() }
+        let bad = try { upload_file(url, "wrong", file)? } catch { e => e.message() }
+        server.abort()
+
+        assert good == "http://127.0.0.1/x/my shot;1,%22a%22.png" || good == "http://127.0.0.1/x/my shot;1,\"a\".png"
+        assert std.sys.Fs.read_text("$dir/received")? == "PNGDATA"
+        assert bad == "upload failed: HTTP 404: Token not found."
+    }
+}

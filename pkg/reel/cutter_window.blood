@@ -1,0 +1,279 @@
+/// The loop of the video editor. It connects the window with the workers.
+namespace reel
+
+pub struct EditOptions {
+    /// The video to open. An empty path shows a window with an "Open" button.
+    pub path: str = ""
+    /// The folder for the results. Empty means the folder of the video.
+    pub folder: str = ""
+    /// The first folder of the file dialog.
+    pub browse: str = ""
+}
+
+/// The largest picture during playback. A larger one costs time and does not look better in motion.
+priv const PLAY_MOST: f32 = 1280.0
+priv const STILL_MOST: f32 = 2560.0
+priv const MOST_CELLS: u32 = 32
+
+@derive(Copy, Eq) struct Wanted { pub frame: u64 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+/// The last requests to the workers.
+@derive(Copy) struct Sent {
+    pub file: u64 = 0
+    pub still: Wanted = Wanted {}
+    pub still_waits: bool = false
+    pub cells: u32 = 0
+    pub cells_wait: bool = false
+    pub strip: u64 = 0
+    pub play: u64 = 0
+}
+
+/// Opens the video editor. It returns when the user closes the window, with the paths of the new files.
+/// Run it on the main thread. It never changes the video that it opens.
+pub fn edit(o: EditOptions) -> Vec<str> needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+    let r = ui.app.Runner.open<ui.app.Main, CutMsg>()
+    defer r.close()
+    drive_cutter(mut r, o, false, ui.app.Size { w: 1120.0, h: 736.0 }) { _r, _s => {} }?
+}
+
+/// The loop behind `edit`. `watch` runs after each turn, so that a test can press buttons and save pictures.
+@inline
+fn drive_cutter(mut r: ui.app.Runner<ui.app.Main, CutMsg>, o: EditOptions, headless: bool, first: ui.app.Size, watch: |mut ui.app.Runner<ui.app.Main, CutMsg>, CutterState| -> ()) -> Vec<str> needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+    let s = CutterState { w: first.w, h: first.h, first }
+    let sent = Sent {}
+    let watcher = try std.sys.Signals.open([.Int, .Term, .Hup])
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let player = std.sync.Channel.unbounded<Reel>()
+    let jobs = std.sync.Channel.unbounded<ExportJob>()
+    let halt = std.sync.Channel.unbounded<bool>()
+    let news = std.sync.Channel.unbounded<Media>()
+    let failed = false
+    r.set_quit_policy(.Explicit)
+    if o.path != "" { load_video(mut s, mut sent, o.path, asks) }
+    scope {
+        let a = fork { serve_stills(asks, news) }
+        let b = fork { serve_player(player, news) }
+        let c = fork { serve_export(jobs, halt, news) }
+        while turn(mut r, mut s, mut sent, news, headless) {
+            if r.has_open_error(ui.app.MAIN) {
+                failed = true
+                break
+            }
+            if watcher is .Ok(w) && caught(w) { s.update(.CloseNow) }
+            ask_workers(mut s, mut sent, asks)
+            do_work(mut s, mut sent, player, jobs, halt, o)
+            if s.choose {
+                let folder = if o.browse != "" { o.browse } else { o.folder }
+                let d = try bus.dialog_start(bus.FileAsk { title: "Open a video", folder: folder.clone(), filter: "Videos", patterns: ["*.mp4", "*.webm", "*.mkv", "*.mov", "*.gif", "*.avi", "*.m4v"] })
+                match move d {
+                    .Ok(d) => {
+                        // The window stays alive while the dialog is open.
+                        let got: Result<Option<str>, bus.Error> = .Ok(.None)
+                        while got is .Ok(.None) && !s.over && turn(mut r, mut s, mut sent, news, headless) {
+                            ask_workers(mut s, mut sent, asks)
+                            do_work(mut s, mut sent, player, jobs, halt, o)
+                            got = try d.poll()
+                        }
+                        bus.dialog_end(move d)
+                        match got {
+                            .Ok(.Some(path)) => load_video(mut s, mut sent, path, asks)
+                            .Ok(.None) | .Err(.Cancelled) => {}
+                            .Err(e) => tell_user(mut s, "The file dialog failed: $e", true)
+                        }
+                    }
+                    .Err(e) => tell_user(mut s, "The file dialog does not open: $e", true)
+                }
+                s.choose = false
+                r.invalidate_all()
+            }
+            watch(mut r, s)
+            if s.over { break }
+        }
+        // Closed channels end the workers. An export that still runs stops and leaves no file.
+        halt.close()
+        asks.close()
+        player.close()
+        jobs.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+    asks.release()
+    player.release()
+    jobs.release()
+    halt.release()
+    let rest = std.sync.Channel.into_vec(move news)
+    for n in rest { if n is .Exported { path } { s.made.push(path.clone()) } }
+    match move watcher {
+        .Ok(w) => { let _ = (try w.close()).is_ok() }
+        .Err(_) => {}
+    }
+    if failed { fail .NoWindow }
+    s.made.clone()
+}
+
+priv fn tell_user(mut s: CutterState, text: str, bad: bool) needs { std.sys.Clock } {
+    s.notice = .Some(Notice { text: text.clone(), bad, until_ns: std.sys.Clock.now() + (if bad { 10u64 } else { 6 }) * 1_000_000_000 })
+}
+
+priv fn load_video(mut s: CutterState, mut sent: Sent, path: str, asks: std.sync.Channel<Ask>) {
+    sent.file += 1
+    s.pause()
+    s.scene = .Loading
+    let _ = asks.try_send(Ask.Open { path: path.clone(), turn: sent.file })
+}
+
+priv fn export_job(s: CutterState, o: EditOptions) -> ExportJob {
+    let path = s.clip.path
+    let name = base_name(path)
+    let stem = if name.len() > 5 && name.ends_with(".webm") { name[..name.len() - 5].clone() } else if name.len() > 4 && name.byte(name.len() - 4) == 46 { name[..name.len() - 4].clone() } else { name.clone() }
+    let folder = if o.folder != "" { o.folder.clone() } else { std.path.parent(path) ?? "." }
+    ExportJob { clip: s.clip.clone(), edit: s.cut.edit(s.clip), folder: if folder == "" { "." } else { folder }, stem: "$stem-edited" }
+}
+
+/// One turn of the window: it draws, handles the input and takes the news of the workers.
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, CutMsg>, mut s: CutterState, mut sent: Sent, news: std.sync.Channel<Media>, headless: bool) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    let busy = s.progress.is_some() || s.scene == .Loading || sent.still_waits || sent.cells_wait
+    r.set_idle_wait_ms(if s.playing || headless { 5 } else if busy { 15 } else { 200 })
+    let more = r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Video editor", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: s.first
+                    min: .Some(ui.app.Size { w: 880.0, h: 664.0 })
+                    close: .Ask
+                    visible: !s.over
+                }
+                capacity: 1024
+            })
+            sh.on_close(CutMsg.Close)
+        },
+        { _id, s, mut v => draw_cutter(s, mut v) },
+        { mut s, move m, mut _c => s.update(m) })
+    if !more { return false }
+    if r.window(ui.app.MAIN) is .Some(i) && (i.w != s.w || i.h != s.h || i.scale != s.scale) {
+        s.w = i.w
+        s.h = i.h
+        s.scale = i.scale
+        r.invalidate_all()
+    }
+    if take_news(mut r, mut s, mut sent, news) { r.invalidate_all() }
+    if s.notice is .Some(n) && n.until_ns < std.sys.Clock.now() {
+        s.notice = .None
+        r.invalidate_all()
+    }
+    true
+}
+
+/// True if the window must draw again.
+priv fn take_news(mut r: ui.app.Runner<ui.app.Main, CutMsg>, mut s: CutterState, mut sent: Sent, news: std.sync.Channel<Media>) -> bool needs { std.sys.Clock, ui.WindowHost } {
+    let items: Vec<Media> = []
+    if news.drain(mut items) == 0 { return false }
+    // Only the newest picture goes to the GPU.
+    let show: Option<image.Image> = .None
+    for n in items {
+        match n {
+            .Opened { clip, turn } => if turn == sent.file {
+                s.open(clip)
+                sent = Sent { file: sent.file, strip: sent.strip + 1, play: sent.play + 1 }
+                let old = std.mem.take(mut s.thumbs)
+                r.with_window(ui.app.MAIN) { mut win => for t in old { win.release_image(t) } }
+            }
+            .Broken { path, why, turn } => if turn == sent.file {
+                s.scene = .Broken
+                s.bad_path = path.clone()
+                s.why = why.clone()
+            }
+            .Still { frame, picture } => {
+                if sent.still.frame == frame { sent.still_waits = false }
+                if !s.playing { show = .Some(picture.clone()) }
+            }
+            .Played { turn, frame, picture } => if turn == sent.play && s.playing {
+                s.at = frame
+                show = .Some(picture.clone())
+            }
+            .PlayEnd { turn, why } => if turn == sent.play && s.playing {
+                s.playing = false
+                if why == "" { s.at = s.cut.span.end - 1 } else { tell_user(mut s, why, true) }
+            }
+            .Thumb { at, turn, picture } => if turn == sent.strip && at.to_u64() < s.thumbs.len() {
+                let id = s.thumbs[at.to_u64()]
+                r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64()) }
+                s.thumbs[at.to_u64()] = id
+            }
+            .StripDone { turn } => if turn == sent.strip { sent.cells_wait = false }
+            .Progress { permille } => if s.progress.is_some() { s.progress = .Some(permille) }
+            .Exported { path } => {
+                s.made.push(path.clone())
+                s.end_export()
+                tell_user(mut s, "Saved ${base_name(path)}", false)
+            }
+            .ExportStopped => s.end_export()
+            .ExportFailed { why } => {
+                s.end_export()
+                tell_user(mut s, "The export failed. $why", true)
+            }
+        }
+    }
+    if show is .Some(p) {
+        let id = s.shot
+        r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+        s.shot = id
+    }
+    true
+}
+
+priv fn CutterState.end_export(mut s: CutterState) {
+    s.progress = .None
+    s.ask_close = false
+}
+
+/// Asks for the picture and the small pictures that the window needs now.
+priv fn ask_workers(mut s: CutterState, mut sent: Sent, asks: std.sync.Channel<Ask>) {
+    if s.scene != .Ready { return }
+    let (w, h) = s.pixels(STILL_MOST)
+    let want = Wanted { frame: s.at, w, h }
+    if !s.playing && sent.still != want {
+        sent.still = want
+        sent.still_waits = true
+        let _ = asks.try_send(Ask.Still { frame: s.at, w, h })
+    }
+    if s.playing { sent.still = Wanted {} }
+    let shape = s.clip.w.to_f32() / s.clip.h.to_f32()
+    let cells = std.num.clamp((s.track_w() / (TRACK_H * shape) + 0.5).to_u32(), 1, MOST_CELLS)
+    if cells != sent.cells && !sent.cells_wait {
+        sent.cells = cells
+        s.cells = cells
+        sent.cells_wait = true
+        sent.strip += 1
+        while s.thumbs.len() < cells.to_u64() { s.thumbs.push(ui.ImageId { raw: 0 }) }
+        let k = std.num.min(s.scale, 2.0)
+        let _ = asks.try_send(Ask.Strip { count: cells, w: even(TRACK_H * shape * k), h: even(TRACK_H * k), turn: sent.strip })
+    }
+}
+
+/// Sends the orders of the window to the workers.
+priv fn do_work(mut s: CutterState, mut sent: Sent, player: std.sync.Channel<Reel>, jobs: std.sync.Channel<ExportJob>, halt: std.sync.Channel<bool>, o: EditOptions) {
+    let work = std.mem.take(mut s.work)
+    for w in work {
+        match w {
+            .Play => {
+                sent.play += 1
+                let (pw, ph) = s.pixels(PLAY_MOST)
+                let _ = player.try_send(Reel.Play(Play { turn: sent.play, clip: s.clip.clone(), from: s.at, end: s.cut.span.end, speed: s.cut.speed, sound: s.loud(), w: pw, h: ph }))
+            }
+            .Pause => {
+                sent.play += 1
+                let _ = player.try_send(Reel.Stop)
+            }
+            .Halt => {
+                let _ = halt.try_send(true)
+            }
+            .Export => {
+                // An old request to stop does not count for this export.
+                while halt.try_recv() is .Ok(_) {}
+                let _ = jobs.try_send(export_job(s, o))
+            }
+        }
+    }
+}

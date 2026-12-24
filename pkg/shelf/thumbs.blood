@@ -1,0 +1,69 @@
+/// Thumbnails: they load a few per turn, and a bounded cache holds them.
+namespace shelf
+
+/// The most pictures that stay on the GPU. The toolkit has room for 256.
+pub const CACHE_LIMIT: u64 = 96
+
+@derive(Copy) priv struct Thumb {
+    id: ui.ImageId = ui.ImageId { raw: 0 }
+    /// The size of the file's picture.
+    w: u32 = 0
+    h: u32 = 0
+    broken: bool = false
+    modified_ns: i64 = 0
+    /// The turn that showed it last.
+    used: u64 = 0
+}
+
+/// The paths to drop so that at most `limit` stay: the ones that were not used for the longest time.
+pub fn oldest(used: Vec<(str, u64)>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if used.len() <= limit { return out }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..used.len() {
+        let (_, at) = used[i]
+        order.push((at, i))
+    }
+    order.sort_by({ a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    })
+    for k in 0..(used.len() - limit) {
+        let (path, _) = used[order[k].1]
+        out.push(path.clone())
+    }
+    out
+}
+
+/// The size that fits in a box without growth.
+pub fn fit(w: f32, h: f32, box_w: f32, box_h: f32) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 { return (0.0, 0.0) }
+    let k = std.num.min(std.num.min(box_w / w, box_h / h), 1.0)
+    (std.num.max((w * k).floor(), 1.0), std.num.max((h * k).floor(), 1.0))
+}
+
+priv struct Made {
+    small: image.Image
+    w: u32
+    h: u32
+}
+
+/// Reads one file and makes its small picture, at most `max_w` by `max_h` pixels.
+priv fn make_thumb(path: str, kind: desk.EntryKind, max_w: u32, max_h: u32) -> Option<Made> needs { std.sys.Fs, std.sys.Process } {
+    let img = if kind == .Video {
+        let frame = try desk.frame_png(path, 0)
+        let .Ok(png) = frame else { return .None }
+        let decoded = try image.decode(png.view_of(), image.Caps.default())
+        let .Ok(frame_image) = decoded else { return .None }
+        frame_image
+    } else {
+        let loaded = try desk.load_image(picture_path(path, kind))
+        let .Ok(picture) = loaded else { return .None }
+        picture
+    }
+    let (w, h) = (img.w, img.h)
+    let (tw, th) = fit(w.to_f32(), h.to_f32(), max_w.to_f32(), max_h.to_f32())
+    if tw <= 0.0 { return .None }
+    let resampled = try image.resample(img, tw.to_u32(), th.to_u32(), .Box)
+    let .Ok(small) = resampled else { return .None }
+    .Some(Made { small, w, h })
+}

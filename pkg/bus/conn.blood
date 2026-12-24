@@ -1,0 +1,334 @@
+/// One connection to the session bus: login, calls, signals. All waits have a time limit.
+namespace bus
+
+/// The host services that this package uses. `provide { std.sys.Host }` gives all of them.
+pub bundle Sys = { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env }
+/// The services for an open connection. A worker thread can have these, but not `std.sys.Unix`.
+/// So the main thread calls `connect`, and it can move the `Conn` to a worker.
+pub bundle Wire = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// The bus itself, which answers calls such as `AddMatch`.
+priv const BUS: Object = Object { dest: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", iface: "org.freedesktop.DBus" }
+/// Signals that wait in the queue. When it is full, the oldest signal goes.
+priv const MAX_QUEUE: u64 = 256
+priv const READ_SIZE: u64 = 65536
+/// Longest time limit: 30 days. It keeps the clock sums in range.
+priv const MAX_TIMEOUT_MS: u64 = 2_592_000_000
+
+/// An open connection. `close` it. It is not safe to share between threads.
+pub linear struct Conn {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv queue: Vec<Message> = []
+    priv serial: u32 = 0
+    priv token: u64 = 0
+    priv name: str = ""
+    /// Set when the byte stream is no longer usable.
+    priv broken: bool = false
+}
+
+/// One interface of one object of another program.
+@derive(Eq)
+pub struct Object {
+    /// The bus name of the program, for example `org.freedesktop.portal.Desktop`.
+    pub dest: str
+    pub path: str
+    pub iface: str
+}
+
+/// Which signal to wait for. Empty text matches everything.
+pub struct Want {
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    /// The unique name of the sender (`:1.42`).
+    pub sender: str = ""
+}
+
+priv fn Want.fits(w: Want, m: Message) -> bool {
+    (w.path.is_empty() || w.path == m.path) && (w.iface.is_empty() || w.iface == m.iface)
+        && (w.member.is_empty() || w.member == m.member) && (w.sender.is_empty() || w.sender == m.sender)
+}
+
+/// The clock value, in nanoseconds, at which a limit of `ms` ends.
+priv fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + std.num.min<u64>(ms, MAX_TIMEOUT_MS) * 1_000_000
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error { .Io("$e") }
+
+/// The socket paths in a D-Bus address list, in order. Only `unix:path=` has one.
+/// We do not support `unix:abstract=`, because `std` cannot open such a socket.
+pub fn socket_paths(address: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let rest = one[5..].clone()
+        for pair in rest.split(",") {
+            if !pair.starts_with("path=") { continue }
+            let path: str = ""
+            let good = try { std.url.decode_segment(pair[5..], mut path)?; true } catch { std.Malformed { .. } => false }
+            if good && !path.is_empty() { found.push(path) }
+        }
+    }
+    found
+}
+
+/// Connects to the session bus and logs in. It uses `DBUS_SESSION_BUS_ADDRESS`,
+/// or `$XDG_RUNTIME_DIR/bus` when that variable is not set.
+pub fn connect(timeout_ms: u64 = 5000) -> Conn needs { Sys } fails { Error } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(address) && !address.is_empty() {
+        return connect_to(address, timeout_ms)?
+    }
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { fail .NoBus("DBUS_SESSION_BUS_ADDRESS is not set") }
+    connect_path("$dir/bus", timeout_ms)?
+}
+
+/// Connects to the bus at a D-Bus address, for example `unix:path=/run/user/1000/bus`.
+pub fn connect_to(address: str, timeout_ms: u64 = 5000) -> Conn needs { Sys } fails { Error } {
+    let last: Error = .NoBus("the address has no unix:path entry: $address")
+    for path in socket_paths(address) {
+        let got = try connect_path(path, timeout_ms)
+        match move got {
+            .Ok(c) => return c,
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+priv fn connect_path(path: str, timeout_ms: u64) -> Conn needs { Sys } fails { Error } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail .NoBus("$path: ${e.kind.message()}") }
+    login(move fd, deadline_in(timeout_ms))?
+}
+
+/// Makes a logged-in connection from a connected socket. Closes the socket on failure.
+priv fn login(move fd: std.os.Fd, deadline: u64) -> Conn needs { Wire } fails { Error } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_error(e)
+        }
+    }
+    let c = Conn { fd: move fd, poller: move poller }
+    let failed: Option<Error> = try { start(mut c, deadline)?; .None } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        close(move c)
+        fail e.clone()
+    }
+    c
+}
+
+priv fn start(mut c: Conn, deadline: u64) needs { Wire } fails { Error } {
+    try {
+        std.sys.Net.set_nonblocking(c.fd, true)?
+        std.sys.Poll.register(mut c.poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail io_error(e) }
+    let .Some(uid) = std.os.current_euid() else { fail .Auth("there is no user ID") }
+    let id = "$uid"
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    hello.push_str("AUTH EXTERNAL ${std.enc.hex_str(id)}\r\n")
+    c.send_all(hello, deadline)?
+    let answer = c.read_line(deadline)?
+    if answer != "OK" && !answer.starts_with("OK ") { fail .Auth(answer) }
+    let begin = std.bytes.Bytes.new()
+    begin.push_str("BEGIN\r\n")
+    c.send_all(begin, deadline)?
+    let reply = call_by(mut c, BUS, "Hello", [], deadline)?
+    if reply.body.len() != 1 { fail .BadMessage("the bus gave no name") }
+    let .Str(name) = reply.body[0] else { fail .BadMessage("the bus gave no name") }
+    c.name = name.clone()
+}
+
+/// Closes the connection. The bus then forgets our name, match rules and portal sessions.
+pub fn close(move c: Conn) needs { Wire } {
+    let Conn { fd, poller, .. } = move c
+    let _ = (try std.sys.Poll.close(mut poller)).ok()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Our unique name on the bus, for example `:1.42`.
+pub fn Conn.unique_name(c: Conn) -> str { c.name.clone() }
+
+// The byte stream.
+
+/// How often a wait looks whether its task scope is cancelled.
+priv const LOOK_NS: u64 = 200_000_000
+
+/// Waits until the socket is ready or `deadline` passes. A return is only a hint.
+/// A cancelled task scope ends the wait with `.Closed`, because a dialog can stay open for minutes.
+priv fn Conn.wait_ready(mut c: Conn, deadline: u64) needs { Wire } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    if std.tasks.scope_cancelled() { fail .Closed }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut c.poller, mut events, .Some(std.num.min(deadline - now, LOOK_NS))) catch { e => fail io_error(e) }
+}
+
+priv fn Conn.watch(mut c: Conn, flag: std.sys.InterestFlag) needs { Wire } fails { Error } {
+    std.sys.Poll.modify(mut c.poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch { e => fail io_error(e) }
+}
+
+priv fn Conn.send_all(mut c: Conn, tx: std.bytes.Bytes, deadline: u64) needs { Wire } fails { Error } {
+    if c.broken { fail .Closed }
+    // Half a message would confuse the bus, so a failure here ends the connection.
+    c.broken = true
+    let at: u64 = 0
+    while at < tx.len() {
+        let got = try std.sys.Net.send_from(c.fd, tx, at)
+        match got {
+            .Ok(n) => at += n,
+            .Err(e) if e.kind is .WouldBlock => {
+                c.watch(.Writable)?
+                c.wait_ready(deadline)?
+                c.watch(.Readable)?
+            }
+            .Err(e) if e.kind is .BrokenPipe => fail .Closed,
+            .Err(e) => fail io_error(e),
+        }
+    }
+    c.broken = false
+}
+
+/// Reads more bytes into `rx`, and waits for them when there are none.
+priv fn Conn.fill(mut c: Conn, deadline: u64) needs { Wire } fails { Error } {
+    if c.broken { fail .Closed }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+    let got = try std.sys.Net.recv_upto(c.fd, mut c.rx, READ_SIZE)
+    match got {
+        .Ok(0) => {
+            c.broken = true
+            fail .Closed
+        }
+        .Ok(_) => {}
+        .Err(e) if e.kind is .WouldBlock => c.wait_ready(deadline)?,
+        .Err(e) => {
+            c.broken = true
+            fail io_error(e)
+        }
+    }
+}
+
+/// One line of the login, without its line end.
+priv fn Conn.read_line(mut c: Conn, deadline: u64) -> str needs { Wire } fails { Error } {
+    loop {
+        let len = c.rx.len()
+        let at = std.bytes.find_byte(c.rx, 0, len, '\n')
+        if at < len {
+            let line = std.text.from_utf8_lossy(c.rx.view_range(0, at)).trim()
+            c.rx.consume(at + 1)
+            break line
+        }
+        if len > 4096 { fail .Auth("the answer is too long") }
+        c.fill(deadline)?
+    }
+}
+
+/// The next message, of any kind.
+priv fn Conn.read(mut c: Conn, deadline: u64) -> Message needs { Wire } fails { Error } {
+    loop {
+        let got: Result<Option<Message>, Error> = try take_message(mut c.rx)
+        match move got {
+            .Ok(.Some(m)) => break m,
+            .Ok(.None) => c.fill(deadline)?,
+            .Err(e) => {
+                c.broken = true
+                fail e
+            }
+        }
+    }
+}
+
+/// Removes one complete message from the front of `rx`.
+priv fn take_message(mut rx: std.bytes.Bytes) -> Option<Message> fails { Error } {
+    let .Some(len) = frame_len(rx)? else { return .None }
+    if rx.len() < len { return .None }
+    let m = decode(rx.view_range(0, len))?
+    rx.consume(len)
+    .Some(m)
+}
+
+// Calls and signals.
+
+priv fn Conn.next_serial(mut c: Conn) -> u32 {
+    c.serial = if c.serial == std.u32.MAX { 1 } else { c.serial + 1 }
+    c.serial
+}
+
+/// Keeps a signal for later. Refuses a call, because we export no objects. Drops the rest.
+priv fn Conn.put_aside(mut c: Conn, move m: Message, deadline: u64) needs { Wire } fails { Error } {
+    if m.kind is .Signal {
+        if c.queue.len() >= MAX_QUEUE { let _ = (try c.queue.remove(0)).ok() }
+        c.queue.push(move m)
+    } else if m.kind is .Call && m.flags & 1 == 0 {
+        let answer = Message {
+            kind: .Error, flags: 1, serial: c.next_serial(), reply_serial: m.serial, dest: m.sender.clone(),
+            error_name: "org.freedesktop.DBus.Error.UnknownMethod", body: [.Str("this program has no methods")]
+        }
+        c.send_all(encode(answer)?, deadline)?
+    }
+}
+
+priv fn call_by(mut c: Conn, on: Object, member: str, move args: Vec<Value>, deadline: u64) -> Message needs { Wire } fails { Error } {
+    let serial = c.next_serial()
+    let m = Message { kind: .Call, serial, dest: on.dest.clone(), path: on.path.clone(), iface: on.iface.clone(), member: member.clone(), body: move args }
+    c.send_all(encode(m)?, deadline)?
+    loop {
+        let got = c.read(deadline)?
+        if (got.kind is .Return | .Error) && got.reply_serial == serial {
+            if got.kind is .Return { break got }
+            let text: str = ""
+            if got.body.len() > 0 && got.body[0] is .Str(s) { text = s.clone() }
+            fail .Remote { name: got.error_name.clone(), text }
+        }
+        c.put_aside(move got, deadline)?
+    }
+}
+
+/// Calls a method and waits for its reply. The queue keeps signals that arrive before the reply.
+/// Fails with `.Remote` when the other program answers with an error.
+pub fn Conn.call(mut c: Conn, on: Object, member: str, move args: Vec<Value>, timeout_ms: u64 = 5000) -> Message needs { Wire } fails { Error } {
+    let deadline = deadline_in(timeout_ms)
+    call_by(mut c, on, member, move args, deadline)?
+}
+
+/// Reads one property of an object, without its variant.
+pub fn Conn.property(mut c: Conn, on: Object, name: str, timeout_ms: u64 = 5000) -> Value needs { Wire } fails { Error } {
+    let props = Object { iface: "org.freedesktop.DBus.Properties", ..on.clone() }
+    let reply = c.call(props, "Get", [.Str(on.iface.clone()), .Str(name.clone())], timeout_ms)?
+    if reply.body.len() != 1 { fail .BadMessage("a property has no value") }
+    reply.body[0].unwrap()
+}
+
+/// Asks the bus to send us the signals that a match rule selects.
+/// Example: `type='signal',interface='org.example.Thing'`.
+pub fn Conn.add_match(mut c: Conn, rule: str, timeout_ms: u64 = 5000) needs { Wire } fails { Error } {
+    let _ = c.call(BUS, "AddMatch", [.Str(rule.clone())], timeout_ms)?
+}
+
+/// Ends the effect of one `add_match` with the same rule.
+pub fn Conn.remove_match(mut c: Conn, rule: str, timeout_ms: u64 = 5000) needs { Wire } fails { Error } {
+    let _ = c.call(BUS, "RemoveMatch", [.Str(rule.clone())], timeout_ms)?
+}
+
+priv fn wait_signal_by(mut c: Conn, want: Want, deadline: u64) -> Message needs { Wire } fails { Error } {
+    for i in 0..c.queue.len() {
+        if want.fits(c.queue[i]) { return c.queue.remove(i) catch { std.NotFound {} => fail .Closed } }
+    }
+    loop {
+        let m = c.read(deadline)?
+        if m.kind is .Signal && want.fits(m) { break m }
+        c.put_aside(move m, deadline)?
+    }
+}
+
+/// Waits for the first signal that fits `want`. It looks at the queue first.
+/// Other signals stay in the queue. Fails with `.Timeout` when none comes in time.
+pub fn Conn.wait_signal(mut c: Conn, want: Want, timeout_ms: u64) -> Message needs { Wire } fails { Error } {
+    let deadline = deadline_in(timeout_ms)
+    wait_signal_by(mut c, want, deadline)?
+}

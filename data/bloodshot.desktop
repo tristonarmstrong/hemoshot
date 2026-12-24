@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=bloodshot
+Comment=Screenshots, annotation, and screen recording
+Exec=bloodshot history
+Icon=bloodshot
+Categories=Graphics;
+Keywords=screenshot;capture;record;annotate;
+Actions=area;screen;record;settings;
+
+[Desktop Action area]
+Name=Select an Area
+Exec=bloodshot area
+
+[Desktop Action screen]
+Name=Capture the Screen
+Exec=bloodshot screen
+
+[Desktop Action record]
+Name=Record the Screen
+Exec=bloodshot record
+
+[Desktop Action settings]
+Name=Settings
+Exec=bloodshot settings

@@ -1,0 +1,71 @@
+/// Clipboard and process runner. No test touches the real clipboard.
+namespace desk
+
+test "a missing program is named" {
+    provide { std.sys.Host } {
+        let a = try { run(["bloodshot-no-such-program"], 5)?; "" } catch { e => e.message() }
+        assert a == "bloodshot-no-such-program is not installed or not on PATH"
+        let b = try { run_input(["bloodshot-no-such-program"], b"x", 5)?; "" } catch { e => e.message() }
+        assert b == a
+        let c = try { copy_with([["bloodshot-no-such-program"], ["bloodshot-other"]], b"x")?; "" } catch { e => e.message() }
+        assert c == a
+        let d = try { run(["false"], 5)?; "" } catch { e => e.message() }
+        assert d == "false failed: exit code 1"
+    }
+}
+
+test "an export stops while ffmpeg reports nothing" {
+    provide { std.sys.Host } {
+        // The first pass of a GIF is like this.
+        let argv: Vec<str> = ["sh", "-c", "exec sleep 20"]
+        let begin = std.sys.Clock.now()
+        assert !run_export(argv, "/nonexistent/out.gif", 1000, { p => p != 0 })?
+        assert std.sys.Clock.now() - begin < 10_000_000_000
+    }
+}
+
+test "copy does not wait for a background child, and falls back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let out = "${tmp.path()}/clip"
+        defer tmp.close_quiet()
+        // The fake keeps a child alive that inherits its output, as `wl-copy` does.
+        let script = "cat > \"$$1\"; sleep 8 & exit 0"
+        let from = std.sys.Clock.now()
+        copy_with([["false"], ["sh", "-c", script, "sh", out.clone()]], b"hello")?
+        assert std.sys.Clock.now() - from < 4_000_000_000
+        assert std.sys.Fs.read_text(out)? == "hello"
+    }
+}
+
+test "clipboard commands" {
+    assert clip_argvs("image/png")[0] == ["wl-copy", "--type", "image/png"]
+    assert clip_argvs("image/png")[1] == ["xclip", "-selection", "clipboard", "-t", "image/png", "-i"]
+    assert clip_argvs("")[0] == ["wl-copy"]
+}
+
+test "a watched program gets all its input and gives its output" {
+    provide { std.sys.Host } {
+        // More than a pipe holds.
+        let input = std.Vec.zeroed_u8(1_000_000)
+        let got = run_input_watched(["wc", "-c"], input.view_of(), 30) { true }?
+        let .Some(r) = got else { assert false; return }
+        assert (std.bytes.to_str(r.out.view_of()) ?? "").trim() == "1000000"
+        let bad = try { run_input_watched(["false"], input.view_of(), 30) { true }?; "" } catch { e => e.message() }
+        assert bad == "false failed: exit code 1"
+    }
+}
+
+test "a watched program stops, also when it does not read its input" {
+    provide { std.sys.Host } {
+        let input = std.Vec.zeroed_u8(1_000_000)
+        let begin = std.sys.Clock.now()
+        let calls: u64 = 0
+        let got = run_input_watched(["sh", "-c", "exec sleep 20"], input.view_of(), 30) {
+            calls += 1
+            calls < 5
+        }?
+        assert got is .None
+        assert std.sys.Clock.now() - begin < 10_000_000_000
+    }
+}

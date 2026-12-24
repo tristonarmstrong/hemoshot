@@ -1,0 +1,176 @@
+namespace mark
+
+priv fn at(x: f32, y: f32) -> mark.Pt { mark.Pt { x, y } }
+
+priv fn one(kind: mark.Kind, a: mark.Pt, b: mark.Pt) -> mark.Mark { mark.Mark { id: 1, kind, a, b, width: 4.0 } }
+
+test "a scene survives JSON" {
+    let s = mark.Scene { w: 10, h: 20, marks: [mark.Mark { id: 1, kind: .Text, text: "hé" }] }
+    let back = std.json.decode<mark.Scene>(std.json.encode(s))?
+    assert back == s
+}
+
+test "every kind, crop and backdrop survive JSON" {
+    let s = mark.Scene { w: 9, h: 8, crop: .Some(mark.Rect { x: 1.5, y: 2.0, w: 3.0, h: 4.0 }) }
+    s.backdrop = mark.Backdrop { style: 2, pad: 40.0, radius: 12.0, shadow: 30.0 }
+    let kinds: Vec<mark.Kind> = [.Arrow, .Line, .Rect, .Ellipse, .Pen, .Highlight, .Text, .Step, .Pixelate, .Blur, .Focus]
+    for k in kinds {
+        s.marks.push(mark.Mark { id: s.next_id(), kind: k, pts: [at(1.0, 2.25)], text: "a\n\"b\"", filled: true, step: 7 })
+    }
+    assert std.json.decode<mark.Scene>(std.json.encode(s))? == s
+}
+
+test "undo and redo restore scenes, and a new change clears redo" {
+    let h = mark.History.new(10)
+    let s = mark.Scene { w: 1 }
+    assert !h.undo(mut s)
+    h.push(s, 0)
+    s.w = 2
+    h.push(s, 0)
+    s.w = 3
+    assert h.undo(mut s) && s.w == 2
+    assert h.undo(mut s) && s.w == 1
+    assert !h.can_undo() && h.can_redo()
+    assert h.redo(mut s) && s.w == 2
+    h.push(s, 0)
+    s.w = 9
+    assert !h.redo(mut s) && s.w == 9
+    assert h.undo(mut s) && s.w == 2
+}
+
+test "one drag is one undo step" {
+    let h = mark.History.new(10)
+    let s = mark.Scene {}
+    for i in 1..=5u32 {
+        h.push(s, 42)
+        s.w = i
+    }
+    h.push(s, 43)
+    s.w = 50
+    assert h.undo(mut s) && s.w == 5
+    assert h.undo(mut s) && s.w == 0
+    assert !h.can_undo()
+}
+
+test "undo depth is bounded and skips empty steps" {
+    let h = mark.History.new(3)
+    let s = mark.Scene {}
+    for i in 1..=8u32 {
+        h.push(s, 0)
+        s.w = i
+    }
+    h.push(s, 0)
+    let steps: u32 = 0
+    while h.undo(mut s) { steps += 1 }
+    // The last push had no change, so two real steps are left of three.
+    assert steps == 2 && s.w == 6
+}
+
+test "an outline reacts on the line, a filled shape reacts inside" {
+    let r = one(.Rect, at(10.0, 10.0), at(110.0, 60.0))
+    assert r.hit(at(10.0, 30.0), 2.0) && r.hit(at(13.9, 30.0), 2.0)
+    assert !r.hit(at(60.0, 35.0), 2.0) && !r.hit(at(5.0, 30.0), 2.0)
+    r.filled = true
+    assert r.hit(at(60.0, 35.0), 2.0)
+    let e = one(.Ellipse, at(0.0, 0.0), at(100.0, 50.0))
+    assert e.hit(at(0.0, 25.0), 1.0) && e.hit(at(50.0, 50.0), 1.0)
+    assert !e.hit(at(50.0, 25.0), 1.0) && !e.hit(at(2.0, 2.0), 1.0)
+    e.filled = true
+    assert e.hit(at(50.0, 25.0), 1.0) && !e.hit(at(2.0, 2.0), 1.0)
+}
+
+test "lines and pens react near the stroke" {
+    let l = one(.Line, at(0.0, 0.0), at(100.0, 100.0))
+    assert l.hit(at(50.0, 52.0), 1.0) && !l.hit(at(50.0, 60.0), 1.0) && !l.hit(at(110.0, 110.0), 1.0)
+    let p = mark.Mark { kind: .Pen, pts: [at(0.0, 0.0), at(50.0, 0.0), at(50.0, 50.0)], width: 4.0 }
+    assert p.hit(at(51.0, 30.0), 1.0) && !p.hit(at(20.0, 20.0), 1.0)
+    p.pts = [at(5.0, 5.0)]
+    assert p.hit(at(5.0, 6.0), 0.0) && !p.hit(at(9.0, 9.0), 0.0)
+}
+
+test "pick finds the topmost mark" {
+    let low = one(.Pixelate, at(0.0, 0.0), at(50.0, 50.0))
+    let high = one(.Blur, at(25.0, 25.0), at(75.0, 75.0))
+    let s = mark.Scene { w: 100, h: 100, marks: [low, high] }
+    assert s.pick(at(30.0, 30.0), 0.0) == .Some(1)
+    assert s.pick(at(10.0, 10.0), 0.0) == .Some(0)
+    assert s.pick(at(90.0, 90.0), 0.0) == .None
+}
+
+test "bounds include the line width" {
+    let r = one(.Rect, at(110.0, 60.0), at(10.0, 10.0))
+    assert r.frame() == mark.Rect { x: 10.0, y: 10.0, w: 100.0, h: 50.0 }
+    assert r.bounds() == mark.Rect { x: 8.0, y: 8.0, w: 104.0, h: 54.0 }
+    let s = mark.Mark { kind: .Step, a: at(50.0, 50.0), size: 20.0 }
+    assert s.bounds() == mark.Rect { x: 36.0, y: 36.0, w: 28.0, h: 28.0 }
+}
+
+test "shift moves all points" {
+    let m = mark.Mark { kind: .Pen, a: at(1.0, 1.0), pts: [at(2.0, 3.0)] }
+    m.shift(10.0, -1.0)
+    assert m.a == at(11.0, 0.0) && m.pts[0] == at(12.0, 2.0)
+}
+
+test "each handle moves its own sides" {
+    let r = one(.Rect, at(10.0, 10.0), at(30.0, 30.0))
+    let p = at(50.0, 60.0)
+    assert r.resized(.Se, p).frame() == mark.Rect { x: 10.0, y: 10.0, w: 40.0, h: 50.0 }
+    assert r.resized(.E, p).frame() == mark.Rect { x: 10.0, y: 10.0, w: 40.0, h: 20.0 }
+    assert r.resized(.S, p).frame() == mark.Rect { x: 10.0, y: 10.0, w: 20.0, h: 50.0 }
+    // The north-west handle crosses the opposite corner.
+    assert r.resized(.Nw, p).frame() == mark.Rect { x: 30.0, y: 30.0, w: 20.0, h: 30.0 }
+    let l = one(.Line, at(0.0, 0.0), at(9.0, 9.0))
+    assert l.resized(.Start, p).a == p && l.resized(.Start, p).b == at(9.0, 9.0)
+    assert l.grips().len() == 2 && r.grips().len() == 8
+    assert mark.grip_at(r.grips(), at(31.0, 29.0), 4.0) == .Some(.Se)
+    assert mark.grip_at(r.grips(), at(25.0, 25.0), 4.0) == .None
+}
+
+test "resize scales a pen, and flips it past the other side" {
+    let m = mark.Mark { kind: .Pen, pts: [at(0.0, 0.0), at(10.0, 20.0)] }
+    let wide = m.resized(.E, at(30.0, 5.0))
+    assert wide.pts[0] == at(0.0, 0.0) && wide.pts[1] == at(30.0, 20.0)
+    let flipped = m.resized(.E, at(-10.0, 5.0))
+    assert flipped.pts[0] == at(0.0, 0.0) && flipped.pts[1] == at(-10.0, 20.0)
+}
+
+test "text and steps keep their proportions" {
+    let t = mark.Mark { kind: .Text, a: at(10.0, 10.0), b: at(110.0, 40.0), size: 20.0, text: "x" }
+    let big = t.resized(.Se, at(210.0, 41.0))
+    assert big.size == 40.0 && big.frame() == mark.Rect { x: 10.0, y: 10.0, w: 200.0, h: 60.0 }
+    assert t.resized(.Nw, at(60.0, 25.0)).b == t.b
+    let s = mark.Mark { kind: .Step, a: at(50.0, 50.0), size: 20.0 }
+    let grown = s.resized(.E, at(92.0, 50.0))
+    assert grown.size == 40.0 && (grown.frame().x - 36.0).abs() < 0.001
+}
+
+test "a crop stays inside the image and never becomes empty" {
+    let r = mark.normalize_crop(mark.Rect { x: 90.0, y: 90.0, w: -200.0, h: 30.0 }, 100, 100)
+    assert r == mark.Rect { x: 0.0, y: 90.0, w: 90.0, h: 10.0 }
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    let bad: Vec<mark.Rect> = [
+        mark.Rect {},
+        mark.Rect { x: 500.0, y: -500.0, w: 1.0, h: 1.0 },
+        mark.Rect { x: nan, y: nan, w: nan, h: nan },
+        mark.Rect { x: 1.0e30, y: -1.0e30, w: 1.0e30, h: 1.0e30 },
+    ]
+    for b in bad {
+        let c = mark.normalize_crop(b, 100, 50)
+        assert c.w >= 1.0 && c.h >= 1.0 && c.x >= 0.0 && c.y >= 0.0 && c.right() <= 100.0 && c.bottom() <= 50.0
+    }
+    assert mark.normalize_crop(mark.Rect { x: 1.2, y: 1.2, w: 2.0, h: 2.0 }, 9, 9) == mark.Rect { x: 1.0, y: 1.0, w: 3.0, h: 3.0 }
+}
+
+test "step numbers continue from the highest one" {
+    let s = mark.Scene {}
+    assert s.next_step() == 1 && s.next_id() == 1
+    s.marks.push(mark.Mark { id: 5, kind: .Step, step: 4 })
+    s.marks.push(mark.Mark { id: 9, kind: .Rect, step: 80 })
+    assert s.next_step() == 5 && s.next_id() == 10
+}
+
+test "clean removes values that are not finite" {
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    let m = mark.Mark { a: at(nan, 1.0e30), pts: [at(nan, nan)], width: nan, size: nan }.clean()
+    assert m.a == at(0.0, 100000.0) && m.pts[0] == at(0.0, 0.0) && m.width == 0.0 && m.size == 1.0
+}

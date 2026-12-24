@@ -1,0 +1,73 @@
+namespace reel
+
+priv const PART: ScreenArea = ScreenArea { x: 100, y: 50, w: 200, h: 120, image_w: 1920, image_h: 1080 }
+
+test "one screen: the area stays the same" {
+    // The position does not count when the picture shows only this screen.
+    let s = StreamShape { x: .Some(-1920), y: .Some(0), w: 1920, h: 1080, frame_w: 1920, frame_h: 1080 }
+    assert stream_area(PART, s) == .Some(desk.Area { x: 100, y: 50, w: 200, h: 120, source_w: 1920, source_h: 1080 })
+    // A scaled screen: the portal tells 960 x 540, the frames have 1920 x 1080 pixels.
+    let scaled = StreamShape { x: .Some(0), y: .Some(0), w: 960, h: 540, frame_w: 1920, frame_h: 1080 }
+    assert stream_area(PART, scaled) == stream_area(PART, s)
+    // The portal tells nothing.
+    assert stream_area(PART, StreamShape { frame_w: 960, frame_h: 540 }) == .Some(desk.Area { x: 50, y: 25, w: 100, h: 60, source_w: 960, source_h: 540 })
+}
+
+test "two screens: the area moves to its screen" {
+    let a = ScreenArea { x: 2020, y: 100, w: 300, h: 200, image_w: 3200, image_h: 1080 }
+    let right = StreamShape { x: .Some(1920), y: .Some(0), w: 1280, h: 1024, frame_w: 1280, frame_h: 1024 }
+    assert stream_area(a, right) == .Some(desk.Area { x: 100, y: 100, w: 300, h: 200, source_w: 1280, source_h: 1024 })
+    // The other screen does not show it.
+    let left = StreamShape { x: .Some(0), y: .Some(0), w: 1920, h: 1080, frame_w: 1920, frame_h: 1080 }
+    assert stream_area(a, left).is_none()
+    // An area on both screens keeps the part on the recorded one.
+    let both = ScreenArea { x: 1820, w: 200, ..a }
+    assert stream_area(both, left) == .Some(desk.Area { x: 1820, y: 100, w: 100, h: 200, source_w: 1920, source_h: 1080 })
+}
+
+test "two screens with different scales" {
+    // The picture has two pixels for each unit. The second screen has only one pixel for each unit.
+    let a = ScreenArea { x: 2920, y: 200, w: 400, h: 200, image_w: 5760, image_h: 2160, desktop_w: 2880 }
+    let second = StreamShape { x: .Some(1440), y: .Some(0), w: 1440, h: 900, frame_w: 1440, frame_h: 900 }
+    assert stream_area(a, second) == .Some(desk.Area { x: 20, y: 100, w: 200, h: 100, source_w: 1440, source_h: 900 })
+    // The desktop starts left of zero.
+    let moved = ScreenArea { desktop_x: -1440, ..a }
+    let first = StreamShape { x: .Some(-1440), y: .Some(0), w: 1440, h: 900, frame_w: 2880, frame_h: 1800 }
+    assert stream_area(moved, first).is_none()
+}
+
+test "empty and bad areas" {
+    let s = StreamShape { frame_w: 1920, frame_h: 1080 }
+    assert stream_area(ScreenArea {}, s).is_none()
+    assert stream_area(ScreenArea { w: 3, ..PART }, s).is_none()
+    assert stream_area(PART, StreamShape {}).is_none()
+}
+
+test "the frame size in the output of gst-launch" {
+    let text = "Setting pipeline to PAUSED ...\n/GstPipeline:pipeline0/GstPipeWireSrc:src.GstPad:src: caps = video/x-raw, format=(string)BGRx, width=(int)2560, height=(int)1600, framerate=(fraction)0/1\n"
+    assert parse_frame_size(text) == .Some((2560, 1600))
+    assert parse_frame_size("caps = audio/x-raw, rate=(int)48000").is_none()
+    assert parse_frame_size("").is_none()
+}
+
+/// A clear frame with one box of `alpha`.
+priv fn frame(w: u32, h: u32, boxes: [(u32, u32, u32, u32, u8)]) -> image.Image {
+    let px = std.bytes.Bytes.new()
+    for y in 0..h { for x in 0..w {
+        let alpha: u8 = 0
+        for (bx, by, bw, bh, a) in boxes { if x >= bx && x < bx + bw && y >= by && y < by + bh { alpha = a } }
+        px.push_bytes([0, 0, 0, alpha])
+    } }
+    image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+test "the window in a cast frame has no shadow and no empty part" {
+    let shadow: (u32, u32, u32, u32, u8) = (0, 0, 40, 32, 90)
+    assert window_area(frame(80, 60, [shadow, (4, 3, 30, 20, 255)])) == .Some(desk.Area { x: 4, y: 3, w: 30, h: 20, source_w: 80, source_h: 60 })
+    // A window that is a little transparent.
+    assert window_area(frame(80, 60, [shadow, (4, 3, 30, 20, 217)])) == .Some(desk.Area { x: 4, y: 3, w: 30, h: 20, source_w: 80, source_h: 60 })
+    // A full screen window, an empty frame, and a frame that is too small.
+    assert window_area(frame(80, 60, [(0, 0, 80, 60, 255)])).is_none()
+    assert window_area(frame(80, 60, [])).is_none()
+    assert window_area(frame(80, 60, [(1, 1, 4, 4, 255)])).is_none()
+}

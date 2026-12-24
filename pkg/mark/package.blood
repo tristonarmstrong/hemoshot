@@ -1,0 +1,5 @@
+/// The annotation model: marks, scene, undo, hit tests. Pure Blood, no I/O.
+Package {
+    name: "mark"
+    caps: []
+}

@@ -1,0 +1,129 @@
+/// Reed-Solomon correction over GF(256), polynomial 0x11D, first root 1.
+namespace desk
+
+priv struct Field {
+    pub exp: Vec<u8> = []
+    pub log: Vec<u8> = []
+}
+
+priv fn new_field() -> Field {
+    let f = Field {}
+    for _ in 0..512 { f.exp.push(0) }
+    for _ in 0..256 { f.log.push(0) }
+    let x: u32 = 1
+    for i in 0..255 {
+        f.exp[i] = x.to_u8()
+        f.log[x.to_u64()] = i.to_u8()
+        x = x << 1
+        if x >= 256 { x = x ^ 0x11d }
+    }
+    for i in 255..512 {
+        let v = f.exp[i - 255]
+        f.exp[i] = v
+    }
+    f
+}
+
+priv fn Field.mul(f: Field, a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 { return 0 }
+    f.exp[f.log[a.to_u64()].to_u64() + f.log[b.to_u64()].to_u64()]
+}
+
+priv fn Field.div(f: Field, a: u8, b: u8) -> u8 {
+    if a == 0 { return 0 }
+    f.exp[f.log[a.to_u64()].to_u64() + 255 - f.log[b.to_u64()].to_u64()]
+}
+
+/// The value of a polynomial with the lowest power first.
+priv fn eval_low(f: Field, poly: [u8], x: u8) -> u8 {
+    let acc: u8 = 0
+    let i = poly.len()
+    while i > 0 {
+        i -= 1
+        acc = f.mul(acc, x) ^ poly[i]
+    }
+    acc
+}
+
+priv fn syndromes(f: Field, block: [u8], ecc: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let clean = true
+    for i in 0..ecc {
+        let root = f.exp[i]
+        let acc: u8 = 0
+        for k in 0..block.len() { acc = f.mul(acc, root) ^ block[k] }
+        if acc != 0 { clean = false }
+        out.push(acc)
+    }
+    clean
+}
+
+/// The error locator polynomial, lowest power first (Berlekamp-Massey).
+priv fn locator(f: Field, syn: [u8]) -> Vec<u8> {
+    let n = syn.len()
+    let c: Vec<u8> = []
+    let b: Vec<u8> = []
+    for i in 0..=n {
+        let v: u8 = if i == 0 { 1 } else { 0 }
+        c.push(v)
+        b.push(v)
+    }
+    let degree: u64 = 0
+    let shift: u64 = 1
+    let last: u8 = 1
+    for i in 0..n {
+        let delta = syn[i]
+        for k in 1..=degree { delta = delta ^ f.mul(c[k], syn[i - k]) }
+        if delta == 0 {
+            shift += 1
+            continue
+        }
+        let scale = f.div(delta, last)
+        let old = c.clone()
+        for k in shift..=n { c[k] = c[k] ^ f.mul(scale, b[k - shift]) }
+        if 2 * degree <= i {
+            degree = i + 1 - degree
+            b = move old
+            last = delta
+            shift = 1
+        } else {
+            shift += 1
+        }
+    }
+    let out: Vec<u8> = []
+    for i in 0..=degree { out.push(c[i]) }
+    out
+}
+
+/// Corrects `block` in place (data then ECC). False means too many errors.
+priv fn rs_correct(f: Field, mut block: Vec<u8>, ecc: u64) -> bool {
+    let syn: Vec<u8> = []
+    if syndromes(f, block.view_of(), ecc, mut syn) { return true }
+    let lambda = locator(f, syn.view_of())
+    let errors = lambda.len() - 1
+    if errors == 0 || 2 * errors > ecc { return false }
+    let omega: Vec<u8> = []
+    for i in 0..ecc {
+        let acc: u8 = 0
+        for k in 0..lambda.len() {
+            if k <= i { acc = acc ^ f.mul(lambda[k], syn[i - k]) }
+        }
+        omega.push(acc)
+    }
+    let derivative: Vec<u8> = []
+    for i in 1..lambda.len() { derivative.push(if i % 2 == 1 { lambda[i] } else { 0 }) }
+    let n = block.len()
+    let found: u64 = 0
+    for p in 0..n {
+        let power = n - 1 - p
+        let inverse = f.exp[(255 - power % 255) % 255]
+        if eval_low(f, lambda.view_of(), inverse) != 0 { continue }
+        let slope = eval_low(f, derivative.view_of(), inverse)
+        if slope == 0 { return false }
+        let x = f.exp[power % 255]
+        let value = f.mul(x, f.div(eval_low(f, omega.view_of(), inverse), slope))
+        block[p] = block[p] ^ value
+        found += 1
+    }
+    found == errors && syndromes(f, block.view_of(), ecc, mut syn)
+}

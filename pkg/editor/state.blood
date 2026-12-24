@@ -1,0 +1,614 @@
+/// The state of the editor. This file has no window code, so tests can use it directly.
+namespace editor
+
+/// Work that the editor asks for. The caller of the editor does it and then calls `State.done`.
+@derive(Copy, Eq, Show) pub enum Job { Copy, Save, SaveAs, SaveProject, OpenImage, OpenProject, Ocr, Qr, Upload }
+
+/// The text while the job runs.
+pub fn Job.progress(j: Job) -> str {
+    match j {
+        .Copy => "Copying the picture"
+        .Save | .SaveAs => "Saving the picture"
+        .SaveProject => "Saving the project"
+        .OpenImage => "Opening a picture"
+        .OpenProject => "Opening a project"
+        .Ocr => "Reading the text"
+        .Qr => "Looking for a QR code"
+        .Upload => "Uploading"
+    }
+}
+
+/// The result of a job. The text shows in a message.
+@derive(Eq) pub enum Outcome { Done(str), Failed(str), Cancelled }
+
+@derive(Copy, Eq, Show) pub enum Tone { Busy, Good, Bad }
+
+@derive(Eq) pub struct Toast {
+    pub text: str
+    pub tone: Tone
+    /// The host time when it goes away. Zero means that the window did not set it yet.
+    pub until_ns: u64 = 0
+}
+
+@derive(Copy, Eq, Show) pub enum Menu { None, More, Color }
+
+/// A question about changes that are not saved, and what comes after it.
+@derive(Copy, Eq) pub enum Ask { None, Close, Open(Job) }
+
+/// What the pressed mouse button does. Points are in image pixels, except in `Pan`.
+@derive(Copy, Eq) priv enum Gesture {
+    None
+    /// `made` is true when the new mark exists.
+    Draw { from: mark.Pt, made: bool }
+    /// `inside` is true if the press was in an empty part of the selected mark.
+    Move { from: mark.Pt, moved: bool, inside: bool }
+    Resize { handle: mark.Handle, moved: bool }
+    Pan { from: mark.Pt, look: mark.Pt }
+    TextPick
+    CropNew { from: mark.Pt }
+    CropMove { from: mark.Pt, start: mark.Rect }
+    CropSize { handle: mark.Handle, start: mark.Rect }
+}
+
+pub struct State {
+    pub image: image.Image = image.Image { w: 0, h: 0, pixels: [] }
+    /// The window title and the name in the top bar.
+    pub title: str = "bloodshot"
+    pub scene: mark.Scene = mark.Scene {}
+    /// The picture is a new capture that is in no file and not in the clipboard.
+    pub unsaved: bool = false
+    pub tool: Tool = .Select
+    /// The id of the selected mark. Zero means none.
+    pub picked: u64 = 0
+    pub typing: Option<Typing> = .None
+    /// The rectangle of the crop tool before the user applies it.
+    pub crop: mark.Rect = mark.Rect {}
+    pub stage: Stage = Stage {}
+    /// Points for each image pixel. Zero means that the picture fits the view.
+    pub zoom: f32 = 0.0
+    pub panel: bool = false
+    pub menu: Menu = .None
+    pub ask: Ask = .None
+    pub toast: Option<Toast> = .None
+    /// The job that the caller does now.
+    pub running: Option<Job> = .None
+    /// The user wants the running job to stop. The caller of the editor reads it.
+    pub stop: bool = false
+    /// True when the window must close.
+    pub quit: bool = false
+    /// The caret is visible in this half second.
+    pub blink: bool = true
+    pub cursor: ui.PointerCursor = .Default
+    /// Text for the clipboard, and a request to paste. The window does both.
+    pub clip_out: Option<str> = .None
+    pub want_paste: bool = false
+    /// The text in the color field.
+    pub hex_text: str = ""
+    /// The canvas shows an old picture.
+    pub stale: bool = true
+    /// The picture on the GPU, and its place on the canvas. The window sets both.
+    pub shot: ui.ImageId = ui.ImageId { raw: 0 }
+    pub shot_at: mark.Rect = mark.Rect {}
+    /// The caret to draw. The window sets it, because it needs the font.
+    pub mark_caret: Option<Caret> = .None
+    /// How much larger the marks are on this image. 1 is a normal window.
+    pub unit: f32 = 1.0
+    priv win_w: f32 = 1200.0
+    priv win_h: f32 = 800.0
+    priv scale: f32 = 1.0
+    priv look: mark.Pt = mark.Pt {}
+    priv looks: Vec<Look> = first_looks(1.0)
+    priv history: mark.History = mark.History.new(200)
+    priv tag: u64 = 0
+    priv last_code: u64 = 0
+    priv gesture: Gesture = .None
+    /// The mark at the start of a move or a resize.
+    priv origin: mark.Mark = mark.Mark {}
+    /// The scene of the last save, and of the save that runs.
+    priv saved: mark.Scene = mark.Scene {}
+    priv sent: mark.Scene = mark.Scene {}
+    /// The next job for the caller. It waits for one frame, so that the user sees the message first.
+    priv queue: Option<Job> = .None
+    priv queue_shown: bool = false
+}
+
+/// The sizes of the parts around the canvas, in points.
+pub const TOP_H: f32 = 52.0
+pub const PROPS_H: f32 = 44.0
+pub const FOOT_H: f32 = 28.0
+pub const RAIL_W: f32 = 52.0
+pub const PANEL_W: f32 = 248.0
+
+/// An editor without a picture. The window shows how to open one.
+pub fn State.empty() -> State { State {} }
+
+/// An editor with a new picture.
+pub fn State.new(move img: image.Image, title: str) -> State {
+    let s = State {}
+    s.open(move img, mark.Scene {}, title)
+    s
+}
+
+/// Shows another picture. Use an empty scene for a new picture, or the scene of a project.
+pub fn State.open(mut s: State, move img: image.Image, move scene: mark.Scene, title: str) {
+    scene.w = img.w
+    scene.h = img.h
+    s.unit = std.f32.clamp(std.num.max(img.w, img.h).to_f32() / 1600.0, 1.0, 4.0)
+    s.looks = first_looks(s.unit)
+    s.image = move img
+    s.saved = scene.clone()
+    s.unsaved = false
+    s.scene = move scene
+    s.title = title.clone()
+    s.tool = .Select
+    s.picked = 0
+    s.typing = .None
+    s.zoom = 0.0
+    s.menu = .None
+    s.ask = .None
+    s.gesture = .None
+    s.history.clear()
+    s.last_code = 0
+    s.stale = true
+    s.place()
+}
+
+pub fn State.has_image(s: State) -> bool { s.image.w > 0 && s.image.h > 0 }
+
+/// True if the window has something that is not saved: marks, or a new capture.
+pub fn State.dirty(s: State) -> bool { s.unsaved || s.scene != s.saved }
+
+pub fn State.can_undo(s: State) -> bool { s.history.can_undo() }
+pub fn State.can_redo(s: State) -> bool { s.history.can_redo() }
+
+/// The finished picture in full size.
+pub fn State.export(s: State) -> image.Image needs { paint.Glyphs } fails { image.Error } {
+    paint.render(s.image, s.scene, 0, 0)?
+}
+
+/// Asks the caller to do `job`. Only one job runs at a time.
+pub fn State.request(mut s: State, job: Job) {
+    if s.running is .Some(_) || s.queue is .Some(_) { return }
+    if !s.has_image() && !(job is .OpenImage | .OpenProject) { return }
+    s.queue = .Some(job)
+    s.queue_shown = false
+    s.toast = .Some(Toast { text: job.progress(), tone: .Busy })
+}
+
+/// Gives the next job to the caller. The caller must call `done` for it, now or later.
+pub fn State.take_job(mut s: State) -> Option<Job> {
+    if s.queue is .None { return .None }
+    if !s.queue_shown {
+        s.queue_shown = true
+        return .None
+    }
+    let job = s.queue
+    s.queue = .None
+    s.running = job
+    s.stop = false
+    s.sent = s.scene.clone()
+    job
+}
+
+/// True for a job that waits for another program. The user can stop it.
+pub fn Job.stops(j: Job) -> bool { j is .Upload | .Ocr }
+
+/// Stops such a job. False if there is none.
+fn State.stop_job(mut s: State) -> bool {
+    if s.queue is .Some(j) && j.stops() {
+        s.queue = .None
+        s.toast = .None
+        return true
+    }
+    if s.running is .Some(j) && j.stops() {
+        s.stop = true
+        return true
+    }
+    false
+}
+
+/// True while a job waits for its first frame.
+priv fn job_waits(s: State) -> bool { s.queue is .Some(_) }
+
+/// The result of the job from `take_job`.
+pub fn State.done(mut s: State, move result: Outcome) {
+    let job = s.running
+    s.running = .None
+    let next = s.ask
+    let good = result is .Done(_)
+    match move result {
+        .Done(text) => s.say(text, .Good)
+        .Failed(text) => s.say(text, .Bad)
+        .Cancelled => { s.toast = .None }
+    }
+    if good && job is .Some(.Save) | .Some(.SaveAs) | .Some(.SaveProject) | .Some(.Copy) | .Some(.Upload) { s.unsaved = false }
+    if !(job is .Some(.Save) | .Some(.SaveAs) | .Some(.SaveProject)) { return }
+    if good { s.saved = s.sent.clone() }
+    if next is .None { return }
+    s.ask = .None
+    if !good { return }
+    if next is .Close { s.quit = true }
+    if next is .Open(j) { s.request(j) }
+}
+
+/// Shows a short message.
+pub fn State.say(mut s: State, text: str, tone: Tone) {
+    s.toast = if text.is_empty() { .None } else { .Some(Toast { text: text.clone(), tone }) }
+}
+
+// ---- Layout
+
+/// The part of the image on the canvas. The crop tool shows all of it.
+priv fn shown_crop(s: State) -> mark.Rect {
+    if s.tool is .Crop { mark.Rect { w: s.image.w.to_f32(), h: s.image.h.to_f32() } } else { s.scene.visible(s.image.w, s.image.h) }
+}
+
+priv fn framed(s: State) -> bool { s.scene.backdrop.style != 0 && !(s.tool is .Crop) }
+
+/// Calculates the place of the picture again.
+fn State.place(mut s: State) {
+    let w = std.f32.max(s.win_w - RAIL_W - (if s.panel { PANEL_W } else { 0.0 }), 1.0)
+    let h = std.f32.max(s.win_h - TOP_H - PROPS_H - FOOT_H, 1.0)
+    let pad = if framed(s) { s.scene.backdrop.pad.round() } else { 0.0 }
+    s.stage = layout(w, h, s.scale, shown_crop(s), pad, s.zoom, s.look)
+    s.look = mark.Pt { x: (w / 2.0 - s.stage.x) / s.stage.z, y: (h / 2.0 - s.stage.y) / s.stage.z }
+}
+
+/// Call this when the window has another size.
+pub fn State.resize(mut s: State, w: f32, h: f32, scale: f32) {
+    if s.win_w == w && s.win_h == h && s.scale == scale { return }
+    s.win_w = w
+    s.win_h = h
+    s.scale = std.f32.max(scale, 0.5)
+    s.place()
+}
+
+pub fn State.window_size(s: State) -> mark.Pt { mark.Pt { x: s.win_w, y: s.win_h } }
+
+/// Changes the zoom. The picture stays in its place under `at`.
+fn State.zoom_to(mut s: State, z: f32, at: mark.Pt) {
+    let old = s.stage
+    let new = std.f32.clamp(z, 0.05 / s.scale, 8.0 / s.scale)
+    let cx = (at.x - old.x) / old.z
+    let cy = (at.y - old.y) / old.z
+    s.zoom = new
+    s.look = mark.Pt { x: cx + (old.w / 2.0 - at.x) / new, y: cy + (old.h / 2.0 - at.y) / new }
+    s.place()
+}
+
+priv fn middle(s: State) -> mark.Pt { mark.Pt { x: s.stage.w / 2.0, y: s.stage.h / 2.0 } }
+
+// ---- Marks
+
+/// The position of a mark in the scene.
+priv fn at_id(s: State, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..s.scene.marks.len() { if s.scene.marks[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.selected(s: State) -> Option<u64> { at_id(s, s.picked) }
+
+/// Saves the scene for undo. Changes with the same `code`, one after the other, are one step.
+/// Code 0 is always a new step.
+fn State.record(mut s: State, code: u64) {
+    if code == 0 || code != s.last_code { s.tag += 1 }
+    s.last_code = code
+    s.history.push(s.scene, s.tag)
+    s.stale = true
+}
+
+priv const CODE_NUDGE: u64 = 1
+priv const CODE_LOOK: u64 = 2
+priv const CODE_WALL: u64 = 20
+priv const CODE_TYPE: u64 = 40
+
+/// Forgets a selection or a text that undo removed.
+fn State.settle(mut s: State) {
+    if s.selected() is .None { s.picked = 0 }
+    if s.typing.clone() is .Some(t) {
+        if at_id(s, t.id) is .Some(i) {
+            let n = s.scene.marks[i].text.len()
+            s.typing = .Some(Typing { id: t.id, caret: n, anchor: n })
+        } else { s.typing = .None }
+    }
+    if s.tool is .Crop { s.crop = s.scene.visible(s.image.w, s.image.h) }
+    s.last_code = 0
+    s.stale = true
+    s.place()
+}
+
+fn State.remove(mut s: State, id: u64) {
+    if at_id(s, id) is .Some(i) {
+        let _ = s.scene.marks.remove(i) ?? mark.Mark {}
+        s.stale = true
+    }
+    if s.picked == id { s.picked = 0 }
+}
+
+/// The kind that the properties bar shows: the selected mark, or the tool.
+pub fn State.kind(s: State) -> Option<mark.Kind> {
+    if s.selected() is .Some(i) { return .Some(s.scene.marks[i].kind) }
+    s.tool.kind()
+}
+
+/// The values that the properties bar shows.
+pub fn State.current(s: State) -> Look {
+    if s.selected() is .Some(i) {
+        let m = s.scene.marks[i]
+        return Look { ink: m.ink, width: m.width, size: m.size, filled: m.filled }
+    }
+    if s.tool.kind() is .Some(k) { s.looks[index(k)] } else { Look {} }
+}
+
+/// Gives a look to the selected mark, and to the next marks of the same kind.
+fn State.set_look(mut s: State, look: Look, code: u64) needs { paint.Glyphs } {
+    let .Some(k) = s.kind() else { return }
+    if look == s.current() { return }
+    s.looks[index(k)] = look
+    if s.selected() is .Some(i) {
+        s.record(code)
+        s.scene.marks[i].ink = look.ink
+        s.scene.marks[i].width = look.width
+        s.scene.marks[i].size = look.size
+        s.scene.marks[i].filled = look.filled
+        if k is .Text { paint.fit_text(mut s.scene.marks[i]) }
+    }
+}
+
+/// The lowest and highest value of a slider.
+pub fn State.range(s: State, p: Prop) -> (f32, f32) {
+    let u = s.unit
+    match p {
+        .Opacity => (10.0, 100.0)
+        .Width => (1.0, (32.0 * u).round())
+        .Size => (10.0, (120.0 * u).round())
+        .Pad => (0.0, (240.0 * u).round())
+        .Radius => (0.0, (64.0 * u).round())
+        .Shadow => (0.0, (120.0 * u).round())
+    }
+}
+
+pub fn State.value(s: State, p: Prop) -> f32 {
+    let look = s.current()
+    let b = s.scene.backdrop
+    match p {
+        .Opacity => (look.ink.a.to_f32() / 2.55).round()
+        .Width => look.width
+        .Size => look.size
+        .Pad => b.pad
+        .Radius => b.radius
+        .Shadow => b.shadow
+    }
+}
+
+/// Sets the value of a slider. `first` is true at the start of a drag.
+fn State.set_value(mut s: State, p: Prop, raw: f32, first: bool) needs { paint.Glyphs } {
+    if first { s.last_code = 0 }
+    let (lo, hi) = s.range(p)
+    let v = std.f32.clamp(raw, lo, hi).round()
+    if v == s.value(p) { return }
+    let look = s.current()
+    let b = s.scene.backdrop
+    match p {
+        .Opacity => {
+            look.ink.a = (v * 2.55 + 0.5).to_u8()
+            s.set_look(look, CODE_LOOK + 1)
+        }
+        .Width => {
+            look.width = v
+            s.set_look(look, CODE_LOOK + 2)
+        }
+        .Size => {
+            look.size = v
+            s.set_look(look, CODE_LOOK + 3)
+        }
+        .Pad => {
+            b.pad = v
+            s.set_wall(b, CODE_WALL + 1)
+        }
+        .Radius => {
+            b.radius = v
+            s.set_wall(b, CODE_WALL + 2)
+        }
+        .Shadow => {
+            b.shadow = v
+            s.set_wall(b, CODE_WALL + 3)
+        }
+    }
+}
+
+fn State.set_wall(mut s: State, b: mark.Backdrop, code: u64) {
+    if b == s.scene.backdrop { return }
+    s.record(code)
+    s.scene.backdrop = b
+    s.place()
+}
+
+/// The backdrop with another color. The first one also gets normal sizes.
+fn State.pick_wall(mut s: State, style: u8, w: Wall) {
+    let b = s.scene.backdrop
+    if style != 0 && b.pad == 0.0 && b.radius == 0.0 && b.shadow == 0.0 {
+        b.pad = (72.0 * s.unit).round()
+        b.radius = (14.0 * s.unit).round()
+        b.shadow = (44.0 * s.unit).round()
+    }
+    b.style = style
+    if style != 0 {
+        b.from = ink_of(w.from, 255)
+        b.to = ink_of(w.to, 255)
+    }
+    s.set_wall(b, 0)
+}
+
+// ---- Tools
+
+pub fn State.set_tool(mut s: State, t: Tool) {
+    s.finish_typing()
+    s.gesture = .None
+    s.menu = .None
+    s.picked = 0
+    if !s.has_image() || t == s.tool { return }
+    s.tool = t
+    if t is .Crop { s.crop = s.scene.visible(s.image.w, s.image.h) }
+    s.stale = true
+    s.place()
+}
+
+fn State.apply_crop(mut s: State) {
+    let r = mark.normalize_crop(s.crop, s.image.w, s.image.h)
+    let full = r.w == s.image.w.to_f32() && r.h == s.image.h.to_f32()
+    let next: Option<mark.Rect> = if full { .None } else { .Some(r) }
+    if next != s.scene.crop {
+        s.record(0)
+        s.scene.crop = next
+    }
+    s.tool = .Select
+    s.stale = true
+    s.place()
+}
+
+/// True if the crop tool shows a rectangle that is smaller than the image.
+pub fn State.crop_is_part(s: State) -> bool {
+    let r = mark.normalize_crop(s.crop, s.image.w, s.image.h)
+    r.w != s.image.w.to_f32() || r.h != s.image.h.to_f32()
+}
+
+// ---- Text
+
+fn State.start_typing(mut s: State, id: u64, caret: u64) {
+    s.picked = id
+    s.typing = .Some(Typing { id, caret, anchor: caret })
+    s.blink = true
+    s.stale = true
+}
+
+/// Stops the text input. A text without characters goes away.
+pub fn State.finish_typing(mut s: State) {
+    let .Some(t) = s.typing.clone() else { return }
+    s.typing = .None
+    s.gesture = .None
+    s.stale = true
+    if at_id(s, t.id) is .Some(i) && s.scene.marks[i].text.trim().is_empty() { s.remove(t.id) }
+}
+
+/// Replaces the selected text.
+fn State.write(mut s: State, text: str) needs { paint.Glyphs } {
+    let .Some(t) = s.typing.clone() else { return }
+    let .Some(i) = at_id(s, t.id) else { return }
+    let put = tidy(text)
+    if put.is_empty() && t.caret == t.anchor {
+        if !t.draft.is_empty() {
+            s.typing = .Some(Typing { draft: "", draft_caret: 0, ..t })
+            s.stale = true
+        }
+        return
+    }
+    if t.run == 0 {
+        s.last_code = 0
+        t.run = 1
+    }
+    s.record(CODE_TYPE)
+    let old = s.scene.marks[i].text.clone()
+    let from = t.from()
+    s.scene.marks[i].text = splice(old, from, t.to(), put)
+    paint.fit_text(mut s.scene.marks[i])
+    let caret = from + put.len()
+    s.typing = .Some(Typing { id: t.id, caret, anchor: caret, run: if put.is_empty() { 0 } else { 1 } })
+    s.blink = true
+}
+
+/// One key while the user writes.
+fn State.typing_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { paint.Glyphs } {
+    let .Some(t) = s.typing.clone() else { return }
+    let .Some(i) = at_id(s, t.id) else { return }
+    let text = s.scene.marks[i].text.clone()
+    s.blink = true
+    if walk(mut t, text, s.scene.marks[i].size, key, mods) {
+        s.typing = .Some(move t)
+        return
+    }
+    match key {
+        .Escape => s.finish_typing()
+        .Enter => if mods.cmd { s.finish_typing() } else { s.write("\n") }
+        .Space => s.write(" ")
+        .Tab => s.write("\t")
+        .Backspace | .Delete => {
+            if t.caret == t.anchor {
+                t.anchor = match key {
+                    .Backspace => if mods.cmd { word_before(text, t.caret) } else { before(text, t.caret) }
+                    _ => if mods.cmd { word_after(text, t.caret) } else { after(text, t.caret) }
+                }
+            }
+            if t.caret == t.anchor { return }
+            // One run of deleted characters is one undo step.
+            let run = s.last_code == CODE_TYPE + 1
+            let from = t.from()
+            let to = t.to()
+            s.typing = .Some(move t)
+            if !run { s.last_code = 0 }
+            s.erase(from, to)
+        }
+        .Char { ch } if mods.cmd => {
+            if ch == 'a' {
+                s.typing = .Some(Typing { id: t.id, caret: text.len(), anchor: 0 })
+            } else if ch == 'v' {
+                s.want_paste = true
+            } else if (ch == 'c' || ch == 'x') && t.caret != t.anchor {
+                s.clip_out = .Some("${text[t.from()..t.to()]}")
+                if ch == 'x' {
+                    s.last_code = 0
+                    s.erase(t.from(), t.to())
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn State.erase(mut s: State, from: u64, to: u64) needs { paint.Glyphs } {
+    let .Some(t) = s.typing.clone() else { return }
+    let .Some(i) = at_id(s, t.id) else { return }
+    s.record(CODE_TYPE + 1)
+    let old = s.scene.marks[i].text.clone()
+    s.scene.marks[i].text = splice(old, from, to, "")
+    paint.fit_text(mut s.scene.marks[i])
+    s.typing = .Some(Typing { id: t.id, caret: from, anchor: from })
+}
+
+/// The scene with the unfinished text of an input method.
+priv fn drawn_marks(s: State) -> mark.Scene needs { paint.Glyphs } {
+    let out = s.scene.clone()
+    if s.typing.clone() is .Some(t) && !t.draft.is_empty() && at_id(s, t.id) is .Some(i) {
+        let old = out.marks[i].text.clone()
+        out.marks[i].text = splice(old, t.from(), t.to(), t.draft)
+        paint.fit_text(mut out.marks[i])
+    }
+    out
+}
+
+/// The caret on the canvas, and the boxes of the selected text or of the unfinished text.
+@derive(Eq) pub struct Caret { pub at: mark.Rect = mark.Rect {}, pub spans: Vec<mark.Rect> = [], pub draft: bool = false }
+
+pub fn State.caret(s: State) -> Option<Caret> needs { paint.Glyphs } {
+    let .Some(t) = s.typing.clone() else { return .None }
+    let .Some(i) = at_id(s, t.id) else { return .None }
+    let m = s.scene.marks[i]
+    let draft = !t.draft.is_empty()
+    let text = if draft { splice(m.text, t.from(), t.to(), t.draft) } else { m.text.clone() }
+    let from = t.from()
+    let to = if draft { from + t.draft.len() } else { t.to() }
+    let at = paint.caret(text, m.size, if draft { from + std.num.min(t.draft_caret, t.draft.len()) } else { t.caret })
+    let out = Caret { at: s.stage.rect(mark.Rect { x: at.x + m.a.x, y: at.y + m.a.y, w: at.w, h: at.h }), draft }
+    let p = from
+    while p < to {
+        let end = std.num.min(line_end(text, p), to)
+        let a = paint.caret(text, m.size, p)
+        let b = paint.caret(text, m.size, end)
+        // A selected line end shows as a thin part.
+        let w = b.x - a.x + (if end < to { m.size * 0.25 } else { 0.0 })
+        out.spans.push(s.stage.rect(mark.Rect { x: a.x + m.a.x, y: a.y + m.a.y, w, h: a.h }))
+        p = end + 1
+    }
+    .Some(move out)
+}

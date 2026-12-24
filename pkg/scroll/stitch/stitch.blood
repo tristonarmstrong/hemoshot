@@ -1,0 +1,415 @@
+/// Joins the frames of a page that moves up into one tall picture. Pure: no screen, no files.
+///
+/// The method: compare the new frame with the last accepted frame. Rows that stay at the same place
+/// at the top and at the bottom are fixed parts. In the middle, find the vertical shift. First, a row
+/// signature selects a few shifts. Then, the pixels of those shifts are compared. If more than one
+/// shift fits, the stitcher adds nothing.
+namespace scroll.stitch
+
+/// What `Stitcher.add` did with a frame.
+@derive(Copy, Eq, Show) pub enum Step {
+    /// Nothing new: the page did not move, or it moved over rows that the picture has already.
+    Same
+    /// The picture is taller by this number of rows. The first frame gives all its rows.
+    Added { rows: u32 }
+    /// The frame does not overlap the last accepted frame, or more than one shift fits.
+    /// The picture does not change. It continues when the overlap returns.
+    Lost
+    /// The picture reached its limit. It does not take more rows.
+    Full
+}
+
+/// The largest height of a picture.
+pub const MAX_ROWS: u64 = 30_000
+/// The largest size of the pixels of a picture, so that all data stays near 400 MB.
+priv const MAX_BYTES: u64 = 256 * 1024 * 1024
+/// The number of parts in the signature of a row.
+priv const SEG: u64 = 16
+/// Two gray values that differ by more than this are different. Video noise is smaller.
+priv const NOISE: i32 = 24
+/// The number of shifts that the pixel check reads.
+priv const CHECKS: u64 = 24
+
+/// A frame in the form that the search needs.
+priv struct Gray {
+    /// One gray value for each pixel.
+    luma: Vec<u8> = []
+    /// `SEG` sums of gray values for each row.
+    sums: Vec<u32> = []
+    /// One bit for each part of a row that has an edge in it.
+    ink: Vec<u32> = []
+    /// The number of edges in each row.
+    edges: Vec<u32> = []
+}
+
+pub struct Stitcher {
+    priv limit: u64 = MAX_ROWS
+    priv w: u64 = 0
+    priv h: u64 = 0
+    /// The first frame. It is empty after the page moves.
+    priv base: Vec<u8> = []
+    /// The rows of the page, without the fixed bottom part.
+    priv body: std.bytes.Bytes
+    /// The fixed bottom part that goes after `body`.
+    priv tail: Vec<u8> = []
+    /// The number of rows in `body`.
+    priv end: i64 = 0
+    /// Where the last accepted frame is, in rows below the first frame.
+    priv pos: i64 = 0
+    /// The height of the fixed bottom part.
+    priv foot: u64 = 0
+    priv moved: bool = false
+    priv full: bool = false
+    priv last: Gray
+}
+
+/// A stitcher for a picture of at most `limit` rows.
+pub fn stitcher(limit: u64 = MAX_ROWS) -> Stitcher {
+    Stitcher { limit: std.num.min(limit, MAX_ROWS), body: std.bytes.Bytes.new(), last: Gray {} }
+}
+
+/// The height that `finish` gives now.
+pub fn Stitcher.rows(s: Stitcher) -> u64 {
+    if !s.moved { return s.h }
+    s.end.to_u64() + s.tail.len() / (s.w * 4)
+}
+
+/// Gives the picture. Before the first frame, the picture is empty.
+pub fn Stitcher.finish(move s: Stitcher) -> image.Image {
+    let Stitcher { w, h, base, body, tail, end, moved, .. } = move s
+    if !moved { return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move base } }
+    let rows = end.to_u64() + tail.len() / (w * 4)
+    body.push_bytes(tail.view_of())
+    image.Image { w: w.to_u32(), h: rows.to_u32(), pixels: std.bytes.Bytes.into_vec(move body) }
+}
+
+/// Takes one frame. All frames must have the size of the first one.
+pub fn Stitcher.add(mut s: Stitcher, frame: image.Image) -> Step {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if w == 0 || h == 0 || frame.pixels.len() != w * h * 4 { return .Lost }
+    if s.h == 0 { return s.start(frame) }
+    if s.full { return .Full }
+    if w != s.w || h != s.h { return .Lost }
+    let now = gray(frame.pixels.view_of(), w, h)
+    if same_bytes(now.luma.view_of(), s.last.luma.view_of()) { return .Same }
+    match find_shift(s.last, now, w, h) {
+        .Still { sure } => {
+            // Before the page moves, a frame with a small change takes the place of the first one.
+            // So a bar or a menu that goes away does not stay in the picture.
+            if sure && !s.moved {
+                s.base = copy_of(frame.pixels.view_of())
+                s.last = move now
+            }
+            .Same
+        }
+        .None => {
+            // An overlay that goes away before the first move: most rows with text did not change.
+            if !s.moved && mostly_same(s.last, now, w, h) {
+                s.base = copy_of(frame.pixels.view_of())
+                s.last = move now
+                return .Same
+            }
+            .Lost
+        }
+        .Move { rows, foot } => {
+            let step = s.take(frame, rows, foot)
+            s.last = move now
+            step
+        }
+    }
+}
+
+priv fn Stitcher.start(mut s: Stitcher, frame: image.Image) -> Step {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    s.limit = std.num.min(s.limit, MAX_BYTES / (w * 4))
+    if h > s.limit {
+        s.full = true
+        return .Full
+    }
+    s.w = w
+    s.h = h
+    s.base = copy_of(frame.pixels.view_of())
+    s.last = gray(frame.pixels.view_of(), w, h)
+    .Added { rows: h.to_u32() }
+}
+
+/// Adds the rows of `frame`, which is `shift` rows below the last one.
+priv fn Stitcher.take(mut s: Stitcher, frame: image.Image, shift: i64, foot: u64) -> Step {
+    let before = s.rows()
+    let line = s.w * 4
+    let h = s.h.to_i64()
+    if !s.moved {
+        s.moved = true
+        s.foot = foot
+        let keep = (s.h - foot) * line
+        s.body.push_bytes(s.base.view_of()[0..keep])
+        s.tail = copy_of(s.base.view_of()[keep..s.base.len()])
+        s.end = h - foot.to_i64()
+        s.base = []
+    } else {
+        s.foot = std.num.min(s.foot, foot)
+    }
+    s.pos += shift
+    let want = s.pos + h - s.foot.to_i64()
+    if want > s.end {
+        let from = std.num.max(s.end - s.pos, 0).to_u64()
+        let count = (want - s.end).to_u64()
+        let room = s.limit - std.num.min(s.limit, s.end.to_u64() + s.foot)
+        if count > room {
+            count = room
+            s.full = true
+        }
+        let px = frame.pixels.view_of()
+        s.body.push_bytes(px[from * line..(from + count) * line])
+        s.end += count.to_i64()
+        s.tail = copy_of(px[(s.h - s.foot) * line..px.len()])
+    }
+    if s.full { return .Full }
+    let after = s.rows()
+    if after > before { .Added { rows: (after - before).to_u32() } } else { .Same }
+}
+
+priv fn copy_of(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn gray(px: [u8], w: u64, h: u64) -> Gray {
+    let luma: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    let sums: Vec<u32> = Vec.with_capacity<u32>(h * SEG)
+    let ink: Vec<u32> = Vec.with_capacity<u32>(h)
+    let edges: Vec<u32> = Vec.with_capacity<u32>(h)
+    for y in 0..h {
+        let row = px[y * w * 4..(y + 1) * w * 4]
+        let mask: u32 = 0
+        let count: u32 = 0
+        let prev: i32 = -1000
+        for k in 0..SEG {
+            let sum: u32 = 0
+            for x in k * w / SEG..(k + 1) * w / SEG {
+                let at = x * 4
+                let v = (row[at].to_u32() * 77 + row[at + 1].to_u32() * 150 + row[at + 2].to_u32() * 29) >> 8
+                luma.push(v.to_u8())
+                sum += v
+                let now = v.to_i32()
+                if prev >= 0 && (now - prev).abs() > NOISE {
+                    mask |= 1u32 << k.to_u32()
+                    count += 1
+                }
+                prev = now
+            }
+            sums.push(sum)
+        }
+        ink.push(mask)
+        edges.push(count)
+    }
+    Gray { luma: move luma, sums: move sums, ink: move ink, edges: move edges }
+}
+
+/// The number of pixels of row `ya` of `a` that differ from row `yb` of `b`, and the sum of all differences.
+@inline
+priv fn row_diff(a: [u8], ya: u64, b: [u8], yb: u64, w: u64) -> (u64, u64) {
+    let ra = a[ya * w..(ya + 1) * w]
+    let rb = b[yb * w..(yb + 1) * w]
+    let bad: u64 = 0
+    let sum: u64 = 0
+    for x in 0..w {
+        let d = (ra[x].to_i32() - rb[x].to_i32()).abs()
+        sum += d.to_u64()
+        if d > NOISE { bad += 1 }
+    }
+    (bad, sum)
+}
+
+/// The number of rows that stay at their place from the top, or from the bottom.
+priv fn fixed_rows(old: Gray, now: Gray, w: u64, h: u64, bottom: bool) -> u64 {
+    let tol = std.num.max(w / 50, 2)
+    let cap = h * 2 / 5
+    let n: u64 = 0
+    while n < cap {
+        let y = if bottom { h - 1 - n } else { n }
+        let (bad, _) = row_diff(now.luma.view_of(), y, old.luma.view_of(), y, w)
+        if bad > tol { break }
+        n += 1
+    }
+    n
+}
+
+/// The fixed bottom part after the shift is known. A row is fixed when it fits better at its
+/// old place than at the shifted place.
+priv fn footer_rows(old: Gray, now: Gray, w: u64, h: u64, shift: i64) -> u64 {
+    let tol = std.num.max(w / 50, 2)
+    let cap = h * 2 / 5
+    let n: u64 = 0
+    while n < cap {
+        let y = h - 1 - n
+        let (stay, _) = row_diff(now.luma.view_of(), y, old.luma.view_of(), y, w)
+        if stay > tol {
+            let other = y.to_i64() + shift
+            if stay > w / 10 || other < 0 || other >= h.to_i64() { break }
+            let (moved, _) = row_diff(now.luma.view_of(), y, old.luma.view_of(), other.to_u64(), w)
+            if stay * 3 >= moved { break }
+        }
+        n += 1
+    }
+    n
+}
+
+@derive(Copy) priv enum Found {
+    /// The page did not move. `sure` is true when no other shift fits.
+    Still { sure: bool }
+    /// The page moved by `rows`. It is positive when the page moved up.
+    Move { rows: i64, foot: u64 }
+    None
+}
+
+@derive(Copy) priv struct Guess {
+    /// The part of the signature that does not agree, in 1/10000.
+    cost: u64
+    shift: i64
+}
+
+/// What the pixel check says about one shift.
+@derive(Copy) priv struct Check {
+    shift: i64
+    /// Pixels that differ.
+    bad: u64
+    /// The sum of all differences.
+    sum: u64
+    /// Edges in the overlap.
+    edges: u64
+    pixels: u64
+}
+
+/// The rows of the new frame that show the same page rows as the old frame, for a shift.
+priv fn overlap(top: u64, bottom: u64, shift: i64) -> (u64, u64) {
+    let from = std.num.max(top.to_i64(), top.to_i64() - shift)
+    let to = std.num.min(bottom.to_i64(), bottom.to_i64() - shift)
+    if to <= from { return (0, 0) }
+    (from.to_u64(), to.to_u64())
+}
+
+/// `.None` when the signatures do not fit, or when the overlap has too little in it.
+priv fn guess(old: Gray, now: Gray, w: u64, top: u64, bottom: u64, shift: i64) -> Option<Guess> {
+    let (from, to) = overlap(top, bottom, shift)
+    let a = now.sums.view_of()
+    let b = old.sums.view_of()
+    let ink_a = now.ink.view_of()
+    let ink_b = old.ink.view_of()
+    let tol = (w / SEG * 4).to_u32()
+    let seen: u64 = 0
+    let wrong: u64 = 0
+    let inked: u64 = 0
+    for y in from..to {
+        let other = (y.to_i64() + shift).to_u64()
+        let mask = ink_a[y] | ink_b[other]
+        if mask == 0 { continue }
+        inked += 1
+        for k in 0..SEG {
+            if mask & (1u32 << k.to_u32()) == 0 { continue }
+            seen += 1
+            let p = a[y * SEG + k]
+            let q = b[other * SEG + k]
+            if (if p > q { p - q } else { q - p }) > tol { wrong += 1 }
+        }
+        // A wrong shift fails early.
+        if wrong > 64 && wrong * 3 > seen { return .None }
+    }
+    if inked < 12 || wrong * 4 > seen { return .None }
+    .Some(Guess { cost: wrong * 10_000 / seen, shift })
+}
+
+/// Compares the pixels. It stops when the number of bad pixels passes `stop`.
+priv fn check(old: Gray, now: Gray, w: u64, top: u64, bottom: u64, shift: i64, stop: u64) -> Check {
+    let (from, to) = overlap(top, bottom, shift)
+    let out = Check { shift, bad: 0, sum: 0, edges: 0, pixels: (to - from) * w }
+    for y in from..to {
+        let other = (y.to_i64() + shift).to_u64()
+        let (bad, sum) = row_diff(now.luma.view_of(), y, old.luma.view_of(), other, w)
+        out.bad += bad
+        out.sum += sum
+        out.edges += now.edges[y].to_u64()
+        if out.bad > stop { break }
+    }
+    out
+}
+
+priv fn guess_order(a: Guess, b: Guess) -> Ordering {
+    if a.cost != b.cost { return if a.cost < b.cost { .Less } else { .Greater } }
+    let x = a.shift.abs()
+    let y = b.shift.abs()
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// True when most of the rows that have an edge are the same as before.
+fn mostly_same(old: Gray, now: Gray, w: u64, h: u64) -> bool {
+    let tol = std.num.max(w / 50, 2)
+    let inked: u64 = 0
+    let kept: u64 = 0
+    for y in 0..h {
+        if now.ink[y] == 0 { continue }
+        inked += 1
+        let (bad, _) = row_diff(now.luma.view_of(), y, old.luma.view_of(), y, w)
+        if bad <= tol { kept += 1 }
+    }
+    inked >= 12 && kept * 5 >= inked * 3
+}
+
+priv fn find_shift(old: Gray, now: Gray, w: u64, h: u64) -> Found {
+    let top = fixed_rows(old, now, w, h, false)
+    let bottom = h - fixed_rows(old, now, w, h, true)
+    if bottom <= top { return .Still { sure: false } }
+    let span = bottom - top
+    let least = std.num.max(std.num.min(span, 48), span / 8)
+    let reach = (span - least).to_i64()
+
+    let guesses: Vec<Guess> = []
+    let shift = -reach
+    while shift <= reach {
+        if shift != 0 {
+            if guess(old, now, w, top, bottom, shift) is .Some(g) { guesses.push(g) }
+        }
+        shift += 1
+    }
+    guesses.sort_by { a, b => guess_order(a, b) }
+
+    // The shift 0 is always a candidate.
+    let still = check(old, now, w, top, bottom, 0, std.u64.MAX)
+    let checks: Vec<Check> = [still]
+    let best = still
+    for i in 0..std.num.min(guesses.len(), CHECKS) {
+        let stop = best.bad * 2 + w * span / 30 + 64
+        let c = check(old, now, w, top, bottom, guesses[i].shift, stop)
+        checks.push(c)
+        if c.bad < best.bad || (c.bad == best.bad && c.sum < best.sum) { best = c }
+    }
+
+    let unsure = false
+    let slack = std.num.max(24, best.bad / 2)
+    for c in checks {
+        if (c.shift - best.shift).abs() <= 2 { continue }
+        if c.bad <= best.bad + slack && c.sum <= best.sum + best.sum / 2 + best.pixels / 4 { unsure = true }
+    }
+    // Too many shifts to check: the page repeats itself.
+    if guesses.len() > CHECKS && guesses[CHECKS].cost <= guesses[0].cost { unsure = true }
+
+    let fits = best.edges >= 100 && best.bad * 4 <= best.edges && best.bad * 33 <= best.pixels
+    if best.shift == 0 || unsure || !fits {
+        // The two frames are almost the same at their old places.
+        let all = check(old, now, w, 0, h, 0, std.u64.MAX)
+        if all.bad * 4 <= all.edges || all.bad * 500 <= all.pixels { return .Still { sure: best.shift == 0 && !unsure } }
+        return .None
+    }
+    .Move { rows: best.shift, foot: footer_rows(old, now, w, h, best.shift) }
+}

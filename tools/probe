@@ -1,0 +1,13 @@
+#!/bin/sh
+# Build a test probe: tools/probe bus.probe.main build/bus-probe
+# Blood 0.0.19 refuses these entry points when the workspace also has a
+# package whose `main` provides `std.sys.Host`, so this uses a workspace without `app` and `pkg/reel`.
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd); lab="$root/build/lab"; mkdir -p "$lab"
+rsync -a --delete --exclude .blood "$root/pkg" "$lab/"
+# The probe of `pkg/bus` has the same problem with `pkg/scroll` and `pkg/base`.
+drop='s/"app", "recorder", //; s/"pkg\/reel", //'
+case $1 in bus.*) drop="$drop; s/\"pkg\/scroll\", //; s/\"pkg\/base\", //; s/\"pkg\/part\", //" ;; esac
+sed "$drop" "$root/workspace.blood" > "$lab/workspace.blood"
+case $2 in /*) out=$2 ;; *) out="$PWD/$2" ;; esac
+cd "$lab"; exec "$root/tools/b" build "$1" -o "$out"

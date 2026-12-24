@@ -1,0 +1,349 @@
+/// The stitcher with generated pages.
+namespace scroll.stitch
+
+priv const W: u64 = 320
+
+/// A small random generator, so that each test has the same pages.
+@derive(Copy) priv struct Dice { pub n: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.n = d.n * 6364136223846793005 + 1442695040888963407
+    (d.n >> 33) % below
+}
+
+/// A white page of `rows` rows.
+priv fn white(rows: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(rows * W * 4)
+    for _ in 0..rows * W * 4 { p.push(255) }
+    p
+}
+
+priv fn dot(mut p: Vec<u8>, x: u64, y: u64, v: u8) {
+    let at = (y * W + x) * 4
+    p[at] = v
+    p[at + 1] = v
+    p[at + 2] = v
+}
+
+priv fn block(mut p: Vec<u8>, x0: u64, y0: u64, wide: u64, high: u64, v: u8) {
+    for y in y0..y0 + high {
+        for x in x0..x0 + wide { dot(mut p, x, y, v) }
+    }
+}
+
+/// One line of letters of 5 x 8 pixels at `top`. Each letter has its own pattern.
+priv fn letters(mut p: Vec<u8>, top: u64, x0: u64, count: u64, mut d: Dice) {
+    for i in 0..count {
+        let bits = d.roll(1 << 40)
+        for k in 0..40u64 {
+            if (bits >> k.to_u32()) & 1 == 1 { dot(mut p, x0 + i * 7 + k % 5, top + k / 5, 20) }
+        }
+    }
+}
+
+/// Lines of text with blank areas between some of them.
+priv fn text_page(rows: u64, seed: u64) -> Vec<u8> {
+    let d = Dice { n: seed }
+    let p = white(rows)
+    let y: u64 = 4
+    while y + 12 < rows {
+        if d.roll(8) == 0 {
+            y += 20 + d.roll(40)
+            continue
+        }
+        let n = 5 + d.roll(35)
+        letters(mut p, y, 8, n, mut d)
+        y += 14
+    }
+    p
+}
+
+/// A list: each line is the same, but for a short number of its own.
+priv fn list_page(rows: u64, numbers: bool) -> Vec<u8> {
+    let p = white(rows)
+    let y: u64 = 0
+    let n: u64 = 0
+    while y + 20 <= rows {
+        let same = Dice { n: 7 }
+        letters(mut p, y + 6, 8, 24, mut same)
+        block(mut p, 0, y + 19, W, 1, 200)
+        if numbers {
+            let own = Dice { n: 1000 + n }
+            letters(mut p, y + 6, 240, 4, mut own)
+        }
+        y += 20
+        n += 1
+    }
+    p
+}
+
+/// What the screen shows: fixed rows at the top and the bottom, and the page between them.
+@derive(Copy) priv struct Screen {
+    pub head: u64 = 0
+    pub foot: u64 = 0
+    pub h: u64 = 200
+}
+
+priv fn Screen.body(s: Screen) -> u64 { s.h - s.head - s.foot }
+
+priv fn bar_rows(mut out: Vec<u8>, rows: u64, seed: u64) {
+    let p = white(rows)
+    let d = Dice { n: seed }
+    if rows >= 12 { letters(mut p, rows / 2 - 4, 20, 30, mut d) }
+    if rows > 0 { block(mut p, 0, 0, W, 1, 90) }
+    for b in p { out.push(b) }
+}
+
+priv fn pixels(data: Vec<u8>) -> image.Image {
+    image.Image { w: W.to_u32(), h: (data.len() / (W * 4)).to_u32(), pixels: copy_of(data.view_of()) }
+}
+
+/// The frame at `pos` rows down the page.
+priv fn frame(s: Screen, page: Vec<u8>, pos: u64) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.h * W * 4)
+    bar_rows(mut out, s.head, 11)
+    for i in pos * W * 4..(pos + s.body()) * W * 4 { out.push(page[i]) }
+    bar_rows(mut out, s.foot, 12)
+    pixels(out)
+}
+
+/// The picture that a scroll from 0 to `last` must give.
+priv fn expected(s: Screen, page: Vec<u8>, last: u64) -> image.Image {
+    let out: Vec<u8> = []
+    bar_rows(mut out, s.head, 11)
+    for i in 0..(last + s.body()) * W * 4 { out.push(page[i]) }
+    bar_rows(mut out, s.foot, 12)
+    pixels(out)
+}
+
+priv fn same_picture(a: image.Image, b: image.Image) -> bool {
+    a.w == b.w && a.h == b.h && same_bytes(a.pixels.view_of(), b.pixels.view_of())
+}
+
+/// The number of pixels that differ by more than the noise.
+priv fn wrong_pixels(a: image.Image, b: image.Image) -> u64 {
+    assert a.w == b.w && a.h == b.h
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < a.pixels.len() {
+        if (a.pixels[at].to_i32() - b.pixels[at].to_i32()).abs() > NOISE { n += 1 }
+        at += 4
+    }
+    n
+}
+
+priv fn scroll_to(mut s: Stitcher, v: Screen, page: Vec<u8>, places: Vec<u64>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for p in places { out.push(s.add(frame(v, page, p))) }
+    out
+}
+
+test "a text page with blank areas joins without an error" {
+    let page = text_page(1500, 1)
+    let v = Screen {}
+    let s = stitcher()
+    assert s.add(frame(v, page, 0)) == .Added { rows: 200 }
+    let steps = [7u64, 30, 61, 33, 90, 3, 45, 120, 80, 17, 55, 70, 64, 2, 111, 90, 40, 75, 60, 39]
+    let pos: u64 = 0
+    for d in steps {
+        if pos + d > 1300 { break }
+        pos += d
+        let got = s.add(frame(v, page, pos))
+        assert got != .Lost && got != .Full
+    }
+    assert same_picture(s.finish(), expected(v, page, pos))
+}
+
+test "a fixed header and footer are in the picture once" {
+    let page = text_page(900, 2)
+    let v = Screen { head: 30, foot: 24, h: 240 }
+    let s = stitcher()
+    let _ = scroll_to(mut s, v, page, [0, 25, 70, 130, 135, 200, 260, 300])
+    assert s.rows() == 300 + 240
+    assert same_picture(s.finish(), expected(v, page, 300))
+}
+
+test "an unchanged frame and an upward scroll add nothing" {
+    let page = text_page(900, 3)
+    let v = Screen { head: 20, foot: 16, h: 220 }
+    let s = stitcher()
+    let _ = scroll_to(mut s, v, page, [0, 40, 100])
+    assert s.add(frame(v, page, 100)) == .Same
+    assert s.add(frame(v, page, 60)) == .Same
+    assert s.add(frame(v, page, 10)) == .Same
+    assert s.add(frame(v, page, 0)) == .Same
+    assert s.add(frame(v, page, 50)) == .Same
+    assert s.add(frame(v, page, 130)) == .Added { rows: 30 }
+    assert same_picture(s.finish(), expected(v, page, 130))
+}
+
+test "an upward scroll before a downward one does not damage the picture" {
+    let page = text_page(900, 4)
+    let v = Screen {}
+    let s = stitcher()
+    let _ = s.add(frame(v, page, 200))
+    assert s.add(frame(v, page, 150)) == .Same
+    assert s.add(frame(v, page, 200)) == .Same
+    assert s.add(frame(v, page, 250)) == .Added { rows: 50 }
+    let want: Vec<u8> = []
+    for i in 200 * W * 4..450 * W * 4 { want.push(page[i]) }
+    assert same_picture(s.finish(), pixels(want))
+}
+
+test "a jump without overlap is lost, and the picture continues later" {
+    let page = text_page(1500, 5)
+    let v = Screen { head: 20, h: 220 }
+    let s = stitcher()
+    let _ = scroll_to(mut s, v, page, [0, 50])
+    assert s.add(frame(v, page, 600)) == .Lost
+    assert s.add(frame(v, page, 900)) == .Lost
+    assert s.rows() == 270
+    assert s.add(frame(v, page, 90)) == .Added { rows: 40 }
+    assert same_picture(s.finish(), expected(v, page, 90))
+}
+
+test "a first scroll that jumps does not replace the first frame" {
+    let page = text_page(1500, 14)
+    let v = Screen {}
+    let s = stitcher()
+    let _ = s.add(frame(v, page, 0))
+    assert s.add(frame(v, page, 700)) == .Lost
+    assert s.add(frame(v, page, 40)) == .Added { rows: 40 }
+    assert same_picture(s.finish(), expected(v, page, 40))
+}
+
+test "identical list lines never give a wrong shift" {
+    let page = list_page(1000, false)
+    let v = Screen {}
+    let s = stitcher()
+    let _ = s.add(frame(v, page, 0))
+    // Each of these shifts fits more than one way, so nothing is added.
+    for p in [20u64, 7, 27, 40, 53] {
+        let got = s.add(frame(v, page, p))
+        assert got == .Same || got == .Lost
+    }
+    assert s.rows() == 200
+}
+
+test "list lines with their own numbers join correctly" {
+    let page = list_page(1000, true)
+    let v = Screen { head: 24, h: 224 }
+    let s = stitcher()
+    let _ = scroll_to(mut s, v, page, [0, 20, 40, 47, 100, 160, 220, 221, 300])
+    assert same_picture(s.finish(), expected(v, page, 300))
+}
+
+test "blank frames add nothing" {
+    let page = white(900)
+    let v = Screen {}
+    let s = stitcher()
+    let _ = s.add(frame(v, page, 0))
+    assert s.add(frame(v, page, 50)) == .Same
+    assert s.rows() == 200
+}
+
+test "video noise does not change the shifts" {
+    let page = text_page(900, 6)
+    let v = Screen { head: 20, foot: 20, h: 240 }
+    let s = stitcher()
+    let d = Dice { n: 99 }
+    for p in [0u64, 0, 35, 80, 80, 150, 210, 250] {
+        let f = frame(v, page, p)
+        let at: u64 = 0
+        while at < f.pixels.len() {
+            for c in 0..3 {
+                let n = f.pixels[at + c].to_i64() + d.roll(9).to_i64() - 4
+                f.pixels[at + c] = std.num.clamp(n, 0, 255).to_u8()
+            }
+            at += 4
+        }
+        assert s.add(f) != .Lost
+    }
+    assert s.rows() == 250 + 240
+    assert wrong_pixels(s.finish(), expected(v, page, 250)) == 0
+}
+
+test "a blinking caret and a moving pointer do not stop the picture" {
+    let page = text_page(900, 8)
+    let v = Screen { h: 240 }
+    let s = stitcher()
+    let places = [0u64, 0, 0, 40, 40, 90, 150, 150, 200]
+    for i in 0..places.len() {
+        let f = frame(v, page, places[i])
+        let px = copy_of(f.pixels.view_of())
+        if i % 2 == 0 { block(mut px, 100, 60, 2, 14, 0) }
+        block(mut px, 150 + i * 13, 100 + i * 7, 10, 14, 40)
+        let got = s.add(pixels(px))
+        assert got != .Lost
+        if i == 1 || i == 2 { assert got == .Same }
+    }
+    assert s.rows() == 200 + 240
+    // Only the pointer and the caret can stay in the picture.
+    assert wrong_pixels(s.finish(), expected(v, page, 200)) < 1200
+}
+
+test "a bar that goes away before the first scroll does not stay" {
+    let page = text_page(900, 9)
+    let v = Screen {}
+    let s = stitcher()
+    let px = copy_of(frame(v, page, 0).pixels.view_of())
+    block(mut px, 60, 60, 160, 50, 30)
+    let _ = s.add(pixels(px))
+    assert s.add(frame(v, page, 0)) == .Same
+    let _ = scroll_to(mut s, v, page, [30, 90])
+    assert same_picture(s.finish(), expected(v, page, 90))
+}
+
+test "the end of the page adds no more rows" {
+    let page = text_page(400, 10)
+    let v = Screen { foot: 20 }
+    let s = stitcher()
+    let _ = scroll_to(mut s, v, page, [0, 60, 130, 220])
+    assert s.add(frame(v, page, 220)) == .Same
+    assert same_picture(s.finish(), expected(v, page, 220))
+}
+
+test "the limit stops the picture" {
+    let page = text_page(900, 12)
+    let v = Screen {}
+    let s = stitcher(300)
+    let _ = scroll_to(mut s, v, page, [0, 50])
+    assert s.add(frame(v, page, 130)) == .Full
+    assert s.add(frame(v, page, 200)) == .Full
+    let got = s.finish()
+    assert got.h == 300
+    assert same_picture(got, expected(v, page, 100))
+}
+
+test "a frame of another size is lost" {
+    let s = stitcher()
+    assert s.add(image.Image { w: 2, h: 2, pixels: [] }) == .Lost
+    let page = text_page(400, 13)
+    let _ = s.add(frame(Screen {}, page, 0))
+    assert s.add(frame(Screen { h: 100 }, page, 0)) == .Lost
+    assert s.finish().h == 200
+}
+
+test "random scrolls with jumps never damage the picture" {
+    let v = Screen { head: 24, foot: 18, h: 222 }
+    for seed in 20..32u64 {
+        let page = text_page(2000, seed)
+        let d = Dice { n: seed + 500 }
+        let s = stitcher()
+        let _ = s.add(frame(v, page, 0))
+        let pos: u64 = 0
+        for _ in 0..60 {
+            // Mostly small steps down, some steps up, and some jumps.
+            pos = match d.roll(10) {
+                0 => pos - std.num.min(pos, d.roll(90))
+                1 => std.num.min(pos + 150 + d.roll(300), 1700)
+                _ => std.num.min(pos + d.roll(90), 1700)
+            }
+            let _ = s.add(frame(v, page, pos))
+        }
+        let rows = s.rows()
+        assert rows >= 222
+        assert same_picture(s.finish(), expected(v, page, rows - 222))
+    }
+}

@@ -1,0 +1,20 @@
+namespace bloodshot
+
+test "commands parse" {
+    assert parse([]) == Command.Help
+    assert parse(["screen"]) == Command.Screen { delay: .None }
+    assert parse(["area", "--delay", "3"]) == Command.Area { delay: .Some(3) }
+    assert parse(["record", "stop"]) == Command.Record { control: "stop" }
+    assert parse(["edit"]) == Command.Edit { file: "" }
+}
+
+test "wrong commands say why" {
+    assert parse(["area", "--delay", "99"]) is .Bad { .. }
+    assert parse(["scroll"]) == Command.Scroll
+    assert parse(["scroll", "x"]) is .Bad { .. }
+    assert parse(["area", "--delay"]) is .Bad { .. }
+    assert parse(["record", "fly"]) is .Bad { .. }
+    assert parse(["text"]) is .Bad { .. }
+    assert parse(["window", "x"]) is .Bad { .. }
+    assert parse(["nope"]) is .Bad { .. }
+}

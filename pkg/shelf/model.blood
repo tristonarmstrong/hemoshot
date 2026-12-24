@@ -1,0 +1,245 @@
+/// The logic of the history window. No UI types.
+namespace shelf
+
+@derive(Copy, Eq) pub enum Filter { All, Screenshots, Recordings, Projects }
+
+pub fn Filter.label(f: Filter) -> str {
+    match f {
+        .All => "All"
+        .Screenshots => "Screenshots"
+        .Recordings => "Recordings"
+        .Projects => "Projects"
+    }
+}
+
+pub fn Filter.accepts(f: Filter, kind: desk.EntryKind) -> bool {
+    match f {
+        .All => true
+        .Screenshots => kind == .Image
+        .Recordings => kind == .Video
+        .Projects => kind == .Project
+    }
+}
+
+pub const PROJECT_SUFFIX: str = ".bloodshot.json"
+
+/// The last part of a path.
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+/// The name that the window shows. A project loses its long ending.
+pub fn display_name(path: str) -> str {
+    let name = base_name(path)
+    if name.ends_with(PROJECT_SUFFIX) { return name[0..name.len() - PROJECT_SUFFIX.len()].clone() }
+    name
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Sorts newest first. Files of the same time go by path.
+pub fn newest_first(mut entries: Vec<desk.Entry>) {
+    entries.sort_by({ a, b =>
+        if a.modified_ns != b.modified_ns { b.modified_ns.cmp(a.modified_ns) } else { a.path.cmp(b.path) }
+    })
+}
+
+/// The indices of the entries that the tab and the search show, in their order.
+pub fn filtered(entries: Vec<desk.Entry>, filter: Filter, query: str) -> Vec<u64> {
+    let want = lower(query.trim())
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if !filter.accepts(entries[i].kind) { continue }
+        if want != "" && !lower(base_name(entries[i].path)).contains(want) { continue }
+        out.push(i)
+    }
+    out
+}
+
+pub const PAD: f32 = 16.0
+pub const GAP: f32 = 12.0
+pub const MIN_CELL: f32 = 196.0
+/// The height of the three text lines and their padding under a thumbnail.
+pub const TEXT_H: f32 = 64.0
+
+/// The shape of the grid for one size of the grid area.
+@derive(Copy, Eq) pub struct Grid {
+    pub cols: u64 = 1
+    pub cell_w: f32 = 0.0
+    pub thumb_h: f32 = 0.0
+    pub cell_h: f32 = 0.0
+    pub row_h: f32 = 1.0
+    pub view_h: f32 = 0.0
+}
+
+priv fn snap4(x: f32) -> f32 {
+    (x / 4.0).floor() * 4.0
+}
+
+pub fn grid(width: f32, height: f32) -> Grid {
+    let inner = std.num.max(width - PAD * 2.0, MIN_CELL)
+    let cols = std.num.max(((inner + GAP) / (MIN_CELL + GAP)).floor().to_u64(), 1)
+    let cell_w = ((inner - GAP * (cols - 1).to_f32()) / cols.to_f32()).floor()
+    let thumb_h = snap4(cell_w * 0.6)
+    let cell_h = thumb_h + TEXT_H + 8.0
+    Grid { cols, cell_w, thumb_h, cell_h, row_h: cell_h + GAP, view_h: std.num.max(height, 0.0) }
+}
+
+pub fn Grid.rows(g: Grid, n: u64) -> u64 {
+    (n + g.cols - 1) / g.cols
+}
+
+pub fn Grid.content_h(g: Grid, n: u64) -> f32 {
+    if n == 0 { return 0.0 }
+    PAD * 2.0 - GAP + g.rows(n).to_f32() * g.row_h
+}
+
+pub fn Grid.max_scroll(g: Grid, n: u64) -> f32 {
+    std.num.max(g.content_h(n) - g.view_h, 0.0)
+}
+
+pub fn Grid.clamp_scroll(g: Grid, scroll: f32, n: u64) -> f32 {
+    std.num.clamp(scroll, 0.0, g.max_scroll(n))
+}
+
+/// The top of row `row`, from the top of the content.
+pub fn Grid.row_top(g: Grid, row: u64) -> f32 {
+    PAD + row.to_f32() * g.row_h
+}
+
+/// The rows that are on screen: from the first one up to, not with, the second one.
+pub fn Grid.visible_rows(g: Grid, scroll: f32, n: u64) -> (u64, u64) {
+    let rows = g.rows(n)
+    if rows == 0 || g.view_h <= 0.0 { return (0, 0) }
+    let top = std.num.max(scroll - PAD, 0.0)
+    let first = std.num.min((top / g.row_h).floor().to_u64(), rows - 1)
+    let bottom = std.num.max(scroll + g.view_h - PAD, 0.0)
+    let last = std.num.min((bottom / g.row_h).floor().to_u64(), rows - 1)
+    (first, last + 1)
+}
+
+/// The item under a point of the grid area. A gap gives nothing.
+pub fn Grid.item_at(g: Grid, x: f32, y: f32, scroll: f32, n: u64) -> Option<u64> {
+    let cx = x - PAD
+    let cy = y + scroll - PAD
+    if cx < 0.0 || cy < 0.0 || y < 0.0 || y > g.view_h { return .None }
+    let col = (cx / (g.cell_w + GAP)).floor().to_u64()
+    let row = (cy / g.row_h).floor().to_u64()
+    if col >= g.cols { return .None }
+    if cx - col.to_f32() * (g.cell_w + GAP) > g.cell_w { return .None }
+    if cy - row.to_f32() * g.row_h > g.cell_h { return .None }
+    let i = row * g.cols + col
+    if i >= n { return .None }
+    .Some(i)
+}
+
+/// The scroll that shows item `i` as a whole, with the least movement.
+pub fn Grid.reveal(g: Grid, i: u64, scroll: f32, n: u64) -> f32 {
+    let top = g.row_top(i / g.cols)
+    let to = scroll
+    if top + g.cell_h + PAD > to + g.view_h { to = top + g.cell_h + PAD - g.view_h }
+    if top - PAD < to { to = top - PAD }
+    g.clamp_scroll(to, n)
+}
+
+/// Whole rows that fit, at least one.
+pub fn Grid.page_rows(g: Grid) -> u64 {
+    std.num.max((g.view_h / g.row_h).floor().to_u64(), 1)
+}
+
+@derive(Copy, Eq) pub enum Move { Left, Right, Up, Down, Home, End, PageUp, PageDown }
+
+/// The selection after a key. Without a selection, a key selects the first item.
+pub fn moved(sel: Option<u64>, step: Move, g: Grid, n: u64) -> Option<u64> {
+    if n == 0 { return .None }
+    let last = n - 1
+    let .Some(at) = sel else {
+        return .Some(if step == .End { last } else { 0 })
+    }
+    let i = std.num.min(at, last)
+    let page = g.page_rows() * g.cols
+    let to: u64 = match step {
+        .Left => if i == 0 { 0 } else { i - 1 }
+        .Right => std.num.min(i + 1, last)
+        .Up => if i < g.cols { i } else { i - g.cols }
+        // From the row above a short last row, Down goes to the last item.
+        .Down => if i + g.cols <= last { i + g.cols } else if i / g.cols < last / g.cols { last } else { i }
+        .Home => 0
+        .End => last
+        .PageUp => if i < page { i % g.cols } else { i - page }
+        .PageDown => std.num.min(i + page, last)
+    }
+    .Some(to)
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// `23 Dec 2026, 14:03` in the zone `offset_s` seconds east of UTC.
+pub fn date_text(modified_ns: i64, offset_s: i64) -> str {
+    let secs = modified_ns / 1_000_000_000 + offset_s
+    if secs < 0 { return "-" }
+    // Howard Hinnant's days-to-date method.
+    let z = secs / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let rest = secs % 86400
+    "$day ${MONTHS[(month - 1).to_u64()]} $year, ${two(rest / 3600)}:${two(rest % 3600 / 60)}"
+}
+
+/// Reads the output of `date +%z`, such as `-0530`, as seconds. Bad text gives 0.
+pub fn parse_offset(text: str) -> i64 {
+    let t = text.trim()
+    if t.len() != 5 || (t.byte(0) != '+' && t.byte(0) != '-') { return 0 }
+    let n: i64 = 0
+    for i in 1..5u64 {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    let secs = (n / 100) * 3600 + (n % 100) * 60
+    if t.byte(0) == '-' { 0 - secs } else { secs }
+}
+
+priv fn one_decimal(bytes: u64, unit: u64) -> str {
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Sizes in steps of 1000, as the file manager of GNOME shows them.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 999_500 { return "${(bytes + 500) / 1000} kB" }
+    if bytes < 999_950_000 { return "${one_decimal(bytes, 1_000_000)} MB" }
+    "${one_decimal(bytes, 1_000_000_000)} GB"
+}
+
+/// Cuts the middle of a name so that `keep` bytes stay. The end keeps the most, because
+/// that is where the names of captures differ.
+pub fn middle_cut(s: str, keep: u64) -> str {
+    let n = s.len()
+    if n <= keep || keep < 5 { return s.clone() }
+    let head = keep / 3
+    let tail = keep - head - 1
+    let a = s.floor_char_boundary(head)
+    let b = s.floor_char_boundary(n - tail)
+    "${s[0..a]}…${s[b..n]}"
+}

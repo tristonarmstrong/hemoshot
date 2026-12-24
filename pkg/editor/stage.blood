@@ -1,0 +1,142 @@
+/// Where the picture is on the canvas. All canvas positions are points from its top left corner.
+namespace editor
+
+/// The free space around a picture that fits the view.
+priv const MARGIN: f32 = 32.0
+
+@derive(Copy, Eq) pub struct Stage {
+    /// The size of the canvas.
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Device pixels for each point.
+    pub scale: f32 = 1.0
+    /// Points for each image pixel.
+    pub z: f32 = 1.0
+    /// The top left of the picture, with its backdrop.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The size of the picture with its backdrop, in image pixels.
+    pub full_w: f32 = 1.0
+    pub full_h: f32 = 1.0
+    pub pad: f32 = 0.0
+    /// The visible part of the image.
+    pub crop: mark.Rect = mark.Rect {}
+}
+
+pub fn Stage.to_image(s: Stage, p: mark.Pt) -> mark.Pt {
+    mark.Pt { x: (p.x - s.x) / s.z - s.pad + s.crop.x, y: (p.y - s.y) / s.z - s.pad + s.crop.y }
+}
+
+pub fn Stage.to_canvas(s: Stage, p: mark.Pt) -> mark.Pt {
+    mark.Pt { x: (p.x - s.crop.x + s.pad) * s.z + s.x, y: (p.y - s.crop.y + s.pad) * s.z + s.y }
+}
+
+pub fn Stage.rect(s: Stage, r: mark.Rect) -> mark.Rect {
+    let p = s.to_canvas(mark.Pt { x: r.x, y: r.y })
+    mark.Rect { x: p.x, y: p.y, w: r.w * s.z, h: r.h * s.z }
+}
+
+/// Device pixels for each image pixel, in percent.
+pub fn Stage.percent(s: Stage) -> u32 { (s.z * s.scale * 100.0 + 0.5).to_u32() }
+
+/// The scale that shows all of the picture. It never makes the picture larger than its pixels.
+priv fn fit_zoom(w: f32, h: f32, scale: f32, full_w: f32, full_h: f32) -> f32 {
+    let k = std.f32.min((w - MARGIN * 2.0) / full_w, (h - MARGIN * 2.0) / full_h)
+    std.f32.clamp(k, 0.01 / scale, 1.0 / scale)
+}
+
+/// The start of the picture on one axis. `look` is the picture position at the middle of the canvas.
+priv fn axis(area: f32, len: f32, look: f32, scale: f32) -> f32 {
+    let free = area - len
+    let at = if free >= -MARGIN * 2.0 { free / 2.0 } else { std.f32.clamp(area / 2.0 - look, free - MARGIN, MARGIN) }
+    // On a whole device pixel, the picture stays sharp.
+    (at * scale).round() / scale
+}
+
+/// `zoom` 0 fits the picture. `look` is the position in the picture that is in the middle, in image pixels.
+pub fn layout(w: f32, h: f32, scale: f32, crop: mark.Rect, pad: f32, zoom: f32, look: mark.Pt) -> Stage {
+    let full_w = std.f32.max(crop.w + pad * 2.0, 1.0)
+    let full_h = std.f32.max(crop.h + pad * 2.0, 1.0)
+    let z = if zoom > 0.0 { zoom } else { fit_zoom(w, h, scale, full_w, full_h) }
+    Stage {
+        w, h, scale, z, full_w, full_h, pad, crop
+        x: axis(w, full_w * z, look.x * z, scale)
+        y: axis(h, full_h * z, look.y * z, scale)
+    }
+}
+
+/// What to render for the canvas, and where it goes.
+@derive(Copy, Eq) pub struct Plan {
+    /// The part of the image to render.
+    pub crop: mark.Rect
+    /// True if the render has the backdrop.
+    pub framed: bool
+    /// The size limit in device pixels.
+    pub max_w: u32
+    pub max_h: u32
+    /// The place on the canvas.
+    pub at: mark.Rect
+}
+
+priv const OPEN: f32 = 0.5
+
+/// A large zoom renders only the part that the user can see.
+pub fn Stage.plan(s: Stage, framed: bool) -> Plan {
+    let w = s.full_w * s.z
+    let h = s.full_h * s.z
+    let whole = Plan {
+        crop: s.crop
+        framed
+        max_w: std.num.max((w * s.scale + 0.01).to_u32(), 1)
+        max_h: std.num.max((h * s.scale + 0.01).to_u32(), 1)
+        at: mark.Rect { x: s.x, y: s.y, w, h }
+    }
+    let out = s.x < -OPEN || s.y < -OPEN || s.x + w > s.w + OPEN || s.y + h > s.h + OPEN
+    if !out { return whole }
+    let a = s.to_image(mark.Pt {})
+    let b = s.to_image(mark.Pt { x: s.w, y: s.h })
+    let c = s.crop
+    // The backdrop is in view, so the whole picture is necessary.
+    if framed && (a.x < c.x || a.y < c.y || b.x > c.right() || b.y > c.bottom()) { return whole }
+    let x0 = std.f32.clamp(a.x.floor(), c.x, c.right() - 1.0)
+    let y0 = std.f32.clamp(a.y.floor(), c.y, c.bottom() - 1.0)
+    let x1 = std.f32.clamp(b.x.ceil(), x0 + 1.0, c.right())
+    let y1 = std.f32.clamp(b.y.ceil(), y0 + 1.0, c.bottom())
+    let part = mark.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    Plan {
+        crop: part
+        framed: false
+        max_w: std.num.max((part.w * s.z * s.scale + 0.01).to_u32(), 1)
+        max_h: std.num.max((part.h * s.z * s.scale + 0.01).to_u32(), 1)
+        at: s.rect(part)
+    }
+}
+
+/// The next zoom step up or down. Values are device pixels for each image pixel.
+pub fn next_zoom(now: f32, up: bool) -> f32 {
+    let steps: [f32; 15] = [0.05, 0.1, 0.17, 0.25, 0.33, 0.5, 0.67, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
+    if up {
+        for s in steps { if s > now * 1.02 { return s } }
+        return 8.0
+    }
+    let best: f32 = 0.05
+    for s in steps { if s < now * 0.98 { best = s } }
+    best
+}
+
+/// The end of a line that Shift keeps on a multiple of 45 degrees.
+pub fn snap_line(a: mark.Pt, b: mark.Pt) -> mark.Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let ax = dx.abs()
+    let ay = dy.abs()
+    if ay < ax * 0.4142 { return mark.Pt { x: b.x, y: a.y } }
+    if ax < ay * 0.4142 { return mark.Pt { x: a.x, y: b.y } }
+    snap_box(a, b)
+}
+
+/// The corner of a box that Shift keeps square.
+pub fn snap_box(a: mark.Pt, b: mark.Pt) -> mark.Pt {
+    let d = std.f32.max((b.x - a.x).abs(), (b.y - a.y).abs())
+    mark.Pt { x: if b.x < a.x { a.x - d } else { a.x + d }, y: if b.y < a.y { a.y - d } else { a.y + d } }
+}

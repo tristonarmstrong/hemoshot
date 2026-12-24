@@ -1,0 +1,197 @@
+/// A command to look at the window without a display. The app does not use it.
+/// Build: `tools/probe pick.probe.main build/pick-probe`
+/// Run: `LD_LIBRARY_PATH=build/lib build/pick-probe shots build` writes `build/pick-*.png`.
+namespace pick.probe
+
+@derive(Copy) priv enum Act {
+    Go { x: f32, y: f32 }
+    Press
+    /// The button is up.
+    Lift
+    Right
+    Key { code: i32, mods: u32 }
+    Type { ch: i32 }
+}
+
+priv struct Shot { name: str, acts: Vec<Act>, quick: bool = false, w: u32 = 2560, h: u32 = 1440 }
+
+/// A picture with windows, text lines and color, and a one pixel red border to check the edges.
+fn picture(w: u32, h: u32) -> image.Image {
+    let px = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let k = std.num.max(w / 1280, 1)
+    for y in 0..h { for x in 0..w {
+        let (ux, uy) = (x / k, y / k)
+        let rgb: (u32, u32, u32) = if x == 0 || y == 0 || x + 1 == w || y + 1 == h { (255, 0, 0) }
+            else if ux > 90 && ux < 760 && uy > 80 && uy < 560 {
+                if uy < 112 { (228, 230, 236) }
+                else if uy % 22 > 14 && ux > 120 && ux < 420 + (uy / 22 * 7919) % 300 { (70, 76, 90) }
+                else { (250, 250, 252) }
+            }
+            else if ux > 620 && ux < 1180 && uy > 240 && uy < 660 {
+                if (ux / 40 + uy / 40) % 2 == 0 { (44, 48, 60) } else { (36, 40, 50) }
+            }
+            else { (40 + ux * 90 / 1280, 80 + uy * 60 / 720, 150 - ux * 40 / 1280) }
+        px.push_byte(rgb.0.to_u8())
+        px.push_byte(rgb.1.to_u8())
+        px.push_byte(rgb.2.to_u8())
+        px.push_byte(255)
+    } }
+    image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+priv fn post(mut r: ui.app.Runner<ui.app.Main, pick.Event>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(kind, mods, a, b) }
+}
+
+@derive(Copy) priv struct Hand { x: i32 = 0, y: i32 = 0 }
+
+priv fn act(mut r: ui.app.Runner<ui.app.Main, pick.Event>, mut hand: Hand, a: Act) needs { ui.WindowHost } {
+    match a {
+        .Go { x, y } => {
+            hand.x = (x * 16.0).to_i32()
+            hand.y = (y * 16.0).to_i32()
+            post(mut r, ui.engine.EV_MOVE, 0, hand.x, hand.y)
+        }
+        .Press => post(mut r, ui.engine.EV_DOWN, 0, hand.x, hand.y)
+        .Lift => post(mut r, ui.engine.EV_UP, 0, hand.x, hand.y)
+        .Right => {
+            post(mut r, ui.engine.EV_DOWN, 1 << ui.engine.BUTTON_SHIFT, hand.x, hand.y)
+            post(mut r, ui.engine.EV_UP, 1 << ui.engine.BUTTON_SHIFT, hand.x, hand.y)
+        }
+        .Key { code, mods } => post(mut r, ui.engine.EV_KEY, mods, code, 0)
+        .Type { ch } => post(mut r, ui.engine.EV_TEXT, 0, 0, ch)
+    }
+}
+
+/// Runs one script in a headless window of 1280 x 720 points. Then it saves a picture and stops.
+priv fn play(shot: Shot, path: str) -> pick.Picked needs { ui.WindowHost } {
+    let img = picture(shot.w, shot.h)
+    let r = ui.app.Runner.open_headless<ui.app.Main, pick.Event>(if shot.w >= 2560 { .Retina2x } else { .Scale1x })
+    defer r.close()
+    let turn: u64 = 0
+    let hand = Hand {}
+    let o = pick.Options { quick: shot.quick }
+    try {
+        pick.drive(mut r, img, o, true) { mut r, _s =>
+            // One action for each two turns, so that each one gets its own frame.
+            let i = turn / 2
+            if turn % 2 == 0 {
+                if i < shot.acts.len() { act(mut r, mut hand, shot.acts[i]) }
+                else if i == shot.acts.len() + 3 {
+                    r.with_window(ui.app.MAIN) { mut win => let _ = win.screenshot(path) }
+                    r.request_quit()
+                }
+                else { r.invalidate_all() }
+            }
+            turn += 1
+            r.wake_now()
+        }?
+    } catch { pick.NoWindow {} => .Cancelled }
+}
+
+priv fn swipe(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Act> {
+    [.Go { x: x0, y: y0 }, .Press, .Go { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 }, .Go { x: x1, y: y1 }, .Lift]
+}
+
+priv fn shots() -> Vec<Shot> {
+    let hover = swipe(300.0, 180.0, 900.0, 500.0)
+    hover.push(.Go { x: 540.0, y: 533.0 })
+    let half: Vec<Act> = [.Go { x: 300.0, y: 180.0 }, .Press, .Go { x: 900.0, y: 500.0 }]
+    [
+        Shot { name: "idle", acts: [.Go { x: 640.0, y: 300.0 }] },
+        Shot { name: "idle-corner", acts: [.Go { x: 1279.0, y: 719.0 }] },
+        Shot { name: "drag", acts: move half },
+        Shot { name: "ready", acts: move hover },
+        Shot { name: "corner-nw", acts: swipe(0.0, 0.0, 260.0, 160.0) },
+        Shot { name: "corner-ne", acts: swipe(1279.0, 0.0, 1100.0, 160.0) },
+        Shot { name: "corner-sw", acts: swipe(0.0, 719.0, 260.0, 600.0) },
+        Shot { name: "corner-se", acts: swipe(1279.0, 719.0, 1100.0, 600.0) },
+        Shot { name: "tiny", acts: swipe(640.0, 360.0, 646.0, 364.0) },
+        Shot { name: "tiny-corner", acts: swipe(1279.0, 719.0, 1274.0, 714.0) },
+        Shot { name: "full", acts: swipe(0.0, 0.0, 1279.0, 719.0) },
+        Shot { name: "fitted", acts: swipe(200.0, 300.0, 700.0, 420.0), w: 3840, h: 1080 },
+        Shot { name: "scale1", acts: swipe(300.0, 180.0, 900.0, 500.0), w: 1280, h: 720 },
+    ]
+}
+
+priv fn told(p: pick.Picked) -> str {
+    match p {
+        .Cancelled => "cancelled"
+        .Area { action, rect: a, .. } => "$action ${a.x.to_i64()},${a.y.to_i64()} ${a.w.to_i64()}x${a.h.to_i64()}"
+    }
+}
+
+/// Sends real window events through the toolkit and compares the results.
+priv fn routes() -> str needs { ui.WindowHost } {
+    let base = swipe(100.0, 100.0, 399.5, 299.5)
+    let out: str = ""
+    let runs: Vec<(str, Vec<Act>, bool, str)> = [
+        ("enter", [.Key { code: 13, mods: 0 }], false, "Action.Copy 200,200 600x400"),
+        ("escape", [.Key { code: 27, mods: 0 }], false, "cancelled"),
+        ("arrows", [.Key { code: ui.engine.HOST_KEY_RIGHT, mods: 0 }, .Key { code: ui.engine.HOST_KEY_UP, mods: 2 }, .Type { ch: 115 }], false, "Action.Save 201,190 600x400"),
+        ("capital", [.Type { ch: 69 }], false, "Action.Edit 200,200 600x400"),
+        ("double", [.Go { x: 250.0, y: 200.0 }, .Press, .Lift, .Press, .Lift], false, "Action.Copy 200,200 600x400"),
+        ("right twice", [.Right, .Right], false, "cancelled"),
+        ("move", [.Go { x: 250.0, y: 200.0 }, .Press, .Go { x: 260.0, y: 205.0 }, .Lift, .Type { ch: 116 }], false, "Action.Text 220,210 600x400"),
+        ("grip", [.Go { x: 400.0, y: 300.0 }, .Press, .Go { x: 1279.0, y: 719.0 }, .Lift, .Type { ch: 114 }], false, "Action.Record 200,200 2360x1240"),
+        ("quick", [], true, "Action.Copy 200,200 600x400"),
+    ]
+    for (name, extra, quick, want) in runs {
+        let acts = base.clone()
+        for a in extra { acts.push(a) }
+        let got = told(play(Shot { name: name.clone(), acts: move acts, quick }, "/dev/null"))
+        out.push("${if got == want { "ok" } else { "FAILED" }} $name: $got\n")
+    }
+    out
+}
+
+/// Opens the real window. Use it only inside a private compositor.
+priv fn live(w: u32, h: u32) -> str needs { ui.WindowHost } {
+    let img = picture(w, h)
+    let begin = ui.WindowHost.now_ns()
+    let r = ui.app.Runner.open<ui.app.Main, pick.Event>()
+    defer r.close()
+    let out: str = ""
+    let first: u64 = 0
+    let last = pick.Map {}
+    let turns: u64 = 0
+    try {
+        let _ = pick.drive(mut r, img, pick.Options {}, false) { mut r, s =>
+            let ms = (ui.WindowHost.now_ns() - begin) / 1_000_000
+            r.set_idle_wait_ms(5)
+            turns += 1
+            if s.m.map != last {
+                last = s.m.map
+                let a = last.src
+                out.push("$ms ms: window ${s.m.win.w.to_i64()}x${s.m.win.h.to_i64()} shows ${a.x},${a.y} ${a.w}x${a.h}\n")
+            } else if first == 0 {
+                first = ms
+                out.push("$ms ms: first frame with the picture\n")
+            }
+            if ms > 1500 { r.request_quit() }
+        }?
+    } catch { pick.NoWindow {} => { out.push("no window\n") } }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let out: str = "usage: pick-probe shots DIR | routes | live W H\n"
+    provide { ui.WindowHost } {
+        if what == "shots" && args.len() > 1 {
+            out = ""
+            for s in shots() {
+                let path = "${args[1]}/pick-${s.name}.png"
+                let got = told(play(s, path))
+                out.push("$path $got\n")
+            }
+        } else if what == "routes" {
+            out = routes()
+        } else if what == "live" && args.len() > 2 {
+            out = live((std.num.parse_u64(args[1]) ?? 0).to_u32(), (std.num.parse_u64(args[2]) ?? 0).to_u32())
+        }
+    }
+    let written = try std.sys.Stdio.write_out(out)
+    if written.is_ok() { 0 } else { 1 }
+}

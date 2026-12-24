@@ -1,0 +1,87 @@
+/// From an area of the desktop picture to an area of the cast. The same idea as `reel.stream_area`.
+namespace scroll
+
+/// A rectangle in pixels of a picture of the whole desktop, as a screenshot gives it.
+/// The fields are those of `reel.ScreenArea`.
+@derive(Copy, Eq) pub struct ScreenArea {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The size of the picture.
+    pub image_w: u32 = 0
+    pub image_h: u32 = 0
+    /// The desktop in the units of the compositor. A width of 0 means that it is not known.
+    pub desktop_x: i32 = 0
+    pub desktop_y: i32 = 0
+    pub desktop_w: u32 = 0
+}
+
+/// The stream as the portal tells it, and the real size of its frames.
+@derive(Copy, Eq) struct Shape {
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    /// The size in the units of the compositor. 0 means that it is not known.
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The size of a frame in pixels.
+    pub frame_w: u32 = 0
+    pub frame_h: u32 = 0
+}
+
+/// A part of a frame.
+@derive(Copy, Eq) struct Crop { x: u32, y: u32, w: u32, h: u32 }
+
+priv const SMALLEST: f64 = 8.0
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() <= 2.0 }
+
+/// The part of the stream that shows `a`. `.None` when the stream does not show it.
+fn stream_area(a: ScreenArea, s: Shape) -> Option<Crop> {
+    if a.w == 0 || a.h == 0 || a.image_w == 0 || a.image_h == 0 || s.frame_w == 0 || s.frame_h == 0 { return .None }
+    let (iw, ih) = (a.image_w.to_f64(), a.image_h.to_f64())
+    let (fw, fh) = (s.frame_w.to_f64(), s.frame_h.to_f64())
+    // Where the picture shows the stream: at (ox, oy) with the size (sw, sh).
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let sw = iw
+    let sh = ih
+    if s.w > 0 && s.h > 0 && s.x is .Some(x) && s.y is .Some(y) {
+        // Picture pixels for each unit of the compositor.
+        let k = if a.desktop_w > 0 { iw / a.desktop_w.to_f64() } else { fw / s.w.to_f64() }
+        let whole = close_to(s.w.to_f64() * k, iw) && close_to(s.h.to_f64() * k, ih)
+        if !whole && !(close_to(fw, iw) && close_to(fh, ih)) {
+            sw = s.w.to_f64() * k
+            sh = s.h.to_f64() * k
+            ox = (x - a.desktop_x).to_f64() * k
+            oy = (y - a.desktop_y).to_f64() * k
+        }
+    }
+    let x0 = std.num.max((a.x.to_f64() - ox) * fw / sw, 0.0).round()
+    let y0 = std.num.max((a.y.to_f64() - oy) * fh / sh, 0.0).round()
+    let x1 = std.num.min(((a.x + a.w).to_f64() - ox) * fw / sw, fw).round()
+    let y1 = std.num.min(((a.y + a.h).to_f64() - oy) * fh / sh, fh).round()
+    if x1 - x0 < SMALLEST || y1 - y0 < SMALLEST { return .None }
+    .Some(Crop { x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32() })
+}
+
+/// Reads the frame size from the output of `gst-launch-1.0 -v`.
+fn parse_frame_size(text: str) -> Option<(u32, u32)> {
+    for line in text.lines() {
+        if !line.contains("video/x-raw") { continue }
+        let w = caps_number(line, "width=(int)")
+        let h = caps_number(line, "height=(int)")
+        if w > 0 && h > 0 { return .Some((w, h)) }
+    }
+    .None
+}
+
+priv fn caps_number(line: str, key: str) -> u32 {
+    let at: u64 = (line.find(key) ?? return 0) + key.len()
+    let n: u32 = 0
+    while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' && n < 100_000 {
+        n = n * 10 + (line.byte(at) - '0').to_u32()
+        at += 1
+    }
+    n
+}

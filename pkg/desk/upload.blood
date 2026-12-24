@@ -1,0 +1,102 @@
+/// Upload to an XBackBone server through `curl`. The token goes to curl on standard input,
+/// so the process list does not show it.
+namespace desk
+
+priv const UPLOAD_TIMEOUT_S: u64 = 600
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return true }
+    }
+    false
+}
+
+/// Escapes a value for a double-quoted string in a curl config file.
+priv fn curl_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// The upload address. A server address without `/upload` gets it.
+pub fn upload_endpoint(url: str) -> str fails { Error } {
+    let u = url.trim().clone()
+    if u == "" { fail .Invalid { message: "no upload URL in the settings" } }
+    if has_control(u) || u.contains(" ") || !(u.starts_with("https://") || u.starts_with("http://")) {
+        fail .Invalid { message: "the upload URL must start with https:// or http://" }
+    }
+    while u.ends_with("/") { u = u[0..u.len() - 1].clone() }
+    if u.ends_with("/upload") { return u }
+    "$u/upload"
+}
+
+pub fn upload_argv() -> Vec<str> {
+    // `--disable` comes first. It stops curl from reading the user's `.curlrc`.
+    ["curl", "--disable", "--config", "-"]
+}
+
+/// The curl config for one upload. It holds the token.
+pub fn upload_config(endpoint: str, token: str, file: str) -> str fails { Error } {
+    if token == "" { fail .Invalid { message: "no upload token in the settings" } }
+    if has_control(token) { fail .Invalid { message: "the upload token has a control character" } }
+    if has_control(file) { fail .Invalid { message: "the file name has a control character" } }
+    // curl reads `;` and `,` in a form value, so the file name has its own quotes.
+    let part = "upload=@${curl_quote(file)}"
+    let lines: Vec<str> = [
+        "silent",
+        "show-error",
+        "proto = \"=http,https\"",
+        "connect-timeout = 20",
+        "url = ${curl_quote(endpoint)}",
+        "form-string = ${curl_quote("token=$token")}",
+        "form = ${curl_quote(part)}",
+        "write-out = \"\\n%{http_code}\"",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+@derive(std.Json) priv struct Reply {
+    pub message: str = ""
+    pub url: str = ""
+}
+
+/// Reads curl's output: the body, a new line and the status code.
+pub fn parse_upload_reply(output: str) -> str fails { Error } {
+    let lines = output.split("\n")
+    if lines.len() < 2 { fail .Failed { program: "curl", message: "no reply" } }
+    let code = lines[lines.len() - 1].trim().clone()
+    let body: Vec<str> = []
+    for i in 0..lines.len() - 1 { body.push(lines[i].clone()) }
+    let text = std.text.join(body, "\n")
+    let reply: Reply = try {
+        std.json.decode<Reply>(text)?
+    } catch {
+        std.json.Bad { .. } => Reply {}
+    }
+    if !code.starts_with("2") {
+        let why = if reply.message == "" { "HTTP $code" } else { "HTTP $code: ${reply.message}" }
+        fail .Failed { program: "upload", message: why }
+    }
+    if !(reply.url.starts_with("https://") || reply.url.starts_with("http://")) {
+        fail .Failed { program: "upload", message: "the server gave no URL" }
+    }
+    reply.url.clone()
+}
+
+priv fn config_for(url: str, token: str, file: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !file_exists(file) { fail .File { path: file.clone(), message: "No such file or directory" } }
+    upload_config(upload_endpoint(url)?, token, file)?
+}
+
+/// Uploads one file and returns its URL.
+pub fn upload_file(url: str, token: str, file: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let config = config_for(url, token, file)?
+    let r = run_input(upload_argv(), std.bytes.of_str(config).view_of(), UPLOAD_TIMEOUT_S)?
+    parse_upload_reply(std.bytes.to_str(r.out.view_of()) ?? "")?
+}
+
+/// As `upload_file`, with `go_on` as in `run_input_watched`. `.None` means that it stopped.
+pub fn upload_file_watched(url: str, token: str, file: str, go_on: () -> bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let config = config_for(url, token, file)?
+    let got = run_input_watched(upload_argv(), std.bytes.of_str(config).view_of(), UPLOAD_TIMEOUT_S, go_on)?
+    let .Some(r) = got else { return .None }
+    .Some(parse_upload_reply(std.bytes.to_str(r.out.view_of()) ?? "")?)
+}

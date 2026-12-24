@@ -1,0 +1,141 @@
+/// The icons, as lines in a box of 20 by 20 points.
+namespace reel
+
+@derive(Copy, Eq) enum Icon {
+    Screen, Window, Area, Mic, Sound, Mute, Dot, Pause, Play, Stop, Restart, Trash, Close, Check
+    Eye, EyeOff, Crop, Save, Back, Forward, Film, Loop, Warn, Folder
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Lines through all points.
+priv fn path(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, pts: [ui.canvas.Pt]) {
+    for i in 1..pts.len() { c.line(pts[i - 1], pts[i], st) }
+}
+
+priv fn round_box(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let (x1, y1) = (x + w, y + h)
+    c.line(pt(x + r, y), pt(x1 - r, y), st)
+    c.line(pt(x + r, y1), pt(x1 - r, y1), st)
+    c.line(pt(x, y + r), pt(x, y1 - r), st)
+    c.line(pt(x1, y + r), pt(x1, y1 - r), st)
+    c.quad_bezier(pt(x, y + r), pt(x, y), pt(x + r, y), st)
+    c.quad_bezier(pt(x1 - r, y), pt(x1, y), pt(x1, y + r), st)
+    c.quad_bezier(pt(x1, y1 - r), pt(x1, y1), pt(x1 - r, y1), st)
+    c.quad_bezier(pt(x + r, y1), pt(x, y1), pt(x, y1 - r), st)
+}
+
+/// The cone of a loudspeaker.
+priv fn speaker(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle) {
+    path(mut c, st, [pt(2.8, 7.8), pt(5.4, 7.8), pt(9.2, 4.4), pt(9.2, 15.6), pt(5.4, 12.2), pt(2.8, 12.2), pt(2.8, 7.8)])
+}
+
+priv fn eye(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle) {
+    c.cubic_bezier(pt(2.4, 10.0), pt(5.6, 3.6), pt(14.4, 3.6), pt(17.6, 10.0), st)
+    c.cubic_bezier(pt(2.4, 10.0), pt(5.6, 16.4), pt(14.4, 16.4), pt(17.6, 10.0), st)
+}
+
+fn draw_icon(mut c: ui.canvas.Ctx, i: Icon, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+    let turn: f32 = 3.14159265
+    match i {
+        .Screen => {
+            round_box(mut c, st, 2.6, 3.6, 14.8, 10.0, 2.0)
+            c.line(pt(10.0, 13.8), pt(10.0, 16.6), st)
+            c.line(pt(6.8, 16.8), pt(13.2, 16.8), st)
+        }
+        .Window => {
+            round_box(mut c, st, 2.6, 3.6, 14.8, 12.8, 2.2)
+            c.line(pt(2.8, 7.4), pt(17.2, 7.4), st)
+        }
+        .Area => {
+            path(mut c, st, [pt(3.4, 7.0), pt(3.4, 3.8), pt(6.8, 3.8)])
+            path(mut c, st, [pt(13.2, 3.8), pt(16.6, 3.8), pt(16.6, 7.0)])
+            path(mut c, st, [pt(16.6, 13.0), pt(16.6, 16.2), pt(13.2, 16.2)])
+            path(mut c, st, [pt(6.8, 16.2), pt(3.4, 16.2), pt(3.4, 13.0)])
+        }
+        .Mic => {
+            round_box(mut c, st, 7.4, 2.8, 5.2, 8.8, 2.6)
+            c.cubic_bezier(pt(4.4, 9.6), pt(4.8, 16.2), pt(15.2, 16.2), pt(15.6, 9.6), st)
+            c.line(pt(10.0, 14.8), pt(10.0, 17.4), st)
+        }
+        .Sound => {
+            speaker(mut c, st)
+            c.arc(pt(9.6, 10.0), 3.2, -0.8, 0.8, st)
+            c.arc(pt(9.6, 10.0), 6.4, -0.8, 0.8, st)
+        }
+        .Mute => {
+            speaker(mut c, st)
+            c.line(pt(12.6, 8.0), pt(16.6, 12.0), st)
+            c.line(pt(16.6, 8.0), pt(12.6, 12.0), st)
+        }
+        .Dot => c.line(pt(10.0, 10.0), pt(10.05, 10.0), ui.canvas.StrokeStyle { width: 10.0, ..st })
+        .Pause => {
+            let thick = ui.canvas.StrokeStyle { width: 3.2, ..st }
+            c.line(pt(7.0, 5.8), pt(7.0, 14.2), thick)
+            c.line(pt(13.0, 5.8), pt(13.0, 14.2), thick)
+        }
+        .Play => {
+            c.tri_solid(pt(6.4, 4.8), pt(6.4, 15.2), pt(15.2, 10.0), ink, 0)
+            path(mut c, st, [pt(6.4, 4.8), pt(15.2, 10.0), pt(6.4, 15.2), pt(6.4, 4.8)])
+        }
+        .Stop => c.line(pt(4.8, 10.0), pt(15.2, 10.0), ui.canvas.StrokeStyle { width: 10.4, caps: 0, ..st })
+        .Restart => {
+            c.arc(pt(10.0, 10.4), 6.0, -turn * 0.32, turn * 1.25, st)
+            path(mut c, st, [pt(5.0, 3.2), pt(5.2, 6.8), pt(8.8, 6.4)])
+        }
+        .Trash => {
+            c.line(pt(3.8, 5.6), pt(16.2, 5.6), st)
+            path(mut c, st, [pt(7.6, 5.4), pt(8.0, 3.4), pt(12.0, 3.4), pt(12.4, 5.4)])
+            path(mut c, st, [pt(5.2, 5.8), pt(6.0, 16.6), pt(14.0, 16.6), pt(14.8, 5.8)])
+        }
+        .Close => {
+            c.line(pt(5.5, 5.5), pt(14.5, 14.5), st)
+            c.line(pt(14.5, 5.5), pt(5.5, 14.5), st)
+        }
+        .Check => path(mut c, st, [pt(4.5, 10.5), pt(8.4, 14.3), pt(15.5, 6.2)])
+        .Eye => {
+            eye(mut c, st)
+            c.arc(pt(10.0, 10.0), 2.2, 0.0, turn * 2.0, st)
+        }
+        .EyeOff => {
+            eye(mut c, st)
+            c.line(pt(4.0, 16.4), pt(16.0, 3.6), st)
+        }
+        .Crop => {
+            path(mut c, st, [pt(5.6, 2.4), pt(5.6, 14.4), pt(17.6, 14.4)])
+            path(mut c, st, [pt(2.4, 5.6), pt(14.4, 5.6), pt(14.4, 17.6)])
+        }
+        .Save => {
+            c.line(pt(10.0, 3.4), pt(10.0, 12.2), st)
+            path(mut c, st, [pt(6.4, 8.8), pt(10.0, 12.4), pt(13.6, 8.8)])
+            path(mut c, st, [pt(3.6, 13.0), pt(3.6, 16.4), pt(16.4, 16.4), pt(16.4, 13.0)])
+        }
+        .Back => {
+            path(mut c, st, [pt(13.4, 5.0), pt(8.2, 10.0), pt(13.4, 15.0)])
+            c.line(pt(5.4, 5.4), pt(5.4, 14.6), st)
+        }
+        .Forward => {
+            path(mut c, st, [pt(6.6, 5.0), pt(11.8, 10.0), pt(6.6, 15.0)])
+            c.line(pt(14.6, 5.4), pt(14.6, 14.6), st)
+        }
+        .Film => {
+            round_box(mut c, st, 2.6, 4.0, 14.8, 12.0, 2.0)
+            c.line(pt(6.4, 4.2), pt(6.4, 15.8), st)
+            c.line(pt(13.6, 4.2), pt(13.6, 15.8), st)
+            for x in [2.8f32, 13.8] { c.line(pt(x, 10.0), pt(x + 3.4, 10.0), st) }
+        }
+        .Loop => {
+            c.arc(pt(10.0, 10.0), 6.2, 0.0, turn * 2.0, st)
+            path(mut c, st, [pt(10.0, 6.4), pt(10.0, 10.2), pt(12.6, 11.8)])
+        }
+        .Warn => {
+            path(mut c, st, [pt(10.0, 3.2), pt(17.4, 16.2), pt(2.6, 16.2), pt(10.0, 3.2)])
+            c.line(pt(10.0, 8.2), pt(10.0, 11.4), st)
+            c.line(pt(10.0, 13.8), pt(10.05, 13.8), st)
+        }
+        .Folder => {
+            path(mut c, st, [pt(2.8, 15.6), pt(2.8, 4.8), pt(7.8, 4.8), pt(9.6, 6.8), pt(17.2, 6.8), pt(17.2, 15.6), pt(2.8, 15.6)])
+        }
+    }
+}

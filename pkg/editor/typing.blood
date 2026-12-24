@@ -1,0 +1,104 @@
+/// The caret and the selection of a text that the user writes on the canvas. Positions are bytes.
+namespace editor
+
+@derive(Eq) pub struct Typing {
+    /// The mark that has the text.
+    pub id: u64
+    pub caret: u64 = 0
+    /// The other end of the selection. It is equal to `caret` without a selection.
+    pub anchor: u64 = 0
+    /// Text that an input method did not finish yet.
+    pub draft: str = ""
+    pub draft_caret: u64 = 0
+    /// The horizontal position to keep while the caret moves up and down.
+    priv goal: Option<f32> = .None
+    /// One undo step for each run of typed characters.
+    priv run: u64 = 0
+}
+
+pub fn Typing.from(t: Typing) -> u64 { std.num.min(t.caret, t.anchor) }
+pub fn Typing.to(t: Typing) -> u64 { std.num.max(t.caret, t.anchor) }
+
+priv fn before(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    if i == 0 { return 0 }
+    i -= 1
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+priv fn after(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    std.num.min(i, text.len())
+}
+
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+priv fn word_before(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && blank(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && !blank(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn word_after(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && blank(text.byte(i)) { i += 1 }
+    while i < text.len() && !blank(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn line_start(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Replaces the bytes `from` to `to`.
+priv fn splice(text: str, from: u64, to: u64, put: str) -> str { "${text[0..from]}$put${text[to..text.len()]}" }
+
+/// Text from the keyboard, the clipboard or an input method: line ends become `\n`, other controls go away.
+priv fn tidy(text: str) -> str {
+    let out: str = ""
+    let last: u32 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == '\r' || (c == '\n' && last != '\r') { out.push("\n") }
+        else if c == '\t' { out.push("    ") }
+        else if c >= ' ' && c != 127 { out.push(std.text.from_scalar(c)) }
+        last = c
+    }
+    out
+}
+
+/// Moves the caret for one key. False means that the key does not move it.
+priv fn walk(mut t: Typing, text: str, size: f32, key: ui.KeyIn, mods: ui.Mods) -> bool needs { paint.Glyphs } {
+    let vertical = key is .Up | .Down
+    if !vertical { t.goal = .None }
+    let selected = t.caret != t.anchor && !mods.shift
+    let to = match key {
+        .Left => if mods.cmd { word_before(text, t.caret) } else if selected { t.from() } else { before(text, t.caret) }
+        .Right => if mods.cmd { word_after(text, t.caret) } else if selected { t.to() } else { after(text, t.caret) }
+        .Home => if mods.cmd { 0 } else { line_start(text, t.caret) }
+        .End => if mods.cmd { text.len() } else { line_end(text, t.caret) }
+        .Up | .Down => {
+            let at = paint.caret(text, size, t.caret)
+            let x = t.goal ?? at.x
+            t.goal = .Some(x)
+            let y = at.y + at.h * (if key is .Up { -0.5 } else { 1.5 })
+            if y < 0.0 { 0 } else { paint.index_at(text, size, mark.Pt { x, y }) }
+        }
+        _ => return false
+    }
+    t.caret = to
+    if !mods.shift { t.anchor = to }
+    t.run = 0
+    true
+}

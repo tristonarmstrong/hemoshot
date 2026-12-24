@@ -1,0 +1,144 @@
+/// Text layout and drawing. Lengths scale with the size exactly, so a preview has the same layout.
+namespace paint
+
+/// The FreeType functions of `c/glyph.c`. A root provides them with `provide { paint.Glyphs } { ... }`.
+pub extern service Glyphs {
+    fn metrics(mut out: [f32]) -> i32 = "bloodshot_glyph_metrics"
+    fn advance(cp: u32) -> f32 = "bloodshot_glyph_advance"
+    fn draw(cp: u32, size: f32, dx: f32, dy: f32, mut box: [i32], mut out: [u8]) -> u64 = "bloodshot_glyph_draw"
+    fn hide(on: i32) = "bloodshot_glyph_hide"
+}
+
+/// The size of a text block in source pixels. `ascent` is from the top of a line to its baseline.
+@derive(Copy, Eq, Show) pub struct TextBox { pub w: f32, pub h: f32, pub line: f32, pub ascent: f32 }
+
+/// The font values for one em. `found` is false if the system has no font.
+@derive(Copy)
+priv struct Face { found: bool, ascent: f32, line: f32 }
+
+priv fn face() -> Face needs { Glyphs } {
+    let m: [f32; 3] = [0.0, 0.0, 0.0]
+    if Glyphs.metrics(mut m) == 0 { return Face { found: false, ascent: 1.0, line: 1.3 } }
+    let line = std.f32.max(m[2], m[0] + m[1])
+    Face { found: true, ascent: m[0] + (line - m[0] - m[1]) / 2.0, line }
+}
+
+/// True if a font is available. The first call loads it, so call this early to avoid a delay later.
+/// Without a font, text keeps its layout but shows nothing.
+pub fn has_font() -> bool needs { Glyphs } { face().found }
+
+/// The width of one character for one em.
+priv fn advance(c: u32, found: bool) -> f32 needs { Glyphs } {
+    if c == '\t' { return 4.0 * advance(' ', found) }
+    if c < ' ' { return 0.0 }
+    if !found { return 0.6 }
+    Glyphs.advance(c)
+}
+
+pub fn measure(text: str, size: f32) -> TextBox needs { Glyphs } {
+    let f = face()
+    let widest: f32 = 0.0
+    let run: f32 = 0.0
+    let lines: u32 = 1
+    for c in text.chars() {
+        if c == '\n' {
+            lines += 1
+            run = 0.0
+        } else {
+            run += advance(c, f.found)
+            widest = std.f32.max(widest, run)
+        }
+    }
+    TextBox { w: widest * size, h: f.line * lines.to_f32() * size, line: f.line * size, ascent: f.ascent * size }
+}
+
+/// Set `b` of a Text mark, so that `frame`, `bounds` and hit tests match the drawn text.
+pub fn fit_text(mut m: mark.Mark) needs { Glyphs } {
+    let box = measure(m.text, m.size)
+    m.b = mark.Pt { x: m.a.x + std.f32.max(box.w, m.size * 0.2), y: m.a.y + box.h }
+}
+
+/// The caret before byte `at`, relative to the top left of the text. The width is zero.
+pub fn caret(text: str, size: f32, at: u64) -> mark.Rect needs { Glyphs } {
+    let f = face()
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() && i < at {
+        let d = std.text.decode_char(text, i)
+        if d.c == '\n' {
+            x = 0.0
+            y += f.line * size
+        } else {
+            x += advance(d.c, f.found) * size
+        }
+        i += std.num.max(d.len, 1)
+    }
+    mark.Rect { x, y, w: 0.0, h: f.line * size }
+}
+
+/// The byte position nearest to a point that is relative to the top left of the text.
+pub fn index_at(text: str, size: f32, p: mark.Pt) -> u64 needs { Glyphs } {
+    let f = face()
+    let row = (p.y / (f.line * size)).to_u64()
+    let i: u64 = 0
+    let line: u64 = 0
+    let x: f32 = 0.0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c == '\n' {
+            if line == row { return i }
+            line += 1
+            x = 0.0
+        } else if line == row {
+            let w = advance(d.c, f.found) * size
+            if p.x < x + w / 2.0 { return i }
+            x += w
+        }
+        i += std.num.max(d.len, 1)
+    }
+    text.len()
+}
+
+/// Draw text with its top left at `at`. `size` is in canvas pixels.
+priv fn draw_text(mut c: Canvas, text: str, at: mark.Pt, size: f32, ink: u32) needs { Glyphs } {
+    let f = face()
+    if !f.found || size < 0.5 { return }
+    let x = at.x
+    let base = at.y + f.ascent * size
+    let map: Vec<u8> = []
+    let box: [i32; 4] = [0, 0, 0, 0]
+    for ch in text.chars() {
+        if ch == '\n' {
+            x = at.x
+            base += f.line * size
+            continue
+        }
+        let step = advance(ch, true) * size
+        let gone = x > c.w.to_f32() + size || x + step < -size || base < -size || base > c.h.to_f32() + size * 2.0
+        if ch > ' ' && !gone {
+            let gx = x.floor()
+            let gy = base.floor()
+            let need = Glyphs.draw(ch, size, x - gx, base - gy, mut box, mut map)
+            if need > map.len() {
+                map.resize_u8(need, 0)
+                let _ = Glyphs.draw(ch, size, x - gx, base - gy, mut box, mut map)
+            }
+            if need > 0 { stamp(mut c, map, gx.to_i64() + box[0].to_i64(), gy.to_i64() + box[1].to_i64(), box[2].to_i64(), box[3].to_i64(), ink) }
+        }
+        x += step
+    }
+}
+
+/// Put one glyph bitmap on the canvas.
+priv fn stamp(mut c: Canvas, map: Vec<u8>, left: i64, top: i64, w: i64, h: i64, ink: u32) {
+    let cw = c.w.to_i64()
+    let x0 = std.num.max(-left, 0)
+    let x1 = std.num.min(w, cw - left)
+    for y in std.num.max(-top, 0)..std.num.min(h, c.h.to_i64() - top) {
+        for x in x0..x1 {
+            let v = map[(y * w + x).to_u64()]
+            if v != 0 { blend(mut c.px, (((top + y) * cw + left + x) * 4).to_u64(), ink, v.to_u32()) }
+        }
+    }
+}

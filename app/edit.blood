@@ -1,0 +1,219 @@
+/// The `edit` command: the editor window, and the work that it asks for.
+namespace bloodshot
+
+/// The files behind the picture in the editor.
+priv struct Desk {
+    settings: desk.Settings
+    /// The picture without marks. A project needs it. Empty when there is no file yet.
+    original: str = ""
+    /// The file that this window wrote. "Save" writes to it again.
+    saved: str = ""
+    /// The project that this window opened or wrote. "Save project" can replace only this one.
+    project: str = ""
+}
+
+priv const PICTURES: [str; 4] = ["*.png", "*.jpg", "*.jpeg", "*.webp"]
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The name without its last extension.
+priv fn stem_of(path: str) -> str {
+    let name = file_name(path)
+    let parts = name.split(".")
+    if parts.len() < 2 { return name }
+    name[0..name.len() - parts[parts.len() - 1].len() - 1].clone()
+}
+
+priv fn is_project(path: str) -> bool { path.ends_with(".bloodshot.json") }
+
+/// Reads a picture or a project into the editor.
+priv fn open_file(mut s: editor.State, mut d: Desk, path: str) needs { std.sys.Host } fails { desk.Error } {
+    let scene = mark.Scene {}
+    let picture = path.clone()
+    if is_project(path) {
+        let p = desk.load_project(path)?
+        picture = p.image.clone()
+        scene = std.json.decode<mark.Scene>(p.scene) catch {
+            std.json.Bad { .. } => fail desk.Error.File { path: path.clone(), message: "the marks are damaged" }
+        }
+    }
+    let img = desk.load_image(picture)?
+    s.open(move img, move scene, file_name(path))
+    d.original = move picture
+    d.saved = ""
+    d.project = if is_project(path) { path.clone() } else { "" }
+}
+
+/// Shows a file dialog. The window stays alive while the dialog is open. `.None` means cancelled.
+priv fn choose(mut ed: editor.Editor, ask: bus.FileAsk) -> Option<str> needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { desk.Error } {
+    let d = bus.dialog_start(ask) catch { e => fail desk.Error.Invalid { message: portal_message(e) } }
+    ed.r.set_idle_wait_ms(50)
+    let got: Result<Option<str>, bus.Error> = .Ok(.None)
+    while got is .Ok(.None) && ed.next() { got = try d.poll() }
+    bus.dialog_end(move d)
+    ed.r.set_idle_wait_ms(1000)
+    match got {
+        .Ok(path) => path.clone()
+        .Err(.Cancelled) => .None
+        .Err(e) => fail desk.Error.Invalid { message: portal_message(e) }
+    }
+}
+
+priv fn exported(s: editor.State) -> image.Image needs { paint.Glyphs } fails { desk.Error } {
+    s.export() catch { _ => fail desk.Error.Invalid { message: "cannot draw the picture" } }
+}
+
+priv fn exported_png(s: editor.State) -> Vec<u8> needs { paint.Glyphs } fails { desk.Error } {
+    desk.encode_image(exported(s)?, .Png, 100)?
+}
+
+/// One turn of the window while a program runs. False means that the program must stop.
+priv fn go_on(mut ed: editor.Editor) -> bool needs { ui.WindowHost, paint.Glyphs } {
+    ed.next() && !ed.s.stop
+}
+
+/// Writes the picture to a temporary file, uploads it, and copies the address. `.None` means stopped.
+priv fn upload(mut ed: editor.Editor, d: Desk) -> Option<str> needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { desk.Error } {
+    let png = exported_png(ed.s)?
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = desk.free_path(dir, "bloodshot-upload", "png")
+    desk.write_new(path, png)?
+    ed.r.set_idle_wait_ms(1)
+    let got = try desk.upload_file_watched(d.settings.upload_url, d.settings.upload_token, path) { go_on(mut ed) }
+    ed.r.set_idle_wait_ms(1000)
+    let _ = try std.sys.Fs.remove(path)
+    match got {
+        .Ok(.Some(url)) => {
+            desk.copy_text(url)?
+            .Some("Uploaded. Copied $url")
+        }
+        .Ok(.None) => .None
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// "Save": a new file the first time, then the same file again. It never changes the opened file.
+priv fn save(s: editor.State, mut d: Desk) -> str needs { std.sys.Host, paint.Glyphs } fails { desk.Error } {
+    let img = exported(s)?
+    if d.saved != "" {
+        desk.replace_image(img, d.saved, d.settings.jpeg_quality)?
+    } else if d.original != "" {
+        d.saved = desk.save_image(img, desk.save_folder(d.settings), "${stem_of(d.original)}-edited", d.settings.format, d.settings.jpeg_quality)?
+    } else {
+        d.saved = store(img, d.settings)?
+    }
+    "Saved ${file_name(d.saved)}"
+}
+
+/// Does one job. `.None` means that the user cancelled.
+priv fn do_job(mut ed: editor.Editor, mut d: Desk, job: editor.Job) -> Option<str> needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { desk.Error } {
+    match job {
+        .Copy => {
+            desk.copy_png(exported_png(ed.s)?)?
+            .Some("Copied the picture")
+        }
+        .Save => .Some(save(ed.s, mut d)?)
+        .SaveAs => {
+            let name = if d.saved != "" { file_name(d.saved) } else if d.original != "" { "${stem_of(d.original)}-edited.png" } else { "screenshot.png" }
+            let ask = bus.FileAsk { title: "Save the picture", save: true, folder: desk.save_folder(d.settings), name }
+            let .Some(path) = choose(mut ed, ask)? else { return .None }
+            let target = if desk.format_of(path) is .None { "$path.png" } else { path.clone() }
+            // The dialog asked before it replaces the file that the user chose, but not for a name that we changed.
+            if target != path && (std.sys.Fs.exists(target) ?? true) {
+                fail desk.Error.File { path: target, message: "this file exists. Type the full name to replace it" }
+            }
+            if target == d.original {
+                fail desk.Error.File { path: target, message: "this is the picture without marks. Choose another name" }
+            }
+            desk.replace_image(exported(ed.s)?, target, d.settings.jpeg_quality)?
+            d.saved = target.clone()
+            .Some("Saved ${file_name(target)}")
+        }
+        .SaveProject => {
+            if d.original == "" { d.original = store(ed.s.image, d.settings)? }
+            let target = if d.project != "" { d.project.clone() } else {
+                // Another picture, or an earlier session, can have a project with this name.
+                desk.free_path(std.path.parent(d.original) ?? ".", stem_of(d.original), "bloodshot.json")
+            }
+            let path = desk.save_project(target, d.original, std.json.encode(ed.s.scene))?
+            d.project = path.clone()
+            .Some("Saved ${file_name(path)}")
+        }
+        .OpenImage | .OpenProject => {
+            let project = job == .OpenProject
+            let patterns: Vec<str> = if project { ["*.bloodshot.json"] } else { PICTURES.to_vec() }
+            let ask = bus.FileAsk {
+                title: if project { "Open a project" } else { "Open a picture" }
+                folder: desk.save_folder(d.settings)
+                filter: if project { "bloodshot projects" } else { "Pictures" }
+                patterns
+            }
+            let .Some(path) = choose(mut ed, ask)? else { return .None }
+            open_file(mut ed.s, mut d, path)?
+            .Some("Opened ${file_name(path)}")
+        }
+        .Ocr => {
+            let png = exported_png(ed.s)?
+            ed.r.set_idle_wait_ms(1)
+            let got = try desk.recognize_text_watched(png, d.settings.ocr_language) { go_on(mut ed) }
+            ed.r.set_idle_wait_ms(1000)
+            let text = match got {
+                .Ok(t) => t.clone()
+                .Err(e) => fail e.clone()
+            }
+            let .Some(found) = text else { return .None }
+            let words = found.trim()
+            if words == "" { fail desk.Error.Invalid { message: "no text in this picture" } }
+            desk.copy_text(words)?
+            .Some("Copied the text")
+        }
+        .Qr => {
+            let codes = desk.decode_qr(exported(ed.s)?)
+            if codes.is_empty() { fail desk.Error.Invalid { message: "no QR code in this picture" } }
+            desk.copy_text(codes[0].text)?
+            .Some("Copied the QR text: ${codes[0].text}")
+        }
+        .Upload => upload(mut ed, d)?
+    }
+}
+
+/// Runs the editor until the user closes it.
+priv fn edit_loop(move s: editor.State, move d: Desk) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let ed = editor.Editor.open(move s)
+    defer ed.close()
+    while ed.next() {
+        if ed.failed() { fail base.Stop.Why("cannot open a window") }
+        while ed.s.take_job() is .Some(job) {
+            let got = try do_job(mut ed, mut d, job)
+            let out = match got {
+                .Ok(.Some(text)) => editor.Outcome.Done(text.clone())
+                .Ok(.None) => editor.Outcome.Cancelled
+                .Err(e) => editor.Outcome.Failed(e.message())
+            }
+            ed.s.done(move out)
+            ed.r.invalidate_all()
+            // The user closed the window during the job.
+            if ed.s.quit { return }
+        }
+    }
+}
+
+/// Opens a file, or an empty editor.
+priv fn edit(file: str) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let d = Desk { settings: base.load() }
+    let s = editor.State.empty()
+    if file != "" { open_file(mut s, mut d, base.full_path(file)) catch { e => fail base.Stop.Why(e.message()) } }
+    edit_loop(move s, move d)?
+}
+
+/// Opens a new capture. `saved` is its file, or empty when there is none yet. The window shows `problem`.
+priv fn edit_shot(move shot: image.Image, saved: str, s: desk.Settings, problem: str) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let title = if saved == "" { "Screenshot" } else { file_name(saved) }
+    let state = editor.State.new(move shot, title)
+    state.unsaved = saved == ""
+    state.say(problem, .Bad)
+    edit_loop(move state, Desk { settings: s.clone(), original: saved.clone() })?
+}

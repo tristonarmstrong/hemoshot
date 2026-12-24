@@ -1,0 +1,14 @@
+/// The recorder window and the video editor window.
+Package {
+    name: "reel"
+    entry: "reel.probe.main"
+    caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Scheduler, .Random]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "image" }
+        Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+    ]
+    test_deps: [Dep { name: "editor.testlib", allow_ffi: true }]
+}

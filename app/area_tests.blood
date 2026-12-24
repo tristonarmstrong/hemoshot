@@ -1,0 +1,10 @@
+namespace bloodshot
+
+test "cut copies exact pixels" {
+    let px: Vec<u8> = []
+    for i in 0..12 { for _c in 0..4 { px.push(i.to_u8()) } }
+    let img = image.Image { w: 4, h: 3, pixels: move px }
+    let got = cut(img, mark.Rect { x: 2.0, y: 1.0, w: 2.0, h: 2.0 })
+    assert got.w == 2 && got.h == 2
+    assert got.pixels == [6, 6, 6, 6, 7, 7, 7, 7, 10, 10, 10, 10, 11, 11, 11, 11]
+}

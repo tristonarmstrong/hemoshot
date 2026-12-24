@@ -1,0 +1,15 @@
+/// The recorder part: a program for the recorder window and the video editor. The core starts it.
+Package {
+    name: "recorder"
+    version: "0.1.0"
+    entry: "recorder.main"
+    caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Tty, .Random, .Scheduler]
+    deps: [
+        Dep { name: "base", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process] }
+        Dep { name: "part", caps: [.Fs, .Process] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "reel", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Scheduler, .Random], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

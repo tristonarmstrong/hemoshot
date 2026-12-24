@@ -1,0 +1,117 @@
+/// Where the size label, the action bar and the magnifier go. All values are window points.
+namespace pick
+
+@derive(Copy, Eq, Show) pub struct Size { pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// The space between the selection and the things beside it.
+pub const GAP: f32 = 12.0
+/// The space to the window border.
+pub const MARGIN: f32 = 8.0
+pub const LABEL: Size = Size { w: 104.0, h: 26.0 }
+pub const BAR_H: f32 = 42.0
+priv const BAR_PAD: f32 = 5.0
+/// The magnifier: `CELLS` x `CELLS` pixels, and a strip with the color below them.
+pub const CELLS: i64 = 11
+pub const CELL: f32 = 12.0
+pub const LENS: Size = Size { w: 134.0, h: 182.0 }
+
+/// The rects share some space.
+pub fn overlaps(a: mark.Rect, b: mark.Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Moves a thing of `size` into the window. Its position becomes a whole point, for sharp edges.
+priv fn inside(x: f32, y: f32, size: Size, win: Size) -> mark.Rect {
+    mark.Rect {
+        x: std.num.max(std.num.min(x, win.w - size.w - MARGIN), MARGIN).round()
+        y: std.num.max(std.num.min(y, win.h - size.h - MARGIN), MARGIN).round()
+        w: size.w
+        h: size.h
+    }
+}
+
+/// The bar goes below the selection, or above it, or inside it at the bottom.
+pub fn place_bar(sel: mark.Rect, bar: Size, win: Size) -> mark.Rect {
+    let below = sel.y + sel.h + GAP
+    let above = sel.y - GAP - bar.h
+    let y = if below + bar.h + MARGIN <= win.h { below }
+        else if above >= MARGIN { above }
+        else { sel.y + sel.h - GAP - bar.h }
+    inside(sel.x + sel.w - bar.w, y, bar, win)
+}
+
+/// The label goes above the selection at the left. If there is no room, it goes to the first place
+/// that does not cover `avoid` or a small selection.
+pub fn place_label(sel: mark.Rect, label: Size, win: Size, avoid: Option<mark.Rect>) -> mark.Rect {
+    let right = sel.x + sel.w
+    let bottom = sel.y + sel.h
+    let tries = [
+        mark.Pt { x: sel.x, y: sel.y - GAP - label.h },
+        mark.Pt { x: sel.x, y: bottom + GAP },
+        mark.Pt { x: right + GAP, y: sel.y },
+        mark.Pt { x: sel.x - GAP - label.w, y: sel.y },
+        mark.Pt { x: right + GAP, y: bottom - label.h },
+        mark.Pt { x: sel.x - GAP - label.w, y: bottom - label.h },
+        // Beside a tiny selection at a border, `avoid` can hold all the places above.
+        mark.Pt { x: sel.x, y: match avoid { .Some(a) => a.y + a.h + GAP, .None => bottom + GAP } },
+        mark.Pt { x: sel.x, y: match avoid { .Some(a) => a.y - GAP - label.h, .None => bottom + GAP } },
+    ]
+    for t in tries {
+        let r = inside(t.x, t.y, label, win)
+        let clear = match avoid { .Some(a) => !overlaps(a, r), .None => true }
+        if clear && !overlaps(sel, r) { return r }
+    }
+    // The selection fills the window, so the label goes inside it.
+    let r = inside(sel.x + GAP, sel.y + GAP, label, win)
+    match avoid {
+        .Some(a) if overlaps(a, r) => inside(right - GAP - label.w, sel.y + GAP, label, win)
+        _ => r
+    }
+}
+
+/// The magnifier goes to the lower right of the pointer. Near a border it goes to the other side.
+pub fn place_lens(p: mark.Pt, win: Size) -> mark.Rect {
+    let off: f32 = 22.0
+    let x = if p.x + off + LENS.w + MARGIN <= win.w { p.x + off } else { p.x - off - LENS.w }
+    let y = if p.y + off + LENS.h + MARGIN <= win.h { p.y + off } else { p.y - off - LENS.h }
+    inside(x, y, LENS, win)
+}
+
+/// What the user wants to do with the area.
+@derive(Copy, Eq, Show) pub enum Action { Copy, Save, Edit, Text, Record, Scroll }
+
+/// One button of the bar. `.None` is Cancel.
+@derive(Eq) pub struct Button { pub action: Option<Action>, pub name: str, pub hint: str, pub w: f32 }
+
+/// The bar has no Record button when the recorder is not installed.
+pub fn buttons(recorder: bool) -> u64 { if recorder { 7 } else { 6 } }
+
+pub fn button(i: u64, recorder: bool) -> Button {
+    match if recorder || i < 4 { i } else { i + 1 } {
+        0 => Button { action: .Some(.Copy), name: "Copy", hint: "C", w: 66.0 }
+        1 => Button { action: .Some(.Save), name: "Save", hint: "S", w: 66.0 }
+        2 => Button { action: .Some(.Edit), name: "Edit", hint: "E", w: 60.0 }
+        3 => Button { action: .Some(.Text), name: "Text", hint: "T", w: 62.0 }
+        4 => Button { action: .Some(.Record), name: "Record", hint: "R", w: 80.0 }
+        5 => Button { action: .Some(.Scroll), name: "Scroll", hint: "L", w: 76.0 }
+        _ => Button { action: .None, name: "Cancel", hint: "Esc", w: 90.0 }
+    }
+}
+
+pub fn bar_size(recorder: bool) -> Size {
+    let w = BAR_PAD * 2.0
+    for i in 0..buttons(recorder) { w += button(i, recorder).w }
+    Size { w, h: BAR_H }
+}
+
+/// The rect of button `i` when the bar is at `bar`.
+pub fn button_rect(bar: mark.Rect, i: u64, recorder: bool) -> mark.Rect {
+    let x = bar.x + BAR_PAD
+    for j in 0..i { x += button(j, recorder).w }
+    mark.Rect { x, y: bar.y + BAR_PAD, w: button(i, recorder).w, h: bar.h - BAR_PAD * 2.0 }
+}
+
+pub fn button_at(bar: mark.Rect, p: mark.Pt, recorder: bool) -> Option<u64> {
+    for i in 0..buttons(recorder) { if holds(button_rect(bar, i, recorder), p) { return .Some(i) } }
+    .None
+}

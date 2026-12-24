@@ -1,0 +1,173 @@
+/// GNOME custom keybindings through `gsettings`. Only the bindings of bloodshot change.
+namespace desk
+
+priv const KEY_SCHEMA: str = "org.gnome.settings-daemon.plugins.media-keys"
+priv const KEY_LIST: str = "custom-keybindings"
+priv const KEY_ROOT: str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+
+/// GTK accelerator names. An empty value installs no binding for that action.
+@derive(Eq) pub struct Hotkeys {
+    pub area: str = "<Control><Shift>4"
+    pub screen: str = "<Control><Shift>3"
+    pub record: str = "<Control><Shift>5"
+}
+
+priv fn our_path(action: str) -> str {
+    "${KEY_ROOT}bloodshot-$action/"
+}
+
+priv fn is_ours(path: str) -> bool {
+    path == our_path("area") || path == our_path("screen") || path == our_path("record")
+}
+
+priv fn bad_list(text: str) -> Error {
+    .Invalid { message: "unexpected gsettings list: $text" }
+}
+
+/// Reads the output of `gsettings get` for a list of strings, such as `@as []` or `['a', 'b']`.
+/// Fails on anything else, so that no binding of the user gets lost.
+pub fn parse_list(text: str) -> Vec<str> fails { Error } {
+    let t = text.trim().clone()
+    if t.starts_with("@as ") { t = t[4..t.len()].trim().clone() }
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' { fail bad_list(text) }
+    let out: Vec<str> = []
+    let end = t.len() - 1
+    let i: u64 = 1
+    let need_item = false
+    while true {
+        while i < end && t.byte(i) == ' ' { i += 1 }
+        if i >= end { break }
+        let quote = t.byte(i)
+        if quote != '\'' && quote != '"' { fail bad_list(text) }
+        i += 1
+        let item = std.bytes.Bytes.new()
+        let closed = false
+        while i < end {
+            let c = t.byte(i)
+            if c == '\\' && i + 1 < end {
+                item.push_byte(t.byte(i + 1))
+                i += 2
+                continue
+            }
+            i += 1
+            if c == quote {
+                closed = true
+                break
+            }
+            item.push_byte(c)
+        }
+        if !closed { fail bad_list(text) }
+        let s = item.to_str() catch { std.Malformed { .. } => fail bad_list(text) }
+        out.push(s.clone())
+        need_item = false
+        while i < end && t.byte(i) == ' ' { i += 1 }
+        if i >= end { break }
+        if t.byte(i) != ',' { fail bad_list(text) }
+        i += 1
+        need_item = true
+    }
+    if need_item { fail bad_list(text) }
+    out
+}
+
+/// A GVariant string literal.
+pub fn gvariant_string(s: str) -> str {
+    "'${s.replace("\\", "\\\\").replace("'", "\\'")}'"
+}
+
+pub fn format_list(items: Vec<str>) -> str {
+    if items.len() == 0 { return "@as []" }
+    let parts: Vec<str> = []
+    for item in items { parts.push(gvariant_string(item)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// GNOME splits the command as a shell does, so a path with spaces needs quotes.
+priv fn command_word(s: str) -> str {
+    let plain = s != ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '+'
+        if !ok { plain = false }
+    }
+    if plain { return s.clone() }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// The command that reads the present list.
+pub fn hotkey_list_argv() -> Vec<str> {
+    ["gsettings", "get", KEY_SCHEMA, KEY_LIST]
+}
+
+priv fn set_list_argv(items: Vec<str>) -> Vec<str> {
+    ["gsettings", "set", KEY_SCHEMA, KEY_LIST, format_list(items)]
+}
+
+priv fn set_key_argv(path: str, key: str, value: str) -> Vec<str> {
+    ["gsettings", "set", "$KEY_SCHEMA.custom-keybinding:$path", key.clone(), gvariant_string(value)]
+}
+
+priv fn reset_argv(path: str) -> Vec<str> {
+    ["gsettings", "reset-recursively", "$KEY_SCHEMA.custom-keybinding:$path"]
+}
+
+/// The commands that install our bindings. `current` is the output of `hotkey_list_argv`.
+/// `program` is the path of the bloodshot binary.
+pub fn hotkey_install_argvs(current: str, program: str, keys: Hotkeys) -> Vec<Vec<str>> fails { Error } {
+    let list = parse_list(current)?
+    let kept: Vec<str> = []
+    for path in list {
+        if !is_ours(path) { kept.push(path.clone()) }
+    }
+    let out: Vec<Vec<str>> = []
+    let gone: Vec<str> = []
+    let actions: Vec<str> = ["area", "screen", "record"]
+    let bindings: Vec<str> = [keys.area.clone(), keys.screen.clone(), keys.record.clone()]
+    let names: Vec<str> = ["Bloodshot area", "Bloodshot screen", "Bloodshot record"]
+    for i in 0..actions.len() {
+        let path = our_path(actions[i])
+        if bindings[i] == "" {
+            if list.contains(path.clone()) { gone.push(path) }
+            continue
+        }
+        out.push(set_key_argv(path, "name", names[i]))
+        out.push(set_key_argv(path, "command", "${command_word(program)} ${actions[i]}"))
+        out.push(set_key_argv(path, "binding", bindings[i]))
+        kept.push(path)
+    }
+    out.push(set_list_argv(kept))
+    for path in gone { out.push(reset_argv(path)) }
+    out
+}
+
+/// The commands that remove our bindings and leave the other ones.
+pub fn hotkey_uninstall_argvs(current: str) -> Vec<Vec<str>> fails { Error } {
+    let list = parse_list(current)?
+    let kept: Vec<str> = []
+    for path in list {
+        if !is_ours(path) { kept.push(path.clone()) }
+    }
+    let out: Vec<Vec<str>> = [set_list_argv(kept)]
+    let actions: Vec<str> = ["area", "screen", "record"]
+    for action in actions { out.push(reset_argv(our_path(action))) }
+    out
+}
+
+priv fn current_list() -> str needs { std.sys.Process } fails { Error } {
+    let r = run(hotkey_list_argv(), 15)?
+    std.bytes.to_str(r.out.view_of()) ?? ""
+}
+
+priv fn run_all(commands: Vec<Vec<str>>) needs { std.sys.Process } fails { Error } {
+    for argv in commands {
+        let _ = run(argv, 15)?
+    }
+}
+
+pub fn install_hotkeys(program: str, keys: Hotkeys) needs { std.sys.Process } fails { Error } {
+    run_all(hotkey_install_argvs(current_list()?, program, keys)?)?
+}
+
+pub fn uninstall_hotkeys() needs { std.sys.Process } fails { Error } {
+    run_all(hotkey_uninstall_argvs(current_list()?)?)?
+}

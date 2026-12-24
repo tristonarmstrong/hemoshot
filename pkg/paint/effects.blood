@@ -1,0 +1,222 @@
+/// Effects that read the pixels below them. All sizes come from source pixels, so each scale shows the same result.
+namespace paint
+
+/// A pixel area of the canvas: `x0` and `y0` are inside, `x1` and `y1` are outside.
+@derive(Copy)
+priv struct Area { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// All canvas pixels that touch `r`.
+priv fn cover(c: Canvas, r: mark.Rect) -> Area {
+    let slack: f32 = 0.002
+    Area {
+        x0: std.num.min((r.x + slack).floor().to_u64(), c.w),
+        y0: std.num.min((r.y + slack).floor().to_u64(), c.h),
+        x1: std.num.min((r.right() - slack).ceil().to_u64(), c.w),
+        y1: std.num.min((r.bottom() - slack).ceil().to_u64(), c.h),
+    }
+}
+
+/// The number of blocks along one side. No block is smaller than `block`, except when the whole side is.
+/// A thin block at the edge would show details, so the side is divided evenly.
+priv fn block_count(side: f32, block: f32) -> u64 { std.num.max((side / block).to_u64(), 1) }
+
+/// The first pixel of block `i` along one axis.
+@inline
+priv fn block_start(from: f32, side: f32, n: u64, i: u64, lo: u64, hi: u64) -> u64 {
+    if i == 0 { return lo }
+    if i >= n { return hi }
+    std.num.clamp((from + side * i.to_f32() / n.to_f32() + 0.5).to_u64(), lo, hi)
+}
+
+/// Replace each block with its average color. The original pixels cannot come back.
+priv fn pixelate(mut c: Canvas, r: mark.Rect, nx: u64, ny: u64) {
+    let a = cover(c, r)
+    if a.x0 >= a.x1 || a.y0 >= a.y1 { return }
+    for by in 0..ny {
+        let y0 = block_start(r.y, r.h, ny, by, a.y0, a.y1)
+        let y1 = block_start(r.y, r.h, ny, by + 1, a.y0, a.y1)
+        if y0 >= y1 { continue }
+        for bx in 0..nx {
+            let x0 = block_start(r.x, r.w, nx, bx, a.x0, a.x1)
+            let x1 = block_start(r.x, r.w, nx, bx + 1, a.x0, a.x1)
+            if x0 >= x1 { continue }
+            let color = average(c, Area { x0, y0, x1, y1 })
+            for y in y0..y1 {
+                for x in x0..x1 { put(mut c.px, (y * c.w + x) * 4, color) }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn average(c: Canvas, a: Area) -> u32 {
+    let rb: u64 = 0
+    let ga: u64 = 0
+    let sums: [u64; 4] = [0, 0, 0, 0]
+    for y in a.y0..a.y1 {
+        // Two channels share one word, which can hold a row of 16 million pixels.
+        rb = 0
+        ga = 0
+        for x in a.x0..a.x1 {
+            let p = std.bytes.load_u32_le(c.px, (y * c.w + x) * 4).to_u64()
+            rb += (p & 0xff) | ((p & 0xff_0000) << 16)
+            ga += ((p >> 8) & 0xff) | ((p & 0xff00_0000) << 8)
+        }
+        sums[0] += rb & 0xffff_ffff
+        sums[1] += ga & 0xffff_ffff
+        sums[2] += rb >> 32
+        sums[3] += ga >> 32
+    }
+    let n = (a.x1 - a.x0) * (a.y1 - a.y0)
+    let out: u32 = 0
+    for i in 0..4u64 { out |= (((sums[i] + n / 2) / n).to_u32()) << (i.to_u32() * 8) }
+    out
+}
+
+/// A Gaussian blur. It works on a smaller copy, because a blur has no small details.
+priv fn blur(mut c: Canvas, r: mark.Rect, sigma: f32) {
+    let a = cover(c, r)
+    if a.x0 >= a.x1 || a.y0 >= a.y1 || sigma < 0.05 { return }
+    let k = std.num.max((sigma / 1.3).to_u64(), 1)
+    let kf = k.to_f32()
+    // The smaller copy and the way back also blur, so the filter does the rest.
+    let own = (kf * kf - 1.0) / 4.0
+    let rest = std.f32.max(sigma * sigma - own, 0.01).sqrt() / kf
+    let reach = std.num.max((rest * 3.0).ceil().to_u64(), 1)
+    let margin = (reach + 1) * k
+    let x0 = a.x0.saturating_sub(margin)
+    let y0 = a.y0.saturating_sub(margin)
+    let x1 = std.num.min(a.x1 + margin, c.w)
+    let y1 = std.num.min(a.y1 + margin, c.h)
+    let w = (x1 - x0 + k - 1) / k
+    let h = (y1 - y0 + k - 1) / k
+    let small = shrink(c, Area { x0, y0, x1, y1 }, k, w, h)
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..=reach * 2 {
+        let d = i.to_f32() - reach.to_f32()
+        let v = (-d * d / (2.0 * rest * rest)).exp()
+        weights.push(v)
+        total += v
+    }
+    for v in mut weights { v = v / total }
+    let mid = convolve(small, w, h, weights, reach, false)
+    let soft = convolve(mid, w, h, weights, reach, true)
+    let row = Vec.filled<f32>(w * 4, 0.0)
+    let across = [spot(x - x0, k, w) for x in a.x0..a.x1]
+    for y in a.y0..a.y1 {
+        let v = spot(y - y0, k, h)
+        let low = std.simd.f32x4.splat(1.0 - v.2)
+        let high = std.simd.f32x4.splat(v.2)
+        for x in 0..w {
+            let p = std.simd.f32x4.load_slice(soft, (v.0 * w + x) * 4) * low + std.simd.f32x4.load_slice(soft, (v.1 * w + x) * 4) * high
+            std.simd.f32x4.store_slice(p, mut row, x * 4)
+        }
+        let at = (y * c.w + a.x0) * 4
+        for u in across {
+            let p = std.simd.f32x4.load_slice(row, u.0 * 4) * std.simd.f32x4.splat(1.0 - u.2)
+                + std.simd.f32x4.load_slice(row, u.1 * 4) * std.simd.f32x4.splat(u.2)
+                + std.simd.f32x4.splat(0.5)
+            for i in 0..4u64 { c.px[at + i] = std.simd.f32x4.lane(p, i).to_u8() }
+            at += 4
+        }
+    }
+}
+
+/// The two cells around pixel `i` and the share of the second one.
+@inline
+priv fn spot(i: u64, k: u64, n: u64) -> (u64, u64, f32) {
+    let at = std.f32.max((i.to_f32() + 0.5) / k.to_f32() - 0.5, 0.0)
+    let lo = std.num.min(at.to_u64(), n - 1)
+    (lo, std.num.min(lo + 1, n - 1), at - lo.to_f32())
+}
+
+/// The average of each `k` by `k` cell.
+priv fn shrink(c: Canvas, a: Area, k: u64, w: u64, h: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(w * h * 4)
+    for cy in 0..h {
+        for cx in 0..w {
+            let x0 = a.x0 + cx * k
+            let y0 = a.y0 + cy * k
+            let x1 = std.num.min(x0 + k, a.x1)
+            let y1 = std.num.min(y0 + k, a.y1)
+            let sums: [u32; 4] = [0, 0, 0, 0]
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = std.bytes.load_u32_le(c.px, (y * c.w + x) * 4)
+                    sums[0] += p & 255
+                    sums[1] += (p >> 8) & 255
+                    sums[2] += (p >> 16) & 255
+                    sums[3] += p >> 24
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f32()
+            for s in sums { out.push(s.to_f32() / n) }
+        }
+    }
+    out
+}
+
+/// One pass of the filter. The edge pixels repeat outside the image.
+priv fn convolve(src: Vec<f32>, w: u64, h: u64, weights: Vec<f32>, reach: u64, down: bool) -> Vec<f32> {
+    let out = Vec.filled<f32>(w * h * 4, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let sum = std.simd.f32x4.splat(0.0)
+            for i in 0..weights.len() {
+                let sx = if down { x } else { std.num.min((x + i).saturating_sub(reach), w - 1) }
+                let sy = if down { std.num.min((y + i).saturating_sub(reach), h - 1) } else { y }
+                sum = sum + std.simd.f32x4.load_slice(src, (sy * w + sx) * 4) * std.simd.f32x4.splat(weights[i])
+            }
+            std.simd.f32x4.store_slice(sum, mut out, (y * w + x) * 4)
+        }
+    }
+    out
+}
+
+/// Darken all pixels that the holes do not cover. The alpha does not change.
+priv fn dim_outside(mut c: Canvas, holes: Vec<mark.Rect>, radius: f32) {
+    let w = c.w
+    let mask = std.Vec.zeroed_u8(w * c.h)
+    for r in holes {
+        let path = Path {}
+        if r.w > 0.0 && r.h > 0.0 { add_outline(mut path, round_rect(r, radius), false) }
+        scan(path, w, c.h) { y, x, n, v =>
+            for i in x..x + n {
+                let at = y * w + i
+                if v > mask[at].to_u32() { mask[at] = v.to_u8() }
+            }
+        }
+    }
+    dim(mut c.px, mask)
+}
+
+priv const DIMMED: u32 = 255 - 140
+
+@overflow(wrap)
+priv fn dim(mut px: [u8], mask: [u8]) {
+    let n = px.len() / 4
+    let i: u64 = 0
+    let shade = std.simd.u32x4.splat(DIMMED)
+    let alpha = std.simd.u32x4.splat(0xff00_0000)
+    let color = std.simd.u32x4.splat(0x00ff_ffff)
+    while i < n {
+        if i + 4 <= n {
+            let m = std.bytes.load_u32_le(mask, i)
+            if m == 0xffff_ffff {
+                i += 4
+                continue
+            }
+            if m == 0 {
+                let p = std.simd.u32x4.load(px, i * 4)
+                std.simd.u32x4.store((scaled4(p, shade) & color) | (p & alpha), mut px, i * 4)
+                i += 4
+                continue
+            }
+        }
+        let p = std.bytes.load_u32_le(px, i * 4)
+        let keep = DIMMED + (140 * mask[i].to_u32() + 127) / 255
+        put(mut px, i * 4, (scaled(p, keep) & 0x00ff_ffff) | (p & 0xff00_0000))
+        i += 1
+    }
+}

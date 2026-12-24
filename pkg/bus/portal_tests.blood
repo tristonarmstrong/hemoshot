@@ -1,0 +1,35 @@
+namespace bus
+
+test "request paths follow the portal rules" {
+    assert request_path(":1.42", "t1") == "/org/freedesktop/portal/desktop/request/1_42/t1"
+    assert request_path(":1.2.3", "a_b") == "/org/freedesktop/portal/desktop/request/1_2_3/a_b"
+}
+
+test "file URIs become local paths" {
+    assert path_of_uri("file:///home/a/Pictures/Screenshot%20%C3%A9%201.png")? == "/home/a/Pictures/Screenshot é 1.png"
+    assert path_of_uri("file://localhost/a+b%25.png")? == "/a+b%.png"
+    for bad in ["", "/a", "http://x/a", "file://", "file://host/a", "file:///a%2", "file:///a%zz", "file:///a%00b", "file:///%ff"] {
+        let got = try path_of_uri(bad)
+        assert got is .Err(.BadMessage(_))
+    }
+}
+
+test "the first stream of a Start result" {
+    let props: Vec<Value> = []
+    put_option(mut props, "size", .Struct([.I32(1920), .I32(1080)]))
+    let entries: Vec<Value> = []
+    put_option(mut entries, "streams", .List { elem: "(ua{sv})", items: [.Struct([.U32(42), options(move props)])] })
+    let results = options(move entries)
+    assert first_stream(results)? == Stream { node: 42, size: .Some((1920, 1080)), position: .None }
+    assert (try first_stream(options([]))) is .Err(.BadMessage(_))
+}
+
+test "portal errors get simple names" {
+    assert portal_error(.Remote { name: "org.freedesktop.portal.Error.NotAllowed", text: "no" }) == .Denied("no")
+    assert portal_error(.Remote { name: "org.freedesktop.portal.Error.Cancelled", text: "" }) == .Cancelled
+    assert portal_error(.Remote { name: "a.b", text: "" }) == .Remote { name: "a.b", text: "" }
+}
+
+test "notification text is escaped" {
+    assert escape_markup("a<b> & c") == "a&lt;b&gt; &amp; c"
+}

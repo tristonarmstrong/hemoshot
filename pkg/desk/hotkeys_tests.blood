@@ -1,0 +1,58 @@
+namespace desk
+
+priv const USER_KEY: str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+
+test "the list keeps the user's bindings" {
+    assert parse_list("@as []\n")?.len() == 0
+    assert parse_list("['$USER_KEY', 'b\\'c']\n")? == [USER_KEY.clone(), "b'c"]
+    assert format_list([]) == "@as []"
+    assert format_list(["a", "b'c"]) == "['a', 'b\\'c']"
+    for bad in ["", "[", "['a'", "['a' 'b']", "['a',]", "nonsense", "[a]"] {
+        let refused = try { parse_list(bad)?; "" } catch { e => e.message() }
+        assert refused != ""
+    }
+
+    let add = hotkey_install_argvs("['$USER_KEY']", "/usr/bin/bloodshot", Hotkeys {})?
+    assert add.len() == 10
+    let list = parse_list(add[9][4])?
+    assert list.len() == 4 && list[0] == USER_KEY
+    assert add[1] == ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/bloodshot-area/", "command", "'/usr/bin/bloodshot area'"]
+    // A second install adds nothing twice.
+    let again = hotkey_install_argvs(add[9][4], "/usr/bin/bloodshot", Hotkeys {})?
+    assert again[9] == add[9]
+
+    let remove = hotkey_uninstall_argvs(add[9][4])?
+    assert remove[0][4] == "['$USER_KEY']"
+    assert remove.len() == 4
+    for i in 1..4 { assert remove[i][1] == "reset-recursively" && remove[i][2].contains("bloodshot-") }
+}
+
+priv fn keyfile_run(config: str, argv: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    // `env` points gsettings at a private keyfile, so the real settings do not change.
+    let full: Vec<str> = ["env", "GSETTINGS_BACKEND=keyfile", "XDG_CONFIG_HOME=$config"]
+    for a in argv { full.push(a.clone()) }
+    let r = run(full, 20)?
+    std.bytes.to_str(r.out.view_of()) ?? ""
+}
+
+test "the real gsettings accepts the commands, in a private keyfile" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let config = tmp.path().clone()
+        defer tmp.close_quiet()
+        let _ = keyfile_run(config, ["gsettings", "set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", "['$USER_KEY']"])?
+        for argv in hotkey_install_argvs(keyfile_run(config, hotkey_list_argv())?, "/opt/my apps/blood's shot", Hotkeys {})? {
+            let _ = keyfile_run(config, argv)?
+        }
+        assert parse_list(keyfile_run(config, hotkey_list_argv())?)?.len() == 4
+        let schema = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/bloodshot-record/"
+        let binding = keyfile_run(config, ["gsettings", "get", schema.clone(), "binding"])?
+        assert binding.trim() == "'<Control><Shift>5'"
+        for argv in hotkey_uninstall_argvs(keyfile_run(config, hotkey_list_argv())?)? {
+            let _ = keyfile_run(config, argv)?
+        }
+        assert parse_list(keyfile_run(config, hotkey_list_argv())?)? == [USER_KEY.clone()]
+        let gone = keyfile_run(config, ["gsettings", "get", schema.clone(), "binding"])?
+        assert gone.trim() == "''"
+    }
+}

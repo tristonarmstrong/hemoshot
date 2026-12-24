@@ -1,0 +1,225 @@
+/// A command to test this package without a display. The app does not use it.
+/// Build: `tools/b build reel.probe.main -o build/reel-probe`. `pkg/reel/check.py` runs it.
+namespace reel
+
+/// Test pictures at the size that the mock portal tells.
+fn test_rig(size: str) -> Rig {
+    let caps = if size == "" { "video/x-raw,width=640,height=360,framerate=30/1" } else { "video/x-raw,width=${size.replace("x", ",height=")},framerate=30/1" }
+    Rig { video: ["videotestsrc", "is-live=true", "!", caps], tones: true }
+}
+
+fn news_line(n: News) -> str {
+    match n {
+        .At { stage, done_ms, .. } => "$stage $done_ms"
+        .Saved { path, warning, token } => "Saved $path token=$token warning=$warning"
+        .Dropped { token } => "Dropped token=$token"
+        .Failed { why, token } => "Failed $why token=$token"
+    }
+}
+
+/// Runs the engine with a script of orders and waits, for example `go,1500,pause,500,pause,900,stop`.
+fn play_engine(move p: Plan, rig: Rig, script: str) needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bus.Error } {
+    let conn = bus.connect()?
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let orders = std.sync.Channel.unbounded<Order>()
+    let news = std.sync.Channel.unbounded<News>()
+    scope {
+        let t = fork { serve(jobs, rig, orders, news) }
+        send_job(jobs, Job { conn: move conn, plan: move p })
+        jobs.close()
+        for word in script.split(",") {
+            let order: Option<Order> = match word {
+                "go" => .Some(.Go)
+                "pause" => .Some(.Pause)
+                "stop" => .Some(.Stop)
+                "restart" => .Some(.Restart)
+                "discard" => .Some(.Discard)
+                "close" => {
+                    orders.close()
+                    .None
+                }
+                _ => {
+                    std.sys.Clock.sleep(std.time.millis((std.num.parse_u64(word) ?? 0).to_i64()))
+                    .None
+                }
+            }
+            if order is .Some(o) { let _ = orders.try_send(o) }
+        }
+        std.tasks.Task.join_ok(move t)
+    }
+    let said: Vec<News> = []
+    let _ = news.drain(mut said)
+    for n in said { say(news_line(n)) }
+    news.release()
+    orders.release()
+    drop_jobs(move jobs)
+}
+
+/// Steps for a window without a display, separated by `;`:
+/// `key CODE [MODS]`, `type CHAR`, `click X Y`, `move X Y`, `down`, `up`, `wait MS`, `until WORD`, `shot NAME`.
+struct Script {
+    pub steps: Vec<str> = []
+    pub at: u64 = 0
+    pub until_ns: u64 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// The folder for the pictures.
+    pub shots: str = ""
+}
+
+fn Script.read(text: str, shots: str) -> Script {
+    let steps: Vec<str> = []
+    for one in text.split(";") { if one.trim() != "" { steps.push(one.trim().clone()) } }
+    Script { steps: move steps, shots: shots.clone() }
+}
+
+/// Does the next step, if its time has come. `word` is the present state for `until`.
+/// False means that the script is over. Then the window should close.
+fn Script.turn<W: std.Copy + std.Eq, M>(mut s: Script, mut r: ui.app.Runner<W, M>, id: W, word: str) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < s.until_ns { return true }
+    if s.at >= s.steps.len() { return false }
+    let parts = s.steps[s.at].split(" ")
+    let n: Vec<i64> = []
+    for p in parts { n.push(std.num.parse_i64(p) ?? 0) }
+    if parts[0] == "until" {
+        if word != parts[1] { return true }
+    }
+    s.at += 1
+    // Each step gets its own frames.
+    s.until_ns = now + 40_000_000
+    match parts[0] {
+        "wait" => s.until_ns = now + n[1].to_u64() * 1_000_000
+        "move" | "click" => {
+            s.x = (n[1] * 16).to_i32()
+            s.y = (n[2] * 16).to_i32()
+            poke(mut r, id, ui.engine.EV_MOVE, 0, s.x, s.y)
+            if parts[0] == "click" {
+                poke(mut r, id, ui.engine.EV_DOWN, 0, s.x, s.y)
+                poke(mut r, id, ui.engine.EV_UP, 0, s.x, s.y)
+            }
+        }
+        "down" => poke(mut r, id, ui.engine.EV_DOWN, 0, s.x, s.y)
+        "up" => poke(mut r, id, ui.engine.EV_UP, 0, s.x, s.y)
+        "key" => poke(mut r, id, ui.engine.EV_KEY, if n.len() > 2 { n[2].to_u32() } else { 0 }, n[1].to_i32(), 0)
+        "type" => poke(mut r, id, ui.engine.EV_TEXT, 0, 0, parts[1].byte(0).to_i32())
+        "quit" => poke(mut r, id, ui.engine.EV_QUIT, 0, 0, 0)
+        "shot" => {
+            let path = std.path.join(s.shots, "${parts[1]}.png")
+            r.with_window(id) { mut win => let _ = win.screenshot(path) }
+        }
+        _ => {}
+    }
+    r.wake_now()
+    true
+}
+
+priv fn poke<W: std.Copy + std.Eq, M>(mut r: ui.app.Runner<W, M>, id: W, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(id) { mut win => let _ = win.post_event(kind, mods, a, b) }
+}
+
+/// Runs the recorder window without a display.
+fn play_recorder(o: RecordOptions, rig: Rig, move script: Script) needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    let last = Phase.Over
+    let got = try drive_recorder(mut r, o, rig, true) { mut r, s =>
+        if s.phase != last {
+            last = s.phase
+            say("${s.phase} hidden=${s.hidden} ${s.message}")
+        }
+        let _ = script.turn(mut r, if r.is_open(.Bar) { Win.Bar } else { Win.Setup }, "${s.phase}".replace("Phase.", ""))
+    }
+    say(match got {
+        .Ok(end) => "Result path=${end.path} token=${end.restore_token} warning=${end.warning} mic=${end.choices.mic} fps=${end.choices.fps}"
+        .Err(e) => "Error ${e.message()}"
+    })
+}
+
+/// Runs the video editor without a display.
+fn play_cutter(o: EditOptions, move script: Script, w: f32, h: f32) needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, CutMsg>()
+    defer r.close()
+    let last = ""
+    let frames: u64 = 0
+    let shown: u64 = 0
+    let got = try drive_cutter(mut r, o, true, ui.app.Size { w, h }) { mut r, s =>
+        if s.playing && s.at != shown { frames += 1 }
+        shown = s.at
+        let ready = s.scene == .Ready && s.shot.raw != 0
+        let word = if s.progress.is_some() { "Exporting" } else if s.playing { "Playing" } else if s.scene == .Ready && !ready { "Loading" } else { "${s.scene}".replace("Scene.", "") }
+        let line = "$word at=${s.at} span=${s.cut.span.start}-${s.cut.span.end}"
+        if s.cut.crop is .Some(b) { line = "$line crop=${b.x},${b.y},${b.w},${b.h}" }
+        if s.notice is .Some(n) { line = "$line note=${n.text}" }
+        if s.why != "" { line = "$line why=${s.why}" }
+        if word != "Playing" && line != last {
+            if last.starts_with("Playing") { say("Shown $frames") }
+            say(line)
+            last = line.clone()
+        }
+        if word == "Playing" && !last.starts_with("Playing") {
+            frames = 0
+            say(line)
+            last = line.clone()
+        }
+        // The end of the script closes the window.
+        if !script.turn(mut r, ui.app.MAIN, word) { poke(mut r, ui.app.MAIN, ui.engine.EV_QUIT, 0, 0, 0) }
+    }
+    say(match got {
+        .Ok(paths) => "Result ${std.text.join(paths, ",")}"
+        .Err(e) => "Error ${e.message()}"
+    })
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$text\n")).is_err() { return }
+}
+
+namespace reel.probe
+
+fn flag(args: Vec<str>, name: str, other: str) -> str {
+    for a in args {
+        if a.starts_with("$name=") { return a[name.len() + 1..].clone() }
+    }
+    other.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        if args[0] == "control" {
+            let word = reel.parse_control(args[1])
+            let got = try reel.control(word ?? .Stop)
+            reel.say(match got { .Ok(_) => "done", .Err(e) => e.message() })
+            return if got.is_ok() { 0 } else { 1 }
+        }
+        if std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+            reel.say("run this command through tools/mock-portal/run.py")
+            return 2
+        }
+        let c = reel.Choices { format: if flag(args, "format", "mp4") == "webm" { .Webm } else { .Mp4 }, mic: flag(args, "mic", "0") == "1", system_audio: flag(args, "sound", "0") == "1" }
+        let area: Option<reel.ScreenArea> = if flag(args, "area", "0") == "1" { .Some(reel.ScreenArea { x: 300, y: 150, w: 600, h: 300, image_w: 1920, image_h: 1080 }) } else { .None }
+        let rig = reel.test_rig(flag(args, "size", ""))
+        if flag(args, "broken", "0") == "1" { rig.video = ["no-such-element"] }
+        let p = reel.Plan { choices: c, area, token: "old", folder: args[1].clone(), stem: flag(args, "stem", "take"), control: reel.control_dir() ?? "" }
+        if args[0] == "engine" { 
+            let got = try reel.play_engine(move p, rig, flag(args, "script", "go,1000,stop"))
+            if got is .Err(e) { reel.say("$e") }
+        }
+        if args[0] == "record" {
+            c.countdown = (std.num.parse_u64(flag(args, "countdown", "0")) ?? 0).to_u32()
+            let hide = flag(args, "hide", "")
+            if hide != "" { c.hide = .Some(hide == "1") }
+            let o = reel.RecordOptions { choices: c, area, restore_token: flag(args, "token", ""), folder: args[1].clone(), stem: flag(args, "stem", "take"), start_now: flag(args, "now", "0") == "1" }
+            provide { ui.WindowHost } { reel.play_recorder(o, rig, reel.Script.read(flag(args, "steps", ""), flag(args, "shots", args[1]))) }
+        }
+        if args[0] == "edit" {
+            let o = reel.EditOptions { path: flag(args, "path", ""), folder: args[1].clone() }
+            let w = std.num.parse_f64(flag(args, "w", "1120")) ?? 1120.0
+            let h = std.num.parse_f64(flag(args, "h", "736")) ?? 736.0
+            provide { ui.WindowHost } { reel.play_cutter(o, reel.Script.read(flag(args, "steps", ""), flag(args, "shots", args[1])), w.to_f32(), h.to_f32()) }
+        }
+        0
+    }
+}

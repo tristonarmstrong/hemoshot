@@ -1,0 +1,360 @@
+namespace mark
+
+/// The largest coordinate that the geometry accepts. It keeps `f32` math exact enough and finite.
+priv const FAR: f32 = 100000.0
+
+/// A resize handle. The eight box handles serve all marks except Arrow and Line, which use the two ends.
+@derive(Copy, Eq, Show) pub enum Handle { Nw, N, Ne, E, Se, S, Sw, W, Start, End }
+
+@derive(Copy, Eq) pub struct Grip { pub handle: Handle, pub at: Pt }
+
+priv fn finite(x: f32, lo: f32, hi: f32) -> f32 {
+    if x.is_finite() { std.f32.clamp(x, lo, hi) } else { std.f32.clamp(0.0, lo, hi) }
+}
+
+priv fn Pt.clean(p: Pt) -> Pt { Pt { x: finite(p.x, -FAR, FAR), y: finite(p.y, -FAR, FAR) } }
+
+/// The rectangle between two corners, with a positive size.
+pub fn Rect.between(a: Pt, b: Pt) -> Rect {
+    let p = a.clean()
+    let q = b.clean()
+    let x = std.f32.min(p.x, q.x)
+    let y = std.f32.min(p.y, q.y)
+    Rect { x, y, w: std.f32.max(p.x, q.x) - x, h: std.f32.max(p.y, q.y) - y }
+}
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+/// Grow each side by `d`. A negative `d` shrinks, and the size never goes below zero.
+pub fn Rect.grow(r: Rect, d: f32) -> Rect {
+    let w = std.f32.max(r.w + d * 2.0, 0.0)
+    let h = std.f32.max(r.h + d * 2.0, 0.0)
+    Rect { x: r.x + (r.w - w) / 2.0, y: r.y + (r.h - h) / 2.0, w, h }
+}
+
+pub fn Rect.contains(r: Rect, p: Pt) -> bool {
+    p.x >= r.x && p.x <= r.right() && p.y >= r.y && p.y <= r.bottom()
+}
+
+/// The same mark with finite numbers in safe ranges. A project file can contain anything.
+pub fn Mark.clean(m: Mark) -> Mark {
+    let out = m.clone()
+    out.a = m.a.clean()
+    out.b = m.b.clean()
+    out.width = finite(m.width, 0.0, 1000.0)
+    out.size = finite(m.size, 1.0, 2000.0)
+    for p in mut out.pts { p = p.clean() }
+    out
+}
+
+/// The drawn line width. A highlighter is five times as wide as a pen.
+pub fn Mark.stroke(m: Mark) -> f32 {
+    let w = finite(m.width, 0.0, 1000.0)
+    if m.kind is .Highlight { w * 5.0 } else { w }
+}
+
+/// Half the width of an arrow head, before a short arrow shrinks it.
+pub fn Mark.head(m: Mark) -> f32 { finite(m.width, 0.0, 1000.0) * 2.1 + 3.0 }
+
+pub fn Mark.step_radius(m: Mark) -> f32 { finite(m.size, 1.0, 2000.0) * 0.7 }
+
+/// The margin around text that has a filled box.
+pub fn Mark.text_margin(m: Mark) -> f32 {
+    if m.filled { finite(m.size, 1.0, 2000.0) * 0.3 } else { 0.0 }
+}
+
+/// The box that the handles sit on. It does not include the line width.
+/// Text uses `a` to `b`; call `paint.fit_text` to set `b`. Without `b`, the size is an estimate.
+pub fn Mark.frame(m: Mark) -> Rect {
+    match m.kind {
+        .Pen | .Highlight => {
+            if m.pts.is_empty() { return Rect.between(m.a, m.b) }
+            let lo = m.pts[0].clean()
+            let hi = lo
+            for raw in m.pts {
+                let p = raw.clean()
+                lo = Pt { x: std.f32.min(lo.x, p.x), y: std.f32.min(lo.y, p.y) }
+                hi = Pt { x: std.f32.max(hi.x, p.x), y: std.f32.max(hi.y, p.y) }
+            }
+            Rect.between(lo, hi)
+        }
+        .Step => {
+            let r = m.step_radius()
+            let c = m.a.clean()
+            Rect { x: c.x - r, y: c.y - r, w: r * 2.0, h: r * 2.0 }
+        }
+        .Text => {
+            let a = m.a.clean()
+            let b = m.b.clean()
+            if b.x > a.x && b.y > a.y { return Rect.between(a, b) }
+            let lines: u64 = 1
+            let longest: u64 = 1
+            let run: u64 = 0
+            for c in m.text.chars() {
+                if c == '\n' {
+                    lines += 1
+                    run = 0
+                } else {
+                    run += 1
+                    longest = std.num.max(longest, run)
+                }
+            }
+            let size = finite(m.size, 1.0, 2000.0)
+            Rect { x: a.x, y: a.y, w: longest.to_f32() * size * 0.6, h: lines.to_f32() * size * 1.36 }
+        }
+        _ => Rect.between(m.a, m.b)
+    }
+}
+
+/// The box that contains all pixels of the mark, except the soft edge of one pixel.
+pub fn Mark.bounds(m: Mark) -> Rect {
+    let half = m.stroke() / 2.0
+    match m.kind {
+        .Arrow => m.frame().grow(std.f32.max(half, m.head()))
+        .Line | .Pen | .Highlight => m.frame().grow(half)
+        .Rect | .Ellipse => m.frame().grow(if m.filled { 0.0 } else { half })
+        .Text => m.frame().grow(m.text_margin())
+        .Step | .Pixelate | .Blur | .Focus => m.frame()
+    }
+}
+
+/// The distance from `p` to the line segment `a` to `b`.
+pub fn segment_distance(p: Pt, a: Pt, b: Pt) -> f32 {
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let len2 = vx * vx + vy * vy
+    let t: f32 = if len2 > 0.0 {
+        std.f32.clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2, 0.0, 1.0)
+    } else { 0.0 }
+    let dx = p.x - (a.x + vx * t)
+    let dy = p.y - (a.y + vy * t)
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn on_outline(r: Rect, p: Pt, reach: f32) -> bool {
+    if !r.grow(reach).contains(p) { return false }
+    if r.w <= reach * 2.0 || r.h <= reach * 2.0 { return true }
+    !r.grow(-reach).contains(p)
+}
+
+priv fn on_ellipse(r: Rect, p: Pt, filled: bool, reach: f32) -> bool {
+    if !r.grow(reach).contains(p) { return false }
+    if r.w <= reach * 2.0 || r.h <= reach * 2.0 { return true }
+    let dx = p.x - (r.x + r.w / 2.0)
+    let dy = p.y - (r.y + r.h / 2.0)
+    let nx = dx / (r.w / 2.0)
+    let ny = dy / (r.h / 2.0)
+    let f = (nx * nx + ny * ny).sqrt()
+    if f <= 1.0 && filled { return true }
+    if f < 0.0001 { return false }
+    // The distance to the curve along the ray from the center.
+    ((dx * dx + dy * dy).sqrt() * (f - 1.0) / f).abs() <= reach
+}
+
+/// True if `point` touches the mark. `tolerance` is in source pixels.
+/// Rect and Ellipse without a fill, and Focus, react only on the outline.
+pub fn Mark.hit(m: Mark, point: Pt, tolerance: f32) -> bool {
+    let p = point.clean()
+    let tol = finite(tolerance, 0.0, FAR)
+    let reach = m.stroke() / 2.0 + tol
+    match m.kind {
+        .Arrow => {
+            let b = m.b.clean()
+            segment_distance(p, m.a.clean(), b) <= reach || segment_distance(p, b, b) <= m.head() + tol
+        }
+        .Line => segment_distance(p, m.a.clean(), m.b.clean()) <= reach
+        .Rect => if m.filled { m.frame().grow(tol).contains(p) } else { on_outline(m.frame(), p, reach) }
+        .Ellipse => on_ellipse(m.frame(), p, m.filled, if m.filled { tol } else { reach })
+        .Focus => on_outline(m.frame(), p, tol + 1.0)
+        .Pen | .Highlight => {
+            if m.pts.is_empty() { return segment_distance(p, m.a.clean(), m.b.clean()) <= reach }
+            let last = m.pts[0].clean()
+            if segment_distance(p, last, last) <= reach { return true }
+            for raw in m.pts {
+                let next = raw.clean()
+                if segment_distance(p, last, next) <= reach { return true }
+                last = next
+            }
+            false
+        }
+        .Step => segment_distance(p, m.a.clean(), m.a.clean()) <= m.step_radius() + tol
+        .Text | .Pixelate | .Blur => m.bounds().grow(tol).contains(p)
+    }
+}
+
+/// The index of the topmost mark at `p`. The last mark is on top.
+pub fn Scene.pick(s: Scene, p: Pt, tolerance: f32) -> Option<u64> {
+    let i = s.marks.len()
+    while i > 0 {
+        i -= 1
+        if s.marks[i].hit(p, tolerance) { return .Some(i) }
+    }
+    .None
+}
+
+/// Move all points of the mark.
+pub fn Mark.shift(mut m: Mark, dx: f32, dy: f32) {
+    let x = finite(dx, -FAR, FAR)
+    let y = finite(dy, -FAR, FAR)
+    m.a = Pt { x: m.a.x + x, y: m.a.y + y }
+    m.b = Pt { x: m.b.x + x, y: m.b.y + y }
+    for p in mut m.pts { p = Pt { x: p.x + x, y: p.y + y } }
+}
+
+/// The handles of a mark, in drawing order.
+pub fn Mark.grips(m: Mark) -> Vec<Grip> {
+    if m.kind is .Arrow | .Line {
+        return [Grip { handle: .Start, at: m.a.clean() }, Grip { handle: .End, at: m.b.clean() }]
+    }
+    m.frame().grips()
+}
+
+/// The eight handles of a box. The crop tool uses them too.
+pub fn Rect.grips(r: Rect) -> Vec<Grip> {
+    let mx = r.x + r.w / 2.0
+    let my = r.y + r.h / 2.0
+    [
+        Grip { handle: .Nw, at: Pt { x: r.x, y: r.y } },
+        Grip { handle: .N, at: Pt { x: mx, y: r.y } },
+        Grip { handle: .Ne, at: Pt { x: r.right(), y: r.y } },
+        Grip { handle: .E, at: Pt { x: r.right(), y: my } },
+        Grip { handle: .Se, at: Pt { x: r.right(), y: r.bottom() } },
+        Grip { handle: .S, at: Pt { x: mx, y: r.bottom() } },
+        Grip { handle: .Sw, at: Pt { x: r.x, y: r.bottom() } },
+        Grip { handle: .W, at: Pt { x: r.x, y: my } },
+    ]
+}
+
+/// The nearest handle within `tolerance` of `p`.
+pub fn grip_at(grips: Vec<Grip>, p: Pt, tolerance: f32) -> Option<Handle> {
+    let best: Option<Handle> = .None
+    let near = finite(tolerance, 0.0, FAR)
+    for g in grips {
+        let d = segment_distance(p.clean(), g.at, g.at)
+        if d <= near {
+            near = d
+            best = .Some(g.handle)
+        }
+    }
+    best
+}
+
+/// Move one handle of a box to `p`. A handle can cross the opposite side.
+pub fn Rect.resized(r: Rect, handle: Handle, p: Pt) -> Rect {
+    let x0 = r.x
+    let y0 = r.y
+    let x1 = r.right()
+    let y1 = r.bottom()
+    if handle is .Nw | .W | .Sw | .Start { x0 = p.x }
+    if handle is .Ne | .E | .Se | .End { x1 = p.x }
+    if handle is .Nw | .N | .Ne | .Start { y0 = p.y }
+    if handle is .Sw | .S | .Se | .End { y1 = p.y }
+    Rect.between(Pt { x: x0, y: y0 }, Pt { x: x1, y: y1 })
+}
+
+/// The mark after its handle moved to `p`. For a drag, always pass the mark from the start of the drag.
+/// Text and Step change their size and keep their proportions.
+pub fn Mark.resized(m: Mark, handle: Handle, p: Pt) -> Mark {
+    let out = m.clone()
+    let to = p.clean()
+    if m.kind is .Arrow | .Line {
+        if handle is .Start { out.a = to }
+        if handle is .End { out.b = to }
+        return out
+    }
+    let old = m.frame()
+    let new = old.resized(handle, to)
+    match m.kind {
+        .Pen | .Highlight => {
+            for q in mut out.pts { q = remap(q, old, new, handle, to) }
+            out.a = remap(m.a, old, new, handle, to)
+            out.b = remap(m.b, old, new, handle, to)
+        }
+        .Text | .Step => {
+            let kx = if old.w > 0.0 { new.w / old.w } else { 1.0 }
+            let ky = if old.h > 0.0 { new.h / old.h } else { 1.0 }
+            let k = match handle {
+                .N | .S => ky,
+                .E | .W => kx,
+                _ => std.f32.max(kx, ky),
+            }
+            out.size = std.f32.clamp(m.size * k, 6.0, 1000.0)
+            if m.kind is .Step {
+                // The opposite side stays in its place.
+                let d = out.step_radius() - m.step_radius()
+                let sx: f32 = if handle is .Nw | .W | .Sw { -1.0 } else if handle is .Ne | .E | .Se { 1.0 } else { 0.0 }
+                let sy: f32 = if handle is .Nw | .N | .Ne { -1.0 } else if handle is .Sw | .S | .Se { 1.0 } else { 0.0 }
+                out.a = Pt { x: m.a.x + d * sx, y: m.a.y + d * sy }
+                return out
+            }
+            let real = out.size / std.f32.max(m.size, 1.0)
+            let w = old.w * real
+            let h = old.h * real
+            out.a = Pt {
+                x: if handle is .Nw | .W | .Sw { old.right() - w } else { old.x },
+                y: if handle is .Nw | .N | .Ne { old.bottom() - h } else { old.y },
+            }
+            out.b = Pt { x: out.a.x + w, y: out.a.y + h }
+        }
+        _ => {
+            out.a = Pt { x: new.x, y: new.y }
+            out.b = Pt { x: new.right(), y: new.bottom() }
+        }
+    }
+    out
+}
+
+/// Move a point with its box. The point mirrors when the handle crosses the opposite side.
+priv fn remap(p: Pt, old: Rect, new: Rect, handle: Handle, to: Pt) -> Pt {
+    let fx = if old.w > 0.0 { (p.x - old.x) / old.w } else { 0.5 }
+    let fy = if old.h > 0.0 { (p.y - old.y) / old.h } else { 0.5 }
+    let flip_x = (handle is .Nw | .W | .Sw && to.x > old.right()) || (handle is .Ne | .E | .Se && to.x < old.x)
+    let flip_y = (handle is .Nw | .N | .Ne && to.y > old.bottom()) || (handle is .Sw | .S | .Se && to.y < old.y)
+    Pt {
+        x: new.x + new.w * (if flip_x { 1.0 - fx } else { fx }),
+        y: new.y + new.h * (if flip_y { 1.0 - fy } else { fy }),
+    }
+}
+
+/// The number for the next Step mark.
+pub fn Scene.next_step(s: Scene) -> u32 {
+    let top: u32 = 0
+    for m in s.marks {
+        if m.kind is .Step && m.step < std.u32.MAX { top = std.num.max(top, m.step) }
+    }
+    top + 1
+}
+
+/// An id that no mark of the scene uses.
+pub fn Scene.next_id(s: Scene) -> u64 {
+    let top: u64 = 0
+    for m in s.marks {
+        if m.id < std.u64.MAX { top = std.num.max(top, m.id) }
+    }
+    top + 1
+}
+
+/// Whole pixels inside a `w` by `h` image. The result has at least one pixel if the image has one.
+pub fn normalize_crop(r: Rect, w: u32, h: u32) -> Rect {
+    let x = crop_axis(r.x, r.w, w)
+    let y = crop_axis(r.y, r.h, h)
+    Rect { x: x.0, y: y.0, w: x.1, h: y.1 }
+}
+
+priv fn crop_axis(at: f32, len: f32, limit: u32) -> (f32, f32) {
+    if limit == 0 { return (0.0, 0.0) }
+    let max = limit.to_f32()
+    let p = finite(at, -FAR, FAR)
+    let q = p + finite(len, -FAR, FAR)
+    let lo = std.f32.clamp(std.f32.min(p, q).floor(), 0.0, max - 1.0)
+    let hi = std.f32.clamp(std.f32.max(p, q).ceil(), lo + 1.0, max)
+    (lo, hi - lo)
+}
+
+/// The visible part of a `w` by `h` image: the crop, or all of the image.
+pub fn Scene.visible(s: Scene, w: u32, h: u32) -> Rect {
+    if s.crop is .Some(r) { return normalize_crop(r, w, h) }
+    Rect { w: w.to_f32(), h: h.to_f32() }
+}

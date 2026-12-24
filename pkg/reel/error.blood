@@ -1,0 +1,22 @@
+/// Errors of this package.
+namespace reel
+
+@derive(Eq) pub enum Error {
+    /// The desktop did not let us open a window.
+    NoWindow
+    /// Another recording runs.
+    Busy
+    /// There is no recording to control.
+    NotRecording
+    Failed(str)
+}
+
+/// One line for the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoWindow => "cannot open a window"
+        .Busy => "a recording runs already"
+        .NotRecording => "there is no recording"
+        .Failed(why) => why.clone()
+    }
+}

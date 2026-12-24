@@ -1,0 +1,131 @@
+namespace bus
+
+/// The bytes that a bus sends: the login answer, the Hello reply, then `more`.
+priv fn script(more: Vec<Message>) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("OK 0123456789abcdef\r\n")
+    out.push_bytes(encode(Message { kind: .Return, serial: 1, reply_serial: 1, sender: "org.freedesktop.DBus", body: [.Str(":1.42")] })?)
+    for m in more { out.push_bytes(encode(m)?) }
+    out
+}
+
+priv fn signal(serial: u32, member: str) -> Message {
+    Message { kind: .Signal, serial, path: "/p", iface: "a.b", member: member.clone(), sender: ":1.9" }
+}
+
+/// Logs in to a fake bus that already sent all of `bytes`.
+priv fn fake(bytes: std.bytes.Bytes) -> (Conn, std.os.Fd) needs { Sys } fails { Error } {
+    let (ours, theirs) = std.sys.Unix.pair() catch { e => fail io_error(e) }
+    let _ = try std.sys.Net.send(theirs, bytes)
+    let got = try login(move ours, deadline_in(100))
+    match move got {
+        .Ok(c) => (move c, move theirs),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move theirs)
+            fail e
+        }
+    }
+}
+
+priv fn login_error(bytes: std.bytes.Bytes) -> Option<Error> needs { Sys } {
+    let got = try fake(bytes)
+    match move got {
+        .Ok((c, peer)) => {
+            close(move c)
+            std.sys.Net.close_quiet(move peer)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "socket paths come from the address list" {
+    assert socket_paths("unix:path=/run/user/1000/bus") == ["/run/user/1000/bus"]
+    assert socket_paths("unix:path=/a%20b,guid=12;tcp:host=x;unix:guid=1,path=/c") == ["/a b", "/c"]
+    assert socket_paths("unix:abstract=/tmp/x").is_empty()
+    assert socket_paths("").is_empty() && socket_paths("unix:path=%zz").is_empty()
+}
+
+test "a login gives the unique name and sends the right bytes" {
+    provide { std.sys.Host } {
+        let (c, peer) = fake(script([])?)?
+        defer close(move c)
+        defer std.sys.Net.close_quiet(move peer)
+        assert c.unique_name() == ":1.42"
+        let sent = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut sent, 4096)?
+        let id = "${std.os.current_euid() ?? 0}"
+        assert sent.view_of()[0] == 0
+        let line = "AUTH EXTERNAL ${std.enc.hex_str(id)}\r\nBEGIN\r\n"
+        assert std.text.from_utf8_lossy(sent.view_of()[1..1 + line.len()]) == line
+        let hello = decode(sent.view_of()[1 + line.len()..])?
+        assert hello.member == "Hello" && hello.serial == 1
+    }
+}
+
+test "login failures have clear errors" {
+    provide { std.sys.Host } {
+        let refused = std.bytes.Bytes.new()
+        refused.push_str("REJECTED EXTERNAL\r\n")
+        assert login_error(refused) == .Some(.Auth("REJECTED EXTERNAL"))
+        assert login_error(std.bytes.Bytes.new()) == .Some(.Timeout)
+        let junk = std.bytes.Bytes.new()
+        junk.push_str("OK 1\r\nthis is not a D-Bus message")
+        assert login_error(junk) is .Some(.BadMessage(_))
+        let long = std.bytes.Bytes.zeroed(5000)
+        assert login_error(long) is .Some(.Auth(_))
+    }
+}
+
+test "signals that arrive before a reply stay in the queue in order" {
+    provide { std.sys.Host } {
+        let bytes = script([
+            signal(2, "A"), signal(3, "B"), Message { kind: .Return, serial: 4, reply_serial: 99 }, signal(5, "A2"),
+            Message { kind: .Return, serial: 6, reply_serial: 2, body: [.U32(7)] },
+            Message { kind: .Error, serial: 7, reply_serial: 3, error_name: "x.y.Z", body: [.Str("no")] },
+        ])?
+        let (c, peer) = fake(bytes)?
+        defer close(move c)
+        defer std.sys.Net.close_quiet(move peer)
+        assert c.call(Object { dest: "d.e", path: "/", iface: "i.f" }, "M", [], 100)?.body == [.U32(7)]
+        let second = try c.call(Object { dest: "d.e", path: "/", iface: "i.f" }, "M", [], 100)
+        assert second.err() == .Some(.Remote { name: "x.y.Z", text: "no" })
+        assert c.wait_signal(Want { member: "B" }, 100)?.serial == 3
+        assert c.wait_signal(Want { path: "/p", iface: "a.b", sender: ":1.9" }, 100)?.serial == 2
+        assert c.wait_signal(Want {}, 100)?.serial == 5
+        assert (try c.wait_signal(Want {}, 20)).err() == .Some(.Timeout)
+        std.sys.Net.shutdown_write(peer)?
+        assert (try c.wait_signal(Want {}, 100)).err() == .Some(.Closed)
+        assert (try c.call(Object { dest: "d.e", path: "/", iface: "i.f" }, "M", [], 100)).err() == .Some(.Closed)
+    }
+}
+
+test "the queue drops the oldest signal when it is full" {
+    provide { std.sys.Host } {
+        let many: Vec<Message> = []
+        for i in 0..300u32 { many.push(signal(i + 2, "S")) }
+        many.push(signal(1000, "Last"))
+        let (c, peer) = fake(script(many)?)?
+        defer close(move c)
+        defer std.sys.Net.close_quiet(move peer)
+        assert c.wait_signal(Want { member: "Last" }, 100)?.serial == 1000
+        assert c.queue.len() == MAX_QUEUE
+        assert c.wait_signal(Want {}, 100)?.serial == 46
+    }
+}
+
+test "a method call to us gets an error reply" {
+    provide { std.sys.Host } {
+        let ping = Message { kind: .Call, serial: 9, path: "/", member: "Ping", sender: ":1.7" }
+        let (c, peer) = fake(script([ping, signal(3, "S")])?)?
+        defer close(move c)
+        defer std.sys.Net.close_quiet(move peer)
+        let used = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut used, 4096)?
+        let _ = c.wait_signal(Want {}, 100)?
+        let answer = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut answer, 4096)?
+        let m = decode(answer)?
+        assert m.kind is .Error && m.reply_serial == 9 && m.dest == ":1.7"
+    }
+}

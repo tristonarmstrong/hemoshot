@@ -1,0 +1,190 @@
+namespace shelf
+
+priv fn entry(path: str, kind: desk.EntryKind, at: i64) -> desk.Entry {
+    desk.Entry { path: path.clone(), kind, size: 10, modified_ns: at }
+}
+
+priv fn sample() -> Vec<desk.Entry> {
+    [
+        entry("/p/Old.png", .Image, 1),
+        entry("/p/clip.mp4", .Video, 3),
+        entry("/p/draft.bloodshot.json", .Project, 2),
+        entry("/p/new.png", .Image, 4),
+        entry("/p/also-new.png", .Image, 4),
+    ]
+}
+
+test "the order is newest first, then by path" {
+    let list = sample()
+    newest_first(mut list)
+    assert list[0].path == "/p/also-new.png"
+    assert list[1].path == "/p/new.png"
+    assert list[2].path == "/p/clip.mp4"
+    assert list[4].path == "/p/Old.png"
+}
+
+test "tabs and search filter the list" {
+    let list = sample()
+    assert filtered(list, .All, "").len() == 5
+    assert filtered(list, .Screenshots, "").len() == 3
+    assert filtered(list, .Recordings, "").len() == 1
+    assert filtered(list, .Projects, "").len() == 1
+    let new = filtered(list, .All, "  NEW ")
+    assert new.len() == 2 && new[0] == 3 && new[1] == 4
+    assert filtered(list, .All, "old").len() == 1
+    // The folder is not part of the name.
+    assert filtered(list, .All, "/p/").len() == 0
+    assert filtered(list, .Recordings, "png").len() == 0
+}
+
+test "names without the folder and the project ending" {
+    assert base_name("/a/b/c.png") == "c.png"
+    assert base_name("c.png") == "c.png"
+    assert display_name("/a/shot.bloodshot.json") == "shot"
+    assert display_name("/a/shot.png") == "shot.png"
+    assert middle_cut("short", 10) == "short"
+    let cut = middle_cut("bloodshot-2026-12-23-14-03-09.png", 18)
+    assert cut.starts_with("blood") && cut.ends_with("03-09.png")
+}
+
+test "the grid fits the width" {
+    let g = grid(720.0, 400.0)
+    assert g.cols == 3
+    assert g.cell_w * 3.0 + GAP * 2.0 + PAD * 2.0 <= 720.0
+    assert grid(1040.0, 580.0).cols == 4
+    assert grid(100.0, 100.0).cols == 1
+}
+
+test "only the rows on screen are visible" {
+    let g = grid(720.0, 400.0)
+    let n: u64 = 2000
+    assert g.rows(n) == 667
+    let (a, b) = g.visible_rows(0.0, n)
+    assert a == 0 && b >= 2 && b <= 4
+    let (c, d) = g.visible_rows(g.row_top(100), n)
+    assert c == 99 || c == 100
+    assert d - c <= 4
+    let (e, f) = g.visible_rows(g.max_scroll(n), n)
+    assert f == 667 && f - e <= 4
+    let (x, y) = g.visible_rows(0.0, 0)
+    assert x == 0 && y == 0
+    assert g.max_scroll(2) == 0.0
+}
+
+test "a point gives an item, and a gap gives none" {
+    let g = grid(720.0, 400.0)
+    assert g.item_at(PAD + 1.0, PAD + 1.0, 0.0, 10) == .Some(0)
+    assert g.item_at(PAD + g.cell_w + GAP + 1.0, PAD + 1.0, 0.0, 10) == .Some(1)
+    assert g.item_at(PAD + 1.0, PAD + g.row_h + 1.0, 0.0, 10) == .Some(3)
+    assert g.item_at(PAD + g.cell_w + 2.0, PAD + 1.0, 0.0, 10) == .None
+    assert g.item_at(2.0, 2.0, 0.0, 10) == .None
+    assert g.item_at(PAD + 1.0, PAD + g.row_h + 1.0, 0.0, 2) == .None
+    // Scrolled by one row, the same point is one row further.
+    assert g.item_at(PAD + 1.0, PAD + 1.0, g.row_h, 10) == .Some(3)
+}
+
+test "reveal scrolls as little as possible" {
+    let g = grid(720.0, 400.0)
+    assert g.reveal(0, 0.0, 30) == 0.0
+    let down = g.reveal(29, 0.0, 30)
+    assert down == g.max_scroll(30)
+    assert g.reveal(29, down, 30) == down
+    assert g.reveal(0, down, 30) == 0.0
+}
+
+test "keys move the selection" {
+    let g = grid(720.0, 400.0)
+    assert moved(.None, .Right, g, 8) == .Some(0)
+    assert moved(.None, .End, g, 8) == .Some(7)
+    assert moved(.Some(0), .Left, g, 8) == .Some(0)
+    assert moved(.Some(0), .Right, g, 8) == .Some(1)
+    assert moved(.Some(1), .Down, g, 8) == .Some(4)
+    assert moved(.Some(4), .Up, g, 8) == .Some(1)
+    assert moved(.Some(1), .Up, g, 8) == .Some(1)
+    // The last row has 2 items. Down from column 3 goes to the last one.
+    assert moved(.Some(5), .Down, g, 8) == .Some(7)
+    assert moved(.Some(7), .Down, g, 8) == .Some(7)
+    assert moved(.Some(3), .End, g, 8) == .Some(7)
+    assert moved(.Some(7), .Home, g, 8) == .Some(0)
+    assert moved(.Some(0), .PageDown, g, 100) == .Some(g.page_rows() * 3)
+    assert moved(.Some(1), .PageUp, g, 100) == .Some(1)
+    assert moved(.Some(0), .Right, g, 0) == .None
+}
+
+test "dates, sizes and time zones" {
+    assert date_text(0, 0) == "1 Jan 1970, 00:00"
+    assert date_text(1_700_000_000_000_000_000, 0) == "14 Nov 2023, 22:13"
+    assert date_text(1_700_000_000_000_000_000, 7200) == "15 Nov 2023, 00:13"
+    assert parse_offset("+0200\n") == 7200
+    assert parse_offset("-0530") == -19800
+    assert parse_offset("junk") == 0
+    assert size_text(999) == "999 B"
+    assert size_text(4_400) == "4 kB"
+    assert size_text(1_250_000) == "1.3 MB"
+    assert size_text(2_000_000_000) == "2.0 GB"
+}
+
+test "keys give GNOME accelerator text" {
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
+    assert capture(.Char { ch: '4' }, ctrl_shift) == .Accept { accel: "<Control><Shift>4" }
+    // The host gives the shifted symbol of the key.
+    assert capture(.Char { ch: '$' }, ctrl_shift) == .Accept { accel: "<Control><Shift>4" }
+    assert capture(.Char { ch: 'K' }, ui.Mods { ctrl: true }) == .Accept { accel: "<Super>k" }
+    assert capture(.Char { ch: ',' }, ui.Mods { opt: true }) == .Accept { accel: "<Alt>comma" }
+    assert capture(.F { n: 6 }, ui.Mods {}) == .Accept { accel: "F6" }
+    assert capture(.PageUp, ui.Mods { cmd: true }) == .Accept { accel: "<Control>Page_Up" }
+    assert capture(.Escape, ui.Mods {}) == .Cancel
+    assert capture(.Backspace, ui.Mods {}) == .Clear
+    assert capture(.Char { ch: 'a' }, ui.Mods {}) is .Reject { .. }
+    assert capture(.Char { ch: 'a' }, ui.Mods { shift: true }) is .Reject { .. }
+    assert capture(.Escape, ui.Mods { cmd: true }) is .Reject { .. }
+}
+
+test "shortcut words and conflicts" {
+    assert accel_words("<Control><Shift>4") == "Ctrl + Shift + 4"
+    assert accel_words("<Primary><Alt>Page_Up") == "Ctrl + Alt + Page Up"
+    assert accel_words("") == "Not set"
+    let fine: [str; 3] = ["<Control><Shift>4", "<Control><Shift>3", ""]
+    for i in 0..3u64 { assert conflict(fine, i) == "" }
+    let twice: [str; 3] = ["<Shift><Control>4", "<Control><Shift>4", ""]
+    assert conflict(twice, 0).contains("Capture the screen")
+    assert conflict(twice, 1).contains("Select an area")
+    assert conflict(twice, 2) == ""
+    let taken: [str; 3] = ["<Control><Alt>T", "", ""]
+    assert conflict(taken, 0).contains("terminal")
+}
+
+test "token, address, name example and languages" {
+    assert dots("abc") == "•••"
+    assert dots("") == ""
+    assert dots("0123456789012345678901234567890123456789").len() == 32 * "•".len()
+    assert drop_last("abé") == "ab"
+    assert drop_last("") == ""
+    assert is_plain_http(" HTTP://x") && !is_plain_http("https://x")
+    let at = desk.Stamp { year: 2026, month: 3, day: 7, hour: 9, minute: 5, second: 1 }
+    assert name_example("shot-{date}", at, .Jpeg) == "shot-2026-03-07.jpg"
+    assert name_example("", at, .Png) == "bloodshot.png"
+    assert toggle_language("eng", "deu") == "eng+deu"
+    assert toggle_language("eng+deu", "eng") == "deu"
+    assert toggle_language("eng", "eng") == "eng"
+    assert has_language("eng+chi_sim", "chi_sim") && !has_language("eng", "en")
+}
+
+test "delete only moves to the trash" {
+    let argv = trash_argv("/p/a b.png")
+    assert argv.len() == 4
+    assert argv[0] == "gio" && argv[1] == "trash" && argv[2] == "--" && argv[3] == "/p/a b.png"
+    assert reveal_argv("/p/q/a.png")[2] == "/p/q"
+    assert file_uri("/p/a b#1.mp4") == "file:///p/a%20b%231.mp4"
+}
+
+test "the cache drops the oldest, and a picture keeps its shape" {
+    let used: Vec<(str, u64)> = [("a", 5), ("b", 1), ("c", 9), ("d", 2)]
+    assert oldest(used, 4).len() == 0
+    let gone = oldest(used, 2)
+    assert gone.len() == 2 && gone[0] == "b" && gone[1] == "d"
+    let (w, h) = fit(1600.0, 1000.0, 200.0, 120.0)
+    assert w == 192.0 && h == 120.0
+    let (a, b) = fit(40.0, 20.0, 200.0, 120.0)
+    assert a == 40.0 && b == 20.0
+}

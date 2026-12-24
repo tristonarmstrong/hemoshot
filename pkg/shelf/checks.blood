@@ -1,0 +1,176 @@
+/// Checks that need the host and the real windows, without a display. `blood test` cannot
+/// load the GPU library, so `shelf-probe check DIR` runs them. A wrong result traps.
+/// The checks make their files below `DIR`.
+namespace shelf
+
+/// False when a file in `work` could not be made or read.
+pub fn self_check(work: str) -> bool needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    try {
+        check_files(work)?
+        check_history(work)?
+        check_settings()
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        Malformed { .. } => false,
+    }
+}
+
+priv fn send_event<M>(mut r: ui.app.Runner<ui.app.Main, M>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(kind, mods, a, b) }
+}
+
+priv fn key<M>(mut r: ui.app.Runner<ui.app.Main, M>, code: i32, mods: u32) needs { ui.WindowHost } {
+    send_event(mut r, ui.engine.EV_KEY, mods, code, 0)
+}
+
+priv fn tap<M>(mut r: ui.app.Runner<ui.app.Main, M>, x: i32, y: i32) needs { ui.WindowHost } {
+    send_event(mut r, ui.engine.EV_MOVE, 0, x * 16, y * 16)
+    send_event(mut r, ui.engine.EV_DOWN, 0, x * 16, y * 16)
+    send_event(mut r, ui.engine.EV_UP, 0, x * 16, y * 16)
+}
+
+priv fn pictures(dir: str) needs { std.sys.Fs } {
+    let px = std.bytes.Bytes.new()
+    for _ in 0..64u64 { px.push_byte(200) }
+    let img = image.Image { w: 4, h: 4, pixels: std.bytes.Bytes.into_vec(move px) }
+    let names: Vec<str> = ["a", "b", "c", "d", "e", "f"]
+    for name in names {
+        let saved = try desk.save_image(img, dir, name, .Png, 90)
+        assert saved.is_ok()
+    }
+}
+
+priv fn check_history(work: str) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } fails { std.sys.IoError } {
+    let dir = "$work/check-history"
+    std.sys.Fs.make_dir_all(dir)?
+    // A second run finds the files of the first one.
+    if std.sys.Fs.list(dir)?.len() == 0 { pictures(dir) }
+    let o = HistoryOptions { folders: [dir.clone()] }
+    let r = ui.app.Runner.open_headless<ui.app.Main, HistoryMsg>()
+    defer r.close()
+    let s = new_history(HistoryOptions { folders: [dir.clone()] })
+    let turn: u64 = 0
+    let ok: u64 = 0
+    let asked: str = ""
+    try {
+        // The action only reports. No test changes a file.
+        drive_history(mut r, mut s, o, { p, _go => Report { text: "${if p.action == .Trash { "trash" } else { "other" }} ${base_name(p.path)}" } }) { mut r, s =>
+            r.wake_now()
+            turn += 1
+            if turn == 5 {
+                assert s.shown.len() == 6 && s.sel == .Some(0) && s.cached() == 6
+                key(mut r, ui.engine.HOST_KEY_RIGHT, 0)
+                ok += 1
+            }
+            if turn == 10 {
+                assert s.sel == .Some(1)
+                // The second row, first column.
+                tap(mut r, 100, 320)
+                ok += 1
+            }
+            if turn == 15 {
+                assert s.sel == .Some(4)
+                key(mut r, ui.engine.HOST_KEY_DELETE, 0)
+                ok += 1
+            }
+            if turn == 20 {
+                assert s.asking && !s.yes && s.toast == ""
+                key(mut r, ui.engine.HOST_KEY_ENTER, 0)
+                ok += 1
+            }
+            if turn == 25 {
+                // Enter on Cancel does nothing to the file.
+                assert !s.asking && s.toast == ""
+                key(mut r, ui.engine.HOST_KEY_DELETE, 0)
+                ok += 1
+            }
+            if turn == 30 {
+                key(mut r, ui.engine.HOST_KEY_TAB, 0)
+                key(mut r, ui.engine.HOST_KEY_ENTER, 0)
+                ok += 1
+            }
+            if turn == 40 {
+                asked = s.toast.clone()
+                // Ctrl+4 shows the projects.
+                key(mut r, 52, 1)
+                ok += 1
+            }
+            if turn == 45 {
+                assert s.filter == .Projects && s.shown.len() == 0 && s.selected() == .None
+                ok += 1
+            }
+            turn < 46
+        }?
+    } catch { NoWindow {} => assert false }
+    assert ok == 8
+    assert asked.starts_with("trash ")
+}
+
+priv fn check_settings() needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, PrefsMsg>()
+    defer r.close()
+    let s = new_prefs(SettingsOptions {})
+    let turn: u64 = 0
+    let ok: u64 = 0
+    try {
+        drive_settings(mut r, mut s, { _c => Report {} }) { mut r, s =>
+            r.wake_now()
+            turn += 1
+            if turn == 4 { key(mut r, 52, 1) }
+            if turn == 8 {
+                assert s.section == .Shortcuts
+                tap(mut r, 670, 130)
+            }
+            if turn == 12 {
+                assert s.recording == .Some(0)
+                // Escape keeps the old keys and does not close the window.
+                key(mut r, ui.engine.HOST_KEY_ESCAPE, 0)
+            }
+            if turn == 16 {
+                assert s.recording == .None && s.values.hotkey_area == "<Control><Shift>4"
+                key(mut r, ui.engine.HOST_KEY_ENTER, 0)
+            }
+            if turn == 20 {
+                assert s.recording == .Some(0)
+                key(mut r, 107, 9)
+            }
+            if turn == 24 {
+                assert s.values.hotkey_area == "<Control><Super>k" && s.saved
+                // The token field: type, then delete one character.
+                key(mut r, 53, 1)
+            }
+            if turn == 28 { tap(mut r, 400, 195) }
+            if turn == 32 {
+                send_event(mut r, ui.engine.EV_TEXT, 0, 0, 120)
+                send_event(mut r, ui.engine.EV_TEXT, 0, 0, 121)
+            }
+            if turn == 36 { key(mut r, ui.engine.HOST_KEY_BACKSPACE, 0) }
+            if turn == 40 {
+                assert s.values.upload_token == "x"
+                ok += 1
+            }
+            turn < 41
+        }?
+    } catch { NoWindow {} => assert false }
+    assert ok == 1
+}
+
+priv fn check_files(work: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Malformed } {
+    let dir = "$work/check-files"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/a.png", "x")?
+    assert picture_path("$dir/a.bloodshot.json", .Project) == "$dir/a.png"
+    assert picture_path("$dir/a.png", .Image) == "$dir/a.png"
+
+    let path = "$dir/settings.json"
+    assert !apply(.Save { settings: desk.Settings {} }, path, "bloodshot").failed
+    std.sys.write_text(path, "{ broken")?
+    let refused = apply(.Save { settings: desk.Settings {} }, path, "bloodshot")
+    assert refused.failed && refused.text != ""
+    assert std.sys.Fs.read_text(path)? == "{ broken"
+    assert !apply(.ReplaceBroken { settings: desk.Settings {} }, path, "bloodshot").failed
+    assert desk.load_settings(path).error.is_none()
+
+    assert perform(Pick { action: .Open, path: "$dir/a.png" }, desk.Settings {}) { true }.failed
+}

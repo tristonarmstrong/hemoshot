@@ -1,0 +1,57 @@
+namespace mark
+
+/// Undo and redo. Each entry is a full scene, and the newest entry is last.
+@derive(Eq) pub struct History {
+    priv past: Vec<Scene> = []
+    priv future: Vec<Scene> = []
+    priv limit: u64 = 100
+    priv tag: u64 = 0
+}
+
+/// `limit` is the largest number of undo steps. Zero means one step.
+pub fn History.new(limit: u64) -> History { History { limit: std.num.max(limit, 1) } }
+
+/// Save `scene` before a change. This clears redo.
+/// Pushes with the same `tag` make one undo step, so use one new tag for each drag. Zero never merges.
+pub fn History.push(mut h: History, scene: Scene, tag: u64) {
+    h.future.clear()
+    if tag != 0 && tag == h.tag && !h.past.is_empty() { return }
+    h.tag = tag
+    if h.past.len() >= h.limit { let _ = h.past.remove(0) ?? Scene {} }
+    h.past.push(scene.clone())
+}
+
+/// Go back one step. Steps that changed nothing are skipped. False means that nothing was left.
+pub fn History.undo(mut h: History, mut scene: Scene) -> bool {
+    h.tag = 0
+    while (try h.past.pop()).ok() is .Some(old) {
+        if old != scene {
+            h.future.push(std.mem.replace(mut scene, old.clone()))
+            return true
+        }
+    }
+    false
+}
+
+/// Do the last undone change again.
+pub fn History.redo(mut h: History, mut scene: Scene) -> bool {
+    h.tag = 0
+    while (try h.future.pop()).ok() is .Some(next) {
+        if next != scene {
+            h.past.push(std.mem.replace(mut scene, next.clone()))
+            return true
+        }
+    }
+    false
+}
+
+pub fn History.can_undo(h: History) -> bool { !h.past.is_empty() }
+
+pub fn History.can_redo(h: History) -> bool { !h.future.is_empty() }
+
+/// Forget all steps, for example when a new image opens.
+pub fn History.clear(mut h: History) {
+    h.past.clear()
+    h.future.clear()
+    h.tag = 0
+}

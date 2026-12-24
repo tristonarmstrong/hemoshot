@@ -1,0 +1,43 @@
+namespace part
+
+test "each request comes back the same" {
+    let area = Area { x: 1, y: 2, w: 3, h: 4, image_w: 5, image_h: 6, desktop_x: -7, desktop_y: 8, desktop_w: 9 }
+    let all: Vec<Request> = [.Record { area: .None }, .Record { area: .Some(area) }, .Control { word: "stop" }, .Video { file: "" }, .Video { file: "/a b/ü.mp4" }]
+    for r in all { assert parse_request(r.args().view_of())? == r }
+}
+
+test "a wrong request fails" {
+    assert (try parse_request([])) is .Err(.Contract)
+    assert (try parse_request(["0", "record"])) is .Err(.Contract)
+    assert (try parse_request([CONTRACT])) is .Err(.Words)
+    assert (try parse_request([CONTRACT, "record", "1"])) is .Err(.Words)
+    assert (try parse_request([CONTRACT, "record", "x", "2", "3", "4", "5", "6", "7", "8", "9"])) is .Err(.Words)
+    assert (try parse_request([CONTRACT, "fly"])) is .Err(.Words)
+}
+
+test "the program adapter gives each result" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("part")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let ask = Request.Control { word: "stop" }
+        for (name, script, want) in [
+            ("ok", "[ \"$1 $2 $3\" = '1 control stop' ]", "ok"), ("old", "exit 3", "OtherVersion"), ("bad", "exit 1", "Told")
+        ] {
+            let path = std.path.join(dir, name)
+            std.sys.write_text(path, "#!/bin/sh\n$script\n")?
+            let chmod = std.sys.command("chmod")
+            chmod.args = ["755", path.clone()]
+            let _ = std.sys.Process.run(chmod)?
+            provide { Program(path) } {
+                assert Recorder.ready()
+                let got = try Recorder.ask(ask)
+                assert match got { .Ok(_) => want == "ok", .Err(.OtherVersion) => want == "OtherVersion", .Err(.Told) => want == "Told", _ => false }
+            }
+        }
+        provide { Program(std.path.join(dir, "none")) } {
+            assert !Recorder.ready()
+            assert (try Recorder.ask(ask)) is .Err(.Missing)
+        }
+    }
+}

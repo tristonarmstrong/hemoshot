@@ -1,0 +1,335 @@
+/// A command to look at the two windows without a display. The app does not use it.
+/// Build: `tools/probe shelf.probe.main build/shelf-probe`
+/// Run: `LD_LIBRARY_PATH=build/lib build/shelf-probe shots DIR` writes `DIR/shelf-*.png`.
+/// `... perf DIR` shows 2000 small files and prints the times.
+/// It only reads and writes in DIR. It runs no action on a file.
+namespace shelf.probe
+
+@derive(Copy) priv enum Act {
+    Key { code: i32, mods: u32 }
+    Type { ch: i32 }
+    Move { x: f32, y: f32 }
+    Down { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Wheel { dy: f32 }
+    Size { w: i32, h: i32 }
+    Shot { n: u64 }
+}
+
+priv fn post<M>(mut r: ui.app.Runner<ui.app.Main, M>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.post_event(kind, mods, a, b) }
+}
+
+priv fn sixteenths(x: f32) -> i32 { (x * 16.0).to_i32() }
+
+priv fn act<M>(mut r: ui.app.Runner<ui.app.Main, M>, a: Act, names: Vec<str>, dir: str) needs { ui.WindowHost } {
+    match a {
+        .Key { code, mods } => post(mut r, ui.engine.EV_KEY, mods, code, 0)
+        .Type { ch } => post(mut r, ui.engine.EV_TEXT, 0, 0, ch)
+        .Move { x, y } => post(mut r, ui.engine.EV_MOVE, 0, sixteenths(x), sixteenths(y))
+        .Down { x, y } => {
+            post(mut r, ui.engine.EV_MOVE, 0, sixteenths(x), sixteenths(y))
+            post(mut r, ui.engine.EV_DOWN, 0, sixteenths(x), sixteenths(y))
+        }
+        .Up { x, y } => post(mut r, ui.engine.EV_UP, 0, sixteenths(x), sixteenths(y))
+        .Wheel { dy } => post(mut r, ui.engine.EV_SCROLL, 0, 0, 0 - sixteenths(dy))
+        .Size { w, h } => post(mut r, ui.engine.EV_RESIZE, 0, w * 16, h * 16)
+        .Shot { n } => {
+            let path = "$dir/shelf-${names[n]}.png"
+            let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.screenshot(path) }
+        }
+    }
+}
+
+priv fn click(x: f32, y: f32) -> [Act; 2] { [.Down { x, y }, .Up { x, y }] }
+
+/// A picture that looks like a desktop with a window.
+fn picture(w: u32, h: u32, seed: u32) -> image.Image {
+    let px = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let hue: [(u32, u32, u32); 6] = [(46, 86, 150), (126, 60, 140), (30, 120, 100), (160, 90, 40), (70, 74, 96), (150, 50, 70)]
+    let base = hue[(seed % 6).to_u64()]
+    for y in 0..h {
+        for x in 0..w {
+            let (ux, uy) = (x * 100 / w, y * 100 / h)
+            let rgb: (u32, u32, u32) = if ux >= 12 && ux < 80 && uy >= 14 && uy < 82 {
+                if uy < 22 { (222, 224, 232) }
+                else if (uy % 8) >= 5 && ux > 18 && ux < 40 + ((uy / 8) * 17 + seed * 7) % 36 { (120, 126, 140) }
+                else { (247, 247, 250) }
+            } else {
+                (base.0 + uy / 3, base.1 + ux / 4, base.2)
+            }
+            px.push_byte(rgb.0.to_u8())
+            px.push_byte(rgb.1.to_u8())
+            px.push_byte(rgb.2.to_u8())
+            px.push_byte(255)
+        }
+    }
+    image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+/// The probe cannot do its work without its files.
+priv fn write(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    try { desk.write_new(path, bytes)? } catch { e => std.sys.Stdio.eprintln(e.message()) }
+}
+
+priv fn shot(dir: str, name: str, w: u32, h: u32, seed: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "$dir/$name"
+    if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return }
+    let format: desk.ImageFormat = if name.ends_with(".jpg") { .Jpeg } else if name.ends_with(".webp") { .Webp } else { .Png }
+    let bytes = try { desk.encode_image(picture(w, h, seed), format, 85)? } catch { e => { std.sys.Stdio.eprintln(e.message())
+        return } }
+    write(path, bytes.view_of())
+}
+
+/// The files of the screenshots. The names come out oldest first.
+priv fn fill_folder(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    make_dir("$dir/pics")
+    make_dir("$dir/videos")
+    make_dir("$dir/empty")
+    for i in 0..14u32 {
+        let d = if i < 10 { "0$i" } else { "$i" }
+        shot("$dir/pics", "bloodshot-2026-12-$d-09-15-00.png", 1280, 720, i)
+    }
+    shot("$dir/pics", "tall-sidebar.png", 420, 900, 2)
+    shot("$dir/pics", "tiny-button.png", 160, 48, 3)
+    shot("$dir/pics", "photo-of-the-whiteboard.jpg", 1200, 900, 4)
+    let broken = "$dir/pics/half-written.png"
+    if !(std.sys.Fs.exists(broken) catch { std.sys.IoError { .. } => false }) { write(broken, std.bytes.of_str("not a picture").view_of()) }
+    shot("$dir/pics", "ui-review.png", 1600, 1000, 1)
+    let video = "$dir/videos/demo-recording.mp4"
+    try {
+        desk.save_project("$dir/pics/ui-review.png", "$dir/pics/ui-review.png", "{{}}")?
+        if !(std.sys.Fs.exists(video) catch { std.sys.IoError { .. } => false }) {
+            let _ = desk.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=960x540:rate=5", "-t", "1", "-pix_fmt", "yuv420p", video], 60)?
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln(e.message())
+    }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot make $path") }
+}
+
+priv fn options(dirs: Vec<str>) -> shelf.HistoryOptions {
+    shelf.HistoryOptions { folders: dirs.clone(), utc_offset_s: -18000 }
+}
+
+priv fn play_history(dir: str, dirs: Vec<str>, acts: Vec<Act>, names: Vec<str>) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, shelf.HistoryMsg>(.Retina2x)
+    defer r.close()
+    let s = shelf.new_history(options(dirs))
+    let next: u64 = 0
+    let wait: u64 = 0
+    let o = options(dirs)
+    try {
+        shelf.drive_history(mut r, mut s, o, { p, _go => shelf.Report.done("Done: ${shelf.base_name(p.path)}") }) { mut r, s =>
+            r.wake_now()
+            r.invalidate_all()
+            wait += 1
+            // Each step gets some turns, so that thumbnails load and the frame shows it.
+            if wait < 6 || next >= acts.len() { next < acts.len() || wait < 6 }
+            else {
+                act(mut r, acts[next], names, dir)
+                if acts[next] is .Shot { .. } {
+                    let pick: str = if s.selected() is .Some(e) { shelf.base_name(s.entries[e].path) } else { "-" }
+                    std.sys.Stdio.eprintln("${names[next_shot(acts, next)]}: ${s.shown.len()} shown, sel $pick, scroll ${s.scroll.to_i64()}, cached ${s.cached()}, ${s.w.to_i64()}x${s.h.to_i64()}")
+                }
+                next += 1
+                wait = if acts[next - 1] is .Down { .. } { 5 } else { 0 }
+                true
+            }
+        }?
+    } catch { shelf.NoWindow {} => std.sys.Stdio.eprintln("no window host") }
+}
+
+priv fn next_shot(acts: Vec<Act>, i: u64) -> u64 {
+    if acts[i] is .Shot { n } { n } else { 0 }
+}
+
+priv const DOWN: i32 = 63233
+priv const RIGHT: i32 = 63235
+priv const DEL: i32 = 63272
+priv const END: i32 = 63275
+
+priv fn history_shots(dir: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fill_folder(dir)
+    let dirs: Vec<str> = ["$dir/pics", "$dir/videos"]
+    let names: Vec<str> = ["grid", "selected", "delete", "after", "search", "nothing", "projects", "videos", "small", "bottom"]
+    play_history(dir, dirs, [
+        .Shot { n: 0 },
+        .Key { code: RIGHT, mods: 0 }, .Key { code: DOWN, mods: 0 }, .Move { x: 700.0, y: 150.0 },
+        .Shot { n: 1 },
+        .Key { code: DEL, mods: 0 },
+        .Shot { n: 2 },
+        .Key { code: 27, mods: 0 }, .Key { code: 13, mods: 0 },
+        .Shot { n: 3 },
+        .Type { ch: 122 }, .Key { code: 102, mods: 1 }, .Type { ch: 119 }, .Type { ch: 104 },
+        .Shot { n: 4 },
+        .Type { ch: 113 },
+        .Shot { n: 5 },
+        .Key { code: 27, mods: 0 }, .Key { code: 52, mods: 1 },
+        .Shot { n: 6 },
+        .Key { code: 51, mods: 1 },
+        .Shot { n: 7 },
+        .Key { code: 49, mods: 1 }, .Size { w: 720, h: 520 },
+        .Shot { n: 8 },
+        .Wheel { dy: 5000.0 },
+        .Shot { n: 9 },
+    ], names)
+    play_history(dir, ["$dir/empty"], [.Shot { n: 0 }], ["empty"])
+}
+
+priv fn settings_options(dir: str) -> shelf.SettingsOptions {
+    shelf.SettingsOptions {
+        settings: desk.Settings { format: .Jpeg, upload_url: "http://files.example.org", upload_token: "0123456789abcdef", hotkey_record: "<Control><Shift>4" }
+        languages: ["eng", "deu", "fra", "spa", "ita", "por", "nld", "swe", "pol", "ces", "rus", "ukr", "jpn", "chi_sim", "chi_tra", "kor"]
+        now: desk.Stamp { year: 2026, month: 12, day: 23, hour: 14, minute: 3, second: 9 }
+        default_save_dir: "/home/sam/Pictures/bloodshot"
+        default_record_dir: "/home/sam/Videos/bloodshot"
+    }
+}
+
+priv fn play_settings(dir: str, o: shelf.SettingsOptions, acts: Vec<Act>, names: Vec<str>, fail_save: bool) needs { ui.WindowHost, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, shelf.PrefsMsg>(.Retina2x)
+    defer r.close()
+    let s = shelf.new_prefs(o)
+    let next: u64 = 0
+    let wait: u64 = 0
+    try {
+        shelf.drive_settings(mut r, mut s, { _c =>
+            if fail_save { shelf.Report.error("settings.json: not a valid settings file") } else { shelf.Report {} }
+        }) { mut r, s =>
+            r.wake_now()
+            r.invalidate_all()
+            wait += 1
+            if wait < 5 || next >= acts.len() { next < acts.len() || wait < 5 }
+            else {
+                act(mut r, acts[next], names, dir)
+                if acts[next] is .Shot { n } {
+                    std.sys.Stdio.eprintln("${names[n]}: saved=${s.saved} ${s.values.format.extension()} q${s.values.jpeg_quality} copy=${s.values.after_copy} area=${s.values.hotkey_area} token=${s.values.upload_token.len()}")
+                }
+                next += 1
+                wait = if acts[next - 1] is .Down { .. } { 4 } else { 0 }
+                true
+            }
+        }?
+    } catch { shelf.NoWindow {} => std.sys.Stdio.eprintln("no window host") }
+}
+
+priv fn settings_shots(dir: str) needs { ui.WindowHost, std.sys.Stdio } {
+    let names: Vec<str> = ["capture", "recording", "text", "shortcuts", "recordkey", "keyset", "upload", "small-capture", "broken", "small-keys"]
+    play_settings(dir, settings_options(dir), [
+        .Shot { n: 0 },
+        .Key { code: 50, mods: 1 },
+        .Shot { n: 1 },
+        .Key { code: 51, mods: 1 },
+        .Shot { n: 2 },
+        .Key { code: 52, mods: 1 },
+        .Shot { n: 3 },
+        .Down { x: 670.0, y: 130.0 }, .Up { x: 670.0, y: 130.0 },
+        .Shot { n: 4 },
+        .Key { code: 107, mods: 9 },
+        .Shot { n: 5 },
+        .Key { code: 53, mods: 1 },
+        .Shot { n: 6 },
+        .Key { code: 49, mods: 1 }, .Size { w: 720, h: 520 },
+        .Shot { n: 7 },
+        .Key { code: 52, mods: 1 },
+        .Shot { n: 9 },
+    ], names, false)
+    let bad = settings_options(dir)
+    bad.load_error = .Some("/home/sam/.config/bloodshot/settings.json: not a valid settings file")
+    play_settings(dir, bad, [.Shot { n: 8 }], names, false)
+}
+
+/// The most memory that this process used, in kB, and the memory now.
+priv fn memory() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch {
+        std.sys.IoError { .. } => "VmRSS: not known"
+        std.Malformed { .. } => "VmRSS: not known"
+    }
+    let out: str = ""
+    for l in text.lines() {
+        if l.starts_with("VmRSS:") || l.starts_with("VmHWM:") { out.push("${l.trim()}  ") }
+    }
+    out
+}
+
+priv fn perf(dir: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let many = "$dir/many"
+    make_dir(many)
+    let one = try { desk.encode_image(picture(320, 200, 1), .Png, 100)? } catch { e => { std.sys.Stdio.eprintln(e.message())
+        return } }
+    for i in 0..2000u64 {
+        let path = "$many/shot-$i.png"
+        if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { write(path, one.view_of()) }
+    }
+    let before = memory()
+    let begin = ui.WindowHost.now_ns()
+    let r = ui.app.Runner.open_headless<ui.app.Main, shelf.HistoryMsg>(.Retina2x)
+    defer r.close()
+    let dirs: Vec<str> = [many.clone()]
+    let s = shelf.new_history(options(dirs))
+    let turn: u64 = 0
+    let first: u64 = 0
+    let full: u64 = 0
+    let last: u64 = 0
+    let worst: u64 = 0
+    let scrolls: u64 = 0
+    let out: str = "before: $before\n"
+    try {
+        shelf.drive_history(mut r, mut s, options(dirs), { _p, _go => shelf.Report {} }) { mut r, s =>
+            let now = ui.WindowHost.now_ns()
+            turn += 1
+            r.wake_now()
+            if turn == 1 { first = (now - begin) / 1000 }
+            let g = shelf.grid(s.w, s.h - 118.0)
+            let (a, b) = g.visible_rows(s.scroll, s.shown.len())
+            if full == 0 && s.cached() >= (b - a) * g.cols {
+                full = (now - begin) / 1000
+                out.push("first frame: ${first / 1000} ms for ${s.shown.len()} files\nall visible thumbnails: ${full / 1000} ms\nafter load: ${memory()}\n")
+                last = now
+            } else if full != 0 {
+                if now - last > worst { worst = now - last }
+                last = now
+                // Scroll through the whole list in big steps.
+                if scrolls < 300 {
+                    // The wheel goes to what is under the pointer. Each turn draws a frame.
+                    post(mut r, ui.engine.EV_MOVE, 0, sixteenths(500.0), sixteenths(300.0))
+                    r.invalidate_all()
+                    post(mut r, ui.engine.EV_SCROLL, 0, 0, 0 - sixteenths(300.0))
+                    scrolls += 1
+                }
+            }
+            if scrolls == 300 && turn % 2 == 0 {
+                out.push("after 300 scroll steps: scroll ${s.scroll.to_i64()}, cached ${s.cached()}, worst turn ${worst / 1_000_000} ms\n${memory()}\n")
+                false
+            } else { turn < 3000 }
+        }?
+    } catch { shelf.NoWindow {} => std.sys.Stdio.eprintln("no window host") }
+    std.sys.Stdio.eprintln(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: shelf-probe shots|history|settings|perf|check DIR")
+        return 2
+    }
+    let what = args[0].clone()
+    let dir = args[1].clone()
+    provide { ui.WindowHost } {
+        if what == "shots" || what == "history" { history_shots(dir) }
+        if what == "shots" || what == "settings" { settings_shots(dir) }
+        if what == "perf" { perf(dir) }
+        if what == "check" {
+            if shelf.self_check(dir) {
+                std.sys.Stdio.eprintln("window checks: ok")
+            } else {
+                std.sys.Stdio.eprintln("window checks: a file failed")
+            }
+        }
+    }
+    0
+}

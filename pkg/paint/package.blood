@@ -1,0 +1,15 @@
+/// The CPU renderer: an image and a scene in, an image out. `c/glyph.c` reads glyphs with FreeType.
+Package {
+    name: "paint"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    deps: [Dep { name: "image" }, Dep { name: "mark" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodshot_glyph_*"]
+        linux: Link {
+            c_sources: ["c/glyph.c"]
+            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/local/include/freetype2"]
+            libs: ["fontconfig", "freetype"]
+        }
+    } }
+}

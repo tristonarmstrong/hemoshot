@@ -1,0 +1,301 @@
+/// The window loops. They do the slow work: file reads, uploads of pictures, and the actions.
+namespace shelf
+
+priv const TOAST_NS: u64 = 3_500_000_000
+/// The time for thumbnails in one turn. At least one loads.
+priv const LOAD_BUDGET_NS: u64 = 12_000_000
+
+/// Shows the history window until the user closes it, or until `act` asks for that.
+///
+/// `act` gets each action on a file. `perform` does all of them but `Open`.
+/// A slow action calls the second argument while it works. It shows the window, and false means stop.
+/// Run it on the main thread.
+pub fn history(o: HistoryOptions, act: |Pick, () -> bool| -> Report) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } fails { NoWindow } {
+    let r = ui.app.Runner.open<ui.app.Main, HistoryMsg>()
+    defer r.close()
+    let s = new_history(o)
+    drive_history(mut r, mut s, o, act) { _r, _s => true }?
+}
+
+pub fn new_history(o: HistoryOptions) -> History {
+    History { thumbs: Map.new(), shortcut: o.area_shortcut.clone(), offset_s: o.utc_offset_s }
+}
+
+/// The thumbnails that are on screen and not loaded, in screen order.
+priv fn wanted(s: History) -> Vec<u64> {
+    let g = s.layout()
+    let n = s.shown.len()
+    let (first, end) = g.visible_rows(s.scroll, n)
+    let out: Vec<u64> = []
+    for i in (first * g.cols)..std.num.min(end * g.cols, n) {
+        let e = s.shown[i]
+        if !s.thumbs.contains(s.entries[e].path.clone()) { out.push(e) }
+    }
+    out
+}
+
+/// Loads some of the missing thumbnails. Gives true if something changed.
+priv fn load_some(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, turn: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let g = s.layout()
+    let n = s.shown.len()
+    let (first, end) = g.visible_rows(s.scroll, n)
+    for i in (first * g.cols)..std.num.min(end * g.cols, n) {
+        let path = s.entries[s.shown[i]].path.clone()
+        if s.thumbs.lookup(path.clone()) is .Some(t) {
+            s.thumbs.insert(path, Thumb { used: turn, ..t })
+        }
+    }
+    let need = wanted(s)
+    if need.len() == 0 { return false }
+    let info = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
+    let scale = std.num.clamp(info.scale, 1.0, 2.0)
+    let max_w = ((g.cell_w - 12.0) * scale).to_u32()
+    let max_h = (g.thumb_h * scale).to_u32()
+    let begin = ui.WindowHost.now_ns()
+    for e in need {
+        let path = s.entries[e].path.clone()
+        let made = make_thumb(path, s.entries[e].kind, max_w, max_h)
+        let t = Thumb { modified_ns: s.entries[e].modified_ns, used: turn, broken: true }
+        if made is .Some(m) {
+            let id = ui.ImageId { raw: 0 }
+            r.with_window(ui.app.MAIN) { mut win => id = win.upload_image(m.small.pixels.view_of(), m.small.w.to_u64(), m.small.h.to_u64()) }
+            t = Thumb { id, w: m.w, h: m.h, broken: id.raw == 0, ..t }
+        }
+        s.thumbs.insert(path, t)
+        if ui.WindowHost.now_ns() - begin > LOAD_BUDGET_NS { break }
+    }
+    trim(mut r, mut s, std.num.max(CACHE_LIMIT, (end - first + 1) * g.cols))
+    true
+}
+
+priv fn drop_thumb(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, path: str) needs { ui.WindowHost } {
+    let gone = s.thumbs.remove(path.clone())
+    if gone is .Some(t) && t.id.raw != 0 {
+        let _ = r.with_window(ui.app.MAIN) { mut win => win.release_image(t.id) }
+    }
+}
+
+priv fn trim(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, limit: u64) needs { ui.WindowHost } {
+    if s.thumbs.len() <= limit { return }
+    let used: Vec<(str, u64)> = []
+    s.thumbs.for_each({ k, t => used.push((k.clone(), t.used)) })
+    for path in oldest(used, limit) { drop_thumb(mut r, mut s, path) }
+}
+
+/// The number of thumbnails that the cache holds.
+pub fn History.cached(s: History) -> u64 { s.thumbs.len() }
+
+/// Reads the folders again and forgets the thumbnails of files that changed or went away.
+priv fn rescan(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, folders: Vec<str>) needs { ui.WindowHost, std.sys.Fs } {
+    s.rescan = false
+    s.scan(folders)
+    let now: Map<str, i64> = Map.new()
+    for e in s.entries { now.insert(e.path.clone(), e.modified_ns) }
+    let stale: Vec<str> = []
+    s.thumbs.for_each({ k, t =>
+        if now.lookup(k.clone()) != .Some(t.modified_ns) { stale.push(k.clone()) }
+    })
+    for path in stale { drop_thumb(mut r, mut s, path) }
+}
+
+/// One turn of the history window. False means that the window is closed.
+priv fn history_turn(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, turn: u64) -> bool needs { ui.WindowHost } {
+    r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Bloodshot history", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1040.0, h: 700.0 }
+                    min: .Some(ui.app.Size { w: WINDOW_MIN_W, h: WINDOW_MIN_H })
+                }
+                capacity: 4096
+            })
+            sh.on_change() { info => if info.focused { HistoryMsg.Rescan } else { HistoryMsg.Nothing } }
+            if s.until_ns != 0 && s.toast != "" { sh.at("toast", s.until_ns, .Expire { seq: s.seq }) }
+        },
+        { _id, s, mut v => draw_history(s, mut v) },
+        { mut s, move m, mut c => update_history(mut s, move m, mut c) })
+}
+
+/// Takes a new window size into the layout. True if it changed.
+priv fn fit_window(r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History) -> bool needs { ui.WindowHost } {
+    let info = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
+    if !(info.w > 0.0 && (info.w != s.w || info.h != s.h)) { return false }
+    s.w = info.w
+    s.h = info.h
+    s.scroll = s.layout().clamp_scroll(s.scroll, s.shown.len())
+    true
+}
+
+/// One turn while a slow action runs. False means that the action must stop.
+priv fn busy_turn(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, o: HistoryOptions, turn: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    if !history_turn(mut r, mut s, turn) { return false }
+    let dirty = fit_window(r, mut s)
+    if s.rescan {
+        rescan(mut r, mut s, o.folders)
+        dirty = true
+    }
+    if load_some(mut r, mut s, turn) { dirty = true }
+    if dirty {
+        r.invalidate_all()
+        r.wake_now()
+    }
+    !s.stop
+}
+
+/// Does one action. The second value is true if the user closed the window during it.
+priv fn run_pick(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, o: HistoryOptions, turn: u64, p: Pick, act: |Pick, () -> bool| -> Report) -> (Report, bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    // The note of a slow action stays until its end.
+    if p.action is .Upload | .CopyText {
+        s.busy = true
+        s.stop = false
+        r.set_idle_wait_ms(1)
+    } else {
+        s.toast = ""
+    }
+    let gone = false
+    let report = act(p) {
+        if !gone && !busy_turn(mut r, mut s, o, turn) { gone = !s.stop }
+        !gone && !s.stop
+    }
+    s.busy = false
+    s.toast = ""
+    (report, gone)
+}
+
+/// The loop behind `history`. `watch` runs after each turn. A test sends events and saves pictures in it,
+/// and it gives false to stop the loop.
+pub fn drive_history(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, o: HistoryOptions, act: |Pick, () -> bool| -> Report, watch: |mut ui.app.Runner<ui.app.Main, HistoryMsg>, History| -> bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } fails { NoWindow } {
+    s.scan(o.folders)
+    let turn: u64 = 0
+    let waited = false
+    r.set_idle_wait_ms(1)
+    while history_turn(mut r, mut s, turn) {
+        if r.has_open_error(ui.app.MAIN) { fail NoWindow {} }
+        turn += 1
+        let dirty = fit_window(r, mut s)
+        if turn == 1 {
+            let _ = r.send(mut s, ui.app.MAIN, .FocusGrid) { mut s, move m, mut c => update_history(mut s, move m, mut c) }
+        }
+        let close = false
+        if s.pending is .Some(_) {
+            // One frame goes out first, so that a note such as "Uploading" shows.
+            if waited {
+                waited = false
+                let pick = std.mem.replace(mut s.pending, .None)
+                if pick is .Some(p) {
+                    let (report, gone) = run_pick(mut r, mut s, o, turn, p, act)
+                    // The user closed the window during the action.
+                    if gone { break }
+                    if report.text != "" { s.say(report.text, report.failed) }
+                    if report.rescan { rescan(mut r, mut s, o.folders) }
+                    close = report.close
+                }
+            } else {
+                waited = true
+            }
+            dirty = true
+        }
+        if s.rescan {
+            rescan(mut r, mut s, o.folders)
+            dirty = true
+        }
+        if turn > 1 && load_some(mut r, mut s, turn) { dirty = true }
+        if s.toast != "" && s.until_ns == 0 && s.pending is .None {
+            s.until_ns = ui.WindowHost.now_ns() + TOAST_NS
+            dirty = true
+        }
+        let more = wanted(s).len() > 0 || s.pending is .Some(_) || turn == 1
+        if dirty { r.invalidate_all() }
+        r.set_idle_wait_ms(if more || dirty { 1 } else { 2000 })
+        if more || dirty { r.wake_now() }
+        if !watch(mut r, s) || close { r.request_quit() }
+    }
+}
+
+priv const SAVE_DELAY_NS: u64 = 500_000_000
+
+/// Shows the settings window until the user closes it, or until `act` asks for that.
+///
+/// `act` saves the file or changes the shortcuts. `apply` does all of that.
+/// Run it on the main thread.
+pub fn settings(o: SettingsOptions, act: |Change| -> Report) needs { ui.WindowHost } fails { NoWindow } {
+    let r = ui.app.Runner.open<ui.app.Main, PrefsMsg>()
+    defer r.close()
+    let s = new_prefs(o)
+    drive_settings(mut r, mut s, act) { _r, _s => true }?
+}
+
+priv fn run_change(mut s: Prefs, change: Change, act: |Change| -> Report) -> bool {
+    let saving = if change is .Save { .. } { true } else { false }
+    let replacing = if change is .ReplaceBroken { .. } { true } else { false }
+    let report = act(change)
+    if report.failed {
+        // A broken file shows in the page itself, not in a note.
+        if saving { s.broken = report.text.clone() }
+        else { s.say(report.text, true) }
+    } else {
+        if saving || replacing {
+            s.saved = true
+            s.broken = ""
+        }
+        if report.text != "" { s.say(report.text, false) }
+    }
+    report.close
+}
+
+/// The loop behind `settings`. `watch` is as in `drive_history`.
+pub fn drive_settings(mut r: ui.app.Runner<ui.app.Main, PrefsMsg>, mut s: Prefs, act: |Change| -> Report, watch: |mut ui.app.Runner<ui.app.Main, PrefsMsg>, Prefs| -> bool) needs { ui.WindowHost } fails { NoWindow } {
+    let edits: u64 = 0
+    r.set_idle_wait_ms(2000)
+    while r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Bloodshot settings", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 820.0, h: 640.0 }
+                    min: .Some(ui.app.Size { w: WINDOW_MIN_W, h: WINDOW_MIN_H })
+                }
+                capacity: 4096
+            })
+            if s.save_at_ns != 0 { sh.at("save", s.save_at_ns, .Flush) }
+            if s.until_ns != 0 && s.toast != "" { sh.at("toast", s.until_ns, .Expire { seq: s.seq }) }
+        },
+        { _id, s, mut v => draw_prefs(s, mut v) },
+        { mut s, move m, mut c => update_prefs(mut s, move m, mut c) }) {
+        if r.has_open_error(ui.app.MAIN) { fail NoWindow {} }
+        let dirty = false
+        let close = false
+        if s.paste {
+            s.paste = false
+            let text: str = ""
+            r.with_window(ui.app.MAIN) { mut win => text = win.clipboard_read() ?? "" }
+            if text.trim() != "" {
+                s.values.upload_token = text.trim().clone()
+                save_now(mut s)
+            }
+            dirty = true
+        }
+        if s.pending is .Some(_) {
+            let change = std.mem.replace(mut s.pending, .None)
+            if change is .Some(one) { close = run_change(mut s, one, act) }
+            dirty = true
+        }
+        if edits != s.edits {
+            edits = s.edits
+            if s.unsaved { s.save_at_ns = ui.WindowHost.now_ns() + SAVE_DELAY_NS }
+            dirty = true
+        }
+        if s.toast != "" && s.until_ns == 0 {
+            s.until_ns = ui.WindowHost.now_ns() + TOAST_NS
+            dirty = true
+        }
+        if dirty {
+            r.invalidate_all()
+            r.wake_now()
+        }
+        if !watch(mut r, s) || close { r.request_quit() }
+    }
+    // A text change that still waits is saved on close.
+    if s.unsaved && s.broken == "" {
+        let _ = act(.Save { settings: s.values.clone() })
+    }
+}

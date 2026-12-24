@@ -1,0 +1,61 @@
+/// XDG folders.
+namespace desk
+
+/// The XDG config root. A relative value of XDG_CONFIG_HOME does not count.
+pub fn config_root(xdg: Option<str>, home: str) -> str {
+    if xdg is .Some(x) && x.starts_with("/") { return x.clone() }
+    std.path.join(home, ".config")
+}
+
+/// Reads one folder from the text of `user-dirs.dirs`.
+pub fn user_dir(text: str, key: str, home: str) -> Option<str> {
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        let prefix = "$key=\""
+        if !line.starts_with(prefix) || !line.ends_with("\"") || line.len() <= prefix.len() { continue }
+        let value = line[prefix.len()..line.len() - 1].clone()
+        let dir = expand_home(value.replace("$$HOME", "~").clone(), home)
+        // A folder equal to the home folder means that the user turned it off.
+        if dir.starts_with("/") && dir != home && dir != "$home/" { return .Some(dir) }
+    }
+    .None
+}
+
+/// Replaces a leading `~` with the home folder.
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2..path.len()].clone()) }
+    path.clone()
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+/// `$XDG_CONFIG_HOME/bloodshot`.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    std.path.join(config_root(std.sys.Env.var("XDG_CONFIG_HOME"), home_dir()), "bloodshot")
+}
+
+priv fn optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn xdg_dir(key: str, fallback: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = home_dir()
+    let file = std.path.join(config_root(std.sys.Env.var("XDG_CONFIG_HOME"), home), "user-dirs.dirs")
+    user_dir(optional_text(file) ?? "", key, home) ?? std.path.join(home, fallback)
+}
+
+pub fn pictures_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    xdg_dir("XDG_PICTURES_DIR", "Pictures")
+}
+
+pub fn videos_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    xdg_dir("XDG_VIDEOS_DIR", "Videos")
+}

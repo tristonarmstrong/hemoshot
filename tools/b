@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run one blood command at a time, with a 3 GB memory limit.
+root=$(cd "$(dirname "$0")/.." && pwd); mkdir -p "$root/build"
+exec flock "$root/build/.lock" systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 blood "$@"

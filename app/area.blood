@@ -1,0 +1,55 @@
+/// The `area` command: capture, select, then do the chosen action.
+namespace bloodshot
+
+/// Copies the pixels inside `r`. `r` has whole numbers and lies inside the image.
+pub fn cut(img: image.Image, r: mark.Rect) -> image.Image {
+    let (x, y, w, h) = (r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), r.h.to_u64())
+    let stride = img.w.to_u64() * 4
+    let out = std.bytes.Bytes.with_capacity(w * h * 4)
+    for row in y..y + h {
+        let from = row * stride + x * 4
+        out.push_bytes(img.pixels.view_of()[from..from + w * 4])
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// `accept` is the action of Enter.
+priv fn area(delay: Option<u32>, accept: pick.Action) needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let s = base.load()
+    hold(delay ?? s.delay_seconds)
+    let full = grab(false)?
+    let picked = pick.area(full, pick.Options { accept, recorder: part.Recorder.ready() }) catch { pick.NoWindow {} => fail base.Stop.Why("cannot open a window") }
+    let .Area { action, rect, desktop } = picked else { return }
+    let shot = cut(full, rect)
+    if action == .Record {
+        return ask_recorder(.Record { area: .Some(part.Area {
+            x: rect.x.to_u32(), y: rect.y.to_u32(), w: rect.w.to_u32(), h: rect.h.to_u32(), image_w: full.w, image_h: full.h
+            desktop_x: desktop.x.to_i32(), desktop_y: desktop.y.to_i32(), desktop_w: desktop.w.to_u32()
+        }) })?
+    }
+    if action == .Scroll {
+        return scroll_area(scroll.ScreenArea {
+            x: rect.x.to_u32(), y: rect.y.to_u32(), w: rect.w.to_u32(), h: rect.h.to_u32(), image_w: full.w, image_h: full.h
+            desktop_x: desktop.x.to_i32(), desktop_y: desktop.y.to_i32(), desktop_w: desktop.w.to_u32()
+        }, s)?
+    }
+    if action == .Edit { return edit_shot(move shot, "", s, "")? }
+    let done = try act_on(shot, action, s)
+    // The picture is in no file, so a problem must not lose it.
+    if done is .Err(e) { edit_shot(move shot, "", s, e.message())? }
+}
+
+/// The actions that need no window.
+priv fn act_on(shot: image.Image, action: pick.Action, s: desk.Settings) needs { std.sys.Host } fails { desk.Error } {
+    match action {
+        .Copy => copy_shot(shot)?
+        .Save => base.say(store(shot, s)?)
+        .Text => {
+            let words = desk.recognize_text(desk.encode_image(shot, .Png, 100)?, s.ocr_language)?.trim()
+            if words == "" { fail desk.Error.Invalid { message: "no text in this picture" } }
+            desk.copy_text(words)?
+            base.say(words)
+        }
+        .Edit | .Record | .Scroll => {}
+    }
+}

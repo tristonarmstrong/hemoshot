@@ -1,0 +1,382 @@
+/// The recorder: a window with the settings, then a small bar while it records.
+namespace reel
+
+@derive(Copy, Eq, Show) enum Win { Setup, Bar }
+
+@derive(Copy, Eq, Show) enum Phase {
+    Setup
+    /// The desktop shows its dialog.
+    Asking
+    Counting
+    /// It waits until the bar is gone from the screen.
+    Hiding
+    Recording
+    Paused
+    Saving
+    /// The user cancelled while the desktop shows its dialog. The dialog ends it.
+    Leaving
+    Over
+}
+
+@derive(Copy, Eq) enum Source { Screen, Window, Area }
+
+@derive(Copy, Eq) enum Msg {
+    Source { source: Source }
+    Mic
+    System
+    Fps { fps: u32 }
+    Format { format: desk.VideoFormat }
+    Countdown { seconds: u32 }
+    Hide { on: bool }
+    ForgetScreen
+    Start
+    Cancel
+    Pause
+    Stop
+    /// Restart and discard ask first.
+    Ask { order: Order }
+    Sure
+    Keep
+}
+
+struct RecorderState {
+    pub choices: Choices
+    pub area: Option<ScreenArea>
+    pub token: str
+    pub phase: Phase = .Setup
+    pub message: str = ""
+    /// Recorded before `at_ns`.
+    pub done_ms: u64 = 0
+    pub at_ns: u64 = 0
+    /// The end of the countdown, or of the wait for the bar to go away.
+    pub until_ns: u64 = 0
+    pub now_ns: u64 = 0
+    pub hidden: bool = false
+    /// Another process can control the recording. Without this, the bar does not hide.
+    pub controlled: bool = true
+    pub ask: Option<Order> = .None
+    /// For the loop: orders to send, and a new recording to start.
+    pub orders: Vec<Order> = []
+    pub start: bool = false
+    pub path: str = ""
+    pub warning: str = ""
+}
+
+fn RecorderState.source(s: RecorderState) -> Source {
+    if s.area.is_some() && s.choices.use_area { .Area } else if s.choices.window { .Window } else { .Screen }
+}
+
+/// The recorded time at `now_ns`.
+fn RecorderState.elapsed_ms(s: RecorderState) -> u64 {
+    if s.phase == .Recording && s.now_ns > s.at_ns { s.done_ms + (s.now_ns - s.at_ns) / 1_000_000 } else { s.done_ms }
+}
+
+/// The seconds that the countdown shows.
+fn RecorderState.count(s: RecorderState) -> u64 {
+    if s.until_ns <= s.now_ns { 0 } else { (s.until_ns - s.now_ns + 999_999_999) / 1_000_000_000 }
+}
+
+/// Whether the bar goes away during this recording.
+fn RecorderState.will_hide(s: RecorderState) -> bool {
+    let c = s.choices
+    c.window = s.source() == .Window
+    s.controlled && c.hides()
+}
+
+fn RecorderState.update(mut s: RecorderState, m: Msg) {
+    match m {
+        .Source { source } => {
+            let old = s.source()
+            s.choices.use_area = source == .Area
+            if source != .Area { s.choices.window = source == .Window }
+            // The desktop keeps one source for each token.
+            if (old == .Window) != (source == .Window) { s.token = "" }
+        }
+        .Mic => s.choices.mic = !s.choices.mic
+        .System => s.choices.system_audio = !s.choices.system_audio
+        .Fps { fps } => s.choices.fps = fps
+        .Format { format } => s.choices.format = format
+        .Countdown { seconds } => s.choices.countdown = seconds
+        .Hide { on } => s.choices.hide = .Some(on)
+        .ForgetScreen => s.token = ""
+        .Start => if s.phase == .Setup {
+            s.phase = .Asking
+            s.message = ""
+            s.start = true
+        }
+        .Cancel => s.cancel()
+        .Pause => if s.phase == .Recording || s.phase == .Paused { s.orders.push(.Pause) }
+        .Stop => if s.phase == .Recording || s.phase == .Paused { s.orders.push(.Stop) } else { s.cancel() }
+        .Ask { order } => if s.phase == .Recording || s.phase == .Paused { s.ask = .Some(order) }
+        .Sure => if s.ask is .Some(order) {
+            s.orders.push(order)
+            s.ask = .None
+        }
+        .Keep => s.ask = .None
+    }
+}
+
+/// The user closed the window or pressed Cancel. A running recording stops and stays.
+fn RecorderState.cancel(mut s: RecorderState) {
+    match s.phase {
+        .Setup => s.phase = .Over
+        .Asking => {
+            s.phase = .Leaving
+            s.orders.push(.Discard)
+        }
+        .Counting | .Hiding => s.orders.push(.Discard)
+        .Recording | .Paused => s.orders.push(.Stop)
+        .Saving | .Leaving | .Over => {}
+    }
+}
+
+/// Takes the news of the engine.
+fn RecorderState.hear(mut s: RecorderState, n: News) {
+    match n {
+        .At { stage, done_ms, at_ns } => {
+            s.done_ms = done_ms
+            s.at_ns = at_ns
+            if s.phase == .Leaving { return }
+            match stage {
+                .Asking => {}
+                .Ready => {
+                    s.phase = .Counting
+                    s.until_ns = at_ns + s.choices.countdown.to_u64() * 1_000_000_000
+                }
+                .Recording => s.phase = .Recording
+                .Paused => s.phase = .Paused
+                .Saving => s.phase = .Saving
+            }
+            if s.phase != .Recording && s.phase != .Paused { s.ask = .None }
+        }
+        .Saved { path, warning, token } => {
+            s.path = path.clone()
+            s.warning = warning.clone()
+            s.token = token.clone()
+            s.phase = .Over
+        }
+        .Dropped { token } => {
+            s.token = token.clone()
+            s.phase = .Over
+        }
+        .Failed { why, token } => {
+            s.token = token.clone()
+            s.hidden = false
+            s.ask = .None
+            s.message = why.clone()
+            s.phase = if s.phase == .Leaving { .Over } else { .Setup }
+        }
+    }
+}
+
+/// How long the desktop needs to take the bar off the screen.
+priv const HIDE_NS: u64 = 350_000_000
+
+/// Ends the countdown and starts the recording.
+fn RecorderState.tick(mut s: RecorderState, now_ns: u64) {
+    s.now_ns = now_ns
+    if now_ns < s.until_ns { return }
+    if s.phase == .Counting && s.will_hide() {
+        s.hidden = true
+        s.phase = .Hiding
+        s.until_ns = now_ns + HIDE_NS
+    } else if s.phase == .Counting || s.phase == .Hiding {
+        // The engine answers with `.Recording`.
+        s.until_ns = std.u64.MAX
+        s.orders.push(.Go)
+    }
+}
+
+const SETUP_W: f32 = 424.0
+const SETUP_H: f32 = 488.0
+const BAR_W: f32 = 376.0
+const BAR_H: f32 = 84.0
+
+fn draw_recorder(id: Win, s: RecorderState, mut v: ui.View<Msg>) {
+    let ground = v.style(paint_box(CHROME, 1.0))
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+            if id == .Setup { setup(s, mut v) } else { bar(s, mut v) }
+        }
+        if id == .Setup && s.phase == .Asking { waiting(mut v) }
+    }
+    if id == .Setup {
+        v.key(.Enter, ui.Mods {}, Msg.Start)
+        v.key(.Escape, ui.Mods {}, Msg.Cancel)
+    } else if s.ask.is_some() {
+        v.key(.Enter, ui.Mods {}, Msg.Sure)
+        v.key(.Escape, ui.Mods {}, Msg.Keep)
+    } else {
+        v.key(.Space, ui.Mods {}, Msg.Pause)
+        v.key(.Enter, ui.Mods {}, Msg.Stop)
+        if s.phase == .Counting { v.key(.Escape, ui.Mods {}, Msg.Cancel) }
+    }
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.Cancel)
+}
+
+/// A name on the left and a control on the right.
+@inline
+priv fn line(mut v: ui.View<Msg>, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(name, ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v =>
+        write(mut v, "name", name, words(SOFT, 13.0, ui.FACE_REGULAR))
+        v.space()
+        body(mut v)
+    }
+}
+
+priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
+    let c = s.choices
+    v.col("setup", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 20.0 } }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+            write(mut v, "title", "Record", words(INK, 15.0, ui.FACE_SEMIBOLD))
+        }
+        v.row("sources", ui.Box { w: .Fill, h: .Fixed(80.0), gap: 8.0 }) { mut v =>
+            source_card(s, mut v, .Screen, "Screen", .Screen, "")
+            source_card(s, mut v, .Window, "Window", .Window, "")
+            let size = if s.area is .Some(a) { "${a.w} x ${a.h}" } else { "" }
+            source_card(s, mut v, .Area, "Area", .Area, size)
+        }
+        v.row("sound", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0 }) { mut v =>
+            word_button(mut v, "mic", "Microphone", .Some(.Mic), Look { w: 188.0, kind: if c.mic { .On } else { .Soft } }, Msg.Mic)
+            v.describe_switch(c.mic)
+            word_button(mut v, "system", "System sound", .Some(if c.system_audio { .Sound } else { .Mute }), Look { w: 188.0, kind: if c.system_audio { .On } else { .Soft } }, Msg.System)
+            v.describe_switch(c.system_audio)
+        }
+        line(mut v, "Frames per second") { mut v =>
+            let items: Vec<Pick<Msg>> = []
+            for n in [15u32, 24, 30, 60] { items.push(Pick<Msg> { name: "$n", on: c.fps == n, msg: Msg.Fps { fps: n } }) }
+            segments(mut v, "fps", 46.0, items)
+        }
+        line(mut v, "Format") { mut v =>
+            segments(mut v, "format", 94.0, [
+                Pick<Msg> { name: "MP4", on: c.format == .Mp4, msg: Msg.Format { format: .Mp4 } },
+                Pick<Msg> { name: "WebM", on: c.format == .Webm, msg: Msg.Format { format: .Webm } },
+            ])
+        }
+        line(mut v, "Countdown") { mut v =>
+            let items: Vec<Pick<Msg>> = []
+            for n in [0u32, 3, 5, 10] { items.push(Pick<Msg> { name: if n == 0 { "Off" } else { "$n s" }, on: c.countdown == n, msg: Msg.Countdown { seconds: n } }) }
+            segments(mut v, "countdown", 46.0, items)
+        }
+        if s.controlled {
+            line(mut v, "Control bar while it records") { mut v =>
+                let hides = s.will_hide()
+                segments(mut v, "hide", 62.0, [
+                    Pick<Msg> { name: "Hidden", on: hides, msg: Msg.Hide { on: true } },
+                    Pick<Msg> { name: "Visible", on: !hides, msg: Msg.Hide { on: false } },
+                ])
+            }
+        }
+        v.spacer("push", .Fill, .Fill)
+        note(s, mut v)
+        v.row("ends", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            word_button(mut v, "cancel", "Cancel", .None, Look { w: 84.0, kind: .Plain }, Msg.Cancel)
+            word_button(mut v, "start", "Record", .Some(.Dot), Look { w: 112.0, kind: .Main }, Msg.Start)
+        }
+    }
+}
+
+/// An error, or a word about the saved screen.
+priv fn note(s: RecorderState, mut v: ui.View<Msg>) {
+    v.row("note", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+        if s.message != "" {
+            icon(mut v, "warn", .Warn, rgb(ROSE, 1.0))
+            v.text_box("message", s.message, .Fill, .Hug, v.style(words(ROSE, 12.0, ui.FACE_REGULAR)))
+        } else if s.token != "" {
+            write(mut v, "same", if s.source() == .Window { "Records the same window as last time." } else { "Records the same screen as last time." }, words(FAINT, 12.0, ui.FACE_REGULAR))
+            v.space()
+            button(mut v, "forget", "Choose another", Look { w: 104.0, h: 22.0 }, Msg.ForgetScreen) { mut v => write(mut v, "name", "Choose another", words(INK, 12.0, ui.FACE_MEDIUM)) }
+        } else {
+            write(mut v, "ask", if s.source() == .Window { "The desktop asks which window to record." } else { "The desktop asks which screen to record." }, words(FAINT, 12.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn source_card(s: RecorderState, mut v: ui.View<Msg>, source: Source, name: str, i: Icon, detail: str) {
+    let on = s.source() == source
+    let enabled = source != .Area || s.area.is_some()
+    let l = Look { w: 122.7, h: 80.0, enabled, kind: if on { .On } else { .Soft } }
+    let c = l.kind.ink()
+    button(mut v, name, name, l, Msg.Source { source }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            icon(mut v, "icon", i, c)
+            write(mut v, "name", name, ui.Style { color: .Some(c), ..words(INK, 13.0, ui.FACE_MEDIUM) })
+            if detail != "" { write(mut v, "detail", detail, words(if on { ROSE } else { FAINT }, 11.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+priv fn waiting(mut v: ui.View<Msg>) {
+    over(mut v, "waiting", true, 0.6) { mut v =>
+        // This layer blocks the keys of the window, so it has its own.
+        v.key(.Escape, ui.Mods {}, Msg.Cancel)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style { radius: 12.0, ..float_style() })
+            v.col("card", ui.Box { w: .Fixed(280.0), h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.all(20.0), style: card }) { mut v =>
+                icon(mut v, "icon", .Screen, rgb(INK, 1.0))
+                write(mut v, "title", "Choose what to record", words(INK, 15.0, ui.FACE_SEMIBOLD))
+                write(mut v, "more", "The desktop shows its own dialog.", words(SOFT, 13.0, ui.FACE_REGULAR))
+                v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+                word_button(mut v, "stop", "Cancel", .None, Look { w: 84.0, h: 32.0, kind: .Plain }, Msg.Cancel)
+            }
+        }
+    }
+}
+
+priv fn bar(s: RecorderState, mut v: ui.View<Msg>) {
+    let live = s.phase == .Recording || s.phase == .Paused
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 16.0, right: 12.0, top: 12.0, bottom: 8.0 } }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 4.0 }) { mut v =>
+            if s.ask is .Some(order) {
+                question(mut v, order)
+                return
+            }
+            let dot = v.style(ui.Style { corners: .Circle, ..paint_box(if s.phase == .Recording { ACCENT } else { FAINT }, 1.0) })
+            v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
+            v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+            let time = v.style(words(INK, 20.0, ui.FACE_TABULAR_MONO))
+            let shown = if s.phase == .Counting { "${s.count()}" } else { clock_text(s.elapsed_ms()) }
+            v.text_box("time", shown, .Fill, .Hug, time)
+            if s.phase == .Counting {
+                word_button(mut v, "cancel", "Cancel", .None, Look { w: 84.0, h: 32.0, kind: .Plain }, Msg.Cancel)
+                return
+            }
+            let paused = s.phase == .Paused
+            icon_button(mut v, "pause", if paused { "Resume" } else { "Pause" }, if paused { .Play } else { .Pause }, Look { enabled: live }, Msg.Pause)
+            icon_button(mut v, "restart", "Restart", .Restart, Look { enabled: live }, Msg.Ask { order: .Restart })
+            icon_button(mut v, "discard", "Discard", .Trash, Look { enabled: live }, Msg.Ask { order: .Discard })
+            v.spacer("gap2", .Fixed(4.0), .Fixed(1.0))
+            word_button(mut v, "stop", "Stop", .Some(.Stop), Look { w: 84.0, h: 32.0, kind: .Main, enabled: live }, Msg.Stop)
+        }
+        write(mut v, "hint", bar_hint(s, mut v), words(FAINT, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+/// The bar is too small for a tooltip, so the name of the button is in the line below.
+priv fn bar_hint(s: RecorderState, mut v: ui.View<Msg>) -> str {
+    let row = ui.key("all").child("root").child("bar").child("line")
+    if s.ask is .Some(order) { return if order == .Restart { "The recording starts again from zero." } else { "You cannot get it back." } }
+    if v.is_hovered(row.child("pause").child("hit")) { return if s.phase == .Paused { "Resume (Space)" } else { "Pause (Space)" } }
+    if v.is_hovered(row.child("restart").child("hit")) { return "Delete this and start again" }
+    if v.is_hovered(row.child("discard").child("hit")) { return "Delete the recording" }
+    if v.is_hovered(row.child("stop").child("hit")) { return "Stop and save (Enter)" }
+    match s.phase {
+        .Counting => if s.will_hide() { "This bar hides when the recording starts" } else { "The recording starts soon" }
+        .Paused => "Paused"
+        .Saving => "Saving"
+        .Recording => match s.source() {
+            .Area => "Recording an area"
+            .Window => "Recording a window"
+            .Screen => "Recording the screen"
+        }
+        _ => ""
+    }
+}
+
+priv fn question(mut v: ui.View<Msg>, order: Order) {
+    let restart = order == .Restart
+    v.text_box("ask", if restart { "Delete this and start again?" } else { "Delete the recording?" }, .Fill, .Hug, v.style(words(INK, 13.0, ui.FACE_SEMIBOLD)))
+    word_button(mut v, "keep", "Keep", .None, Look { w: 64.0, h: 32.0, kind: .Plain }, Msg.Keep)
+    v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+    word_button(mut v, "sure", if restart { "Restart" } else { "Delete" }, .None, Look { w: 76.0, h: 32.0, kind: .Main }, Msg.Sure)
+}

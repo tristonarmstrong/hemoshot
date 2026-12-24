@@ -1,0 +1,178 @@
+/// The tools of the editor and the look that each tool gives to a new mark.
+namespace editor
+
+@derive(Copy, Eq, Show) pub enum Tool { Select, Crop, Pen, Highlight, Line, Arrow, Rect, Ellipse, Text, Step, Pixelate, Blur, Focus }
+
+/// All tools, in the order of the tool rail.
+pub const TOOLS: [Tool; 13] = [.Select, .Crop, .Arrow, .Line, .Rect, .Ellipse, .Pen, .Highlight, .Text, .Step, .Pixelate, .Blur, .Focus]
+
+/// The kind of mark that the tool makes. Select and Crop make none.
+pub fn Tool.kind(t: Tool) -> Option<mark.Kind> {
+    match t {
+        .Select | .Crop => .None
+        .Pen => .Some(.Pen)
+        .Highlight => .Some(.Highlight)
+        .Line => .Some(.Line)
+        .Arrow => .Some(.Arrow)
+        .Rect => .Some(.Rect)
+        .Ellipse => .Some(.Ellipse)
+        .Text => .Some(.Text)
+        .Step => .Some(.Step)
+        .Pixelate => .Some(.Pixelate)
+        .Blur => .Some(.Blur)
+        .Focus => .Some(.Focus)
+    }
+}
+
+pub fn Tool.name(t: Tool) -> str {
+    match t {
+        .Select => "Select"
+        .Crop => "Crop"
+        .Pen => "Pen"
+        .Highlight => "Highlight"
+        .Line => "Line"
+        .Arrow => "Arrow"
+        .Rect => "Rectangle"
+        .Ellipse => "Ellipse"
+        .Text => "Text"
+        .Step => "Step number"
+        .Pixelate => "Pixelate"
+        .Blur => "Blur"
+        .Focus => "Focus"
+    }
+}
+
+/// The key that selects the tool, as a capital letter.
+pub fn Tool.letter(t: Tool) -> u32 {
+    match t {
+        .Select => 'V'
+        .Crop => 'X'
+        .Pen => 'P'
+        .Highlight => 'H'
+        .Line => 'L'
+        .Arrow => 'A'
+        .Rect => 'R'
+        .Ellipse => 'O'
+        .Text => 'T'
+        .Step => 'N'
+        .Pixelate => 'C'
+        .Blur => 'B'
+        .Focus => 'F'
+    }
+}
+
+/// What the user can do with the tool now, for the status bar.
+pub fn Tool.hint(t: Tool) -> str {
+    match t {
+        .Select => "Click a mark to select it. Drag to move it."
+        .Crop => "Drag the handles. Enter applies the crop."
+        .Pen => "Drag to draw."
+        .Highlight => "Drag over the text."
+        .Line | .Arrow => "Drag to draw. Shift snaps to 45 degrees."
+        .Rect | .Ellipse => "Drag to draw. Shift keeps the sides equal."
+        .Text => "Click to write. Click a text to change it."
+        .Step => "Click to put the next number."
+        .Pixelate | .Blur => "Drag over the part to hide."
+        .Focus => "Drag over the part to keep bright."
+    }
+}
+
+/// The values that a new mark gets, and that the properties bar shows.
+@derive(Copy, Eq) pub struct Look {
+    pub ink: mark.Ink = mark.Ink {}
+    pub width: f32 = 4.0
+    pub size: f32 = 28.0
+    pub filled: bool = false
+}
+
+/// A value that a slider changes.
+@derive(Copy, Eq, Show) pub enum Prop { Opacity, Width, Size, Pad, Radius, Shadow }
+
+/// The properties that a kind of mark uses.
+@derive(Copy, Eq) pub struct Uses { pub ink: bool = false, pub width: bool = false, pub size: bool = false, pub filled: bool = false }
+
+pub fn uses(k: mark.Kind) -> Uses {
+    match k {
+        .Arrow | .Line | .Pen | .Highlight => Uses { ink: true, width: true }
+        .Rect | .Ellipse => Uses { ink: true, width: true, filled: true }
+        .Text => Uses { ink: true, size: true, filled: true }
+        .Step => Uses { ink: true, size: true }
+        .Pixelate | .Blur => Uses { size: true }
+        .Focus => Uses {}
+    }
+}
+
+priv fn index(k: mark.Kind) -> u64 {
+    match k {
+        .Arrow => 0, .Line => 1, .Rect => 2, .Ellipse => 3, .Pen => 4, .Highlight => 5
+        .Text => 6, .Step => 7, .Pixelate => 8, .Blur => 9, .Focus => 10
+    }
+}
+
+/// The first look of each kind. `unit` is larger for a larger image, so that marks stay easy to see.
+priv fn first_looks(unit: f32) -> Vec<Look> {
+    let base = Look { width: (4.0 * unit).round(), size: (28.0 * unit).round() }
+    let out = [base; 11].to_vec()
+    // A thin arrow has a head that is too small to see.
+    out[index(.Arrow)].width = (6.0 * unit).round()
+    out[index(.Highlight)] = Look { ink: mark.Ink { r: 255, g: 214, b: 10 }, ..base }
+    out[index(.Pixelate)].size = (24.0 * unit).round()
+    out[index(.Blur)].size = (32.0 * unit).round()
+    out
+}
+
+/// The colors of the properties bar.
+pub const PALETTE: [u32; 8] = [0xff3b30, 0xff9500, 0xffd60a, 0x34c759, 0x0a84ff, 0xaf52de, 0xffffff, 0x1c1c1e]
+
+pub fn ink_of(rgb: u32, a: u8) -> mark.Ink {
+    mark.Ink { r: ((rgb >> 16) & 255).to_u8(), g: ((rgb >> 8) & 255).to_u8(), b: (rgb & 255).to_u8(), a }
+}
+
+pub fn rgb_of(i: mark.Ink) -> u32 { (i.r.to_u32() << 16) | (i.g.to_u32() << 8) | i.b.to_u32() }
+
+/// `FF3B30`
+pub fn hex(i: mark.Ink) -> str {
+    let digits = "0123456789ABCDEF"
+    let rgb = rgb_of(i)
+    let out: str = ""
+    for n in 0..6u32 {
+        let d = ((rgb >> (20 - n * 4)) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// Reads `#ff3b30`, `ff3b30` or `f30`.
+pub fn parse_hex(text: str) -> Option<u32> {
+    let out: u32 = 0
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        if c == '#' && n == 0 { continue }
+        let d = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        n += 1
+        if n > 6 { return .None }
+        out = out * 16 + d
+    }
+    if n == 6 { return .Some(out) }
+    if n != 3 { return .None }
+    .Some(((out >> 8) & 15) * 0x110000 + ((out >> 4) & 15) * 0x1100 + (out & 15) * 0x11)
+}
+
+/// One picture background of the backdrop panel.
+@derive(Copy, Eq) pub struct Wall { pub from: u32, pub to: u32 }
+
+pub const GRADIENTS: [Wall; 8] = [
+    Wall { from: 0xff9a3c, to: 0xff2d55 },
+    Wall { from: 0xff5f6d, to: 0x7b2ff7 },
+    Wall { from: 0x4facfe, to: 0x5b3cf5 },
+    Wall { from: 0x21d4a3, to: 0x1769ff },
+    Wall { from: 0xf6d365, to: 0xfd7e5f },
+    Wall { from: 0xa1c4fd, to: 0xc2e9fb },
+    Wall { from: 0x3a3f4b, to: 0x14161b },
+    Wall { from: 0xfbc2eb, to: 0xa18cd1 },
+]
+
+pub const SOLIDS: [u32; 8] = [0xffffff, 0xe8eaee, 0x8e8e93, 0x1c1c1e, 0xff3b30, 0xffb340, 0x30b46c, 0x2f6fed]

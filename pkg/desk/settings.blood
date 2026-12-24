@@ -1,0 +1,172 @@
+/// The user's settings, stored as JSON.
+namespace desk
+
+@derive(Copy, Eq, std.Json) pub enum ImageFormat { Png, Jpeg, Webp }
+@derive(Copy, Eq, std.Json) pub enum VideoFormat { Mp4, Webm }
+
+pub fn ImageFormat.extension(f: ImageFormat) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Webp => "webp"
+    }
+}
+
+pub fn VideoFormat.extension(f: VideoFormat) -> str {
+    match f {
+        .Mp4 => "mp4"
+        .Webm => "webm"
+    }
+}
+
+@derive(Eq, std.Json) pub struct Settings {
+    /// Empty means the XDG Pictures folder plus `bloodshot`.
+    pub save_dir: str = ""
+    /// Empty means the XDG Videos folder plus `bloodshot`.
+    pub record_dir: str = ""
+    pub format: ImageFormat = .Png
+    pub jpeg_quality: u32 = 90
+    pub name_template: str = "bloodshot-{date}-{time}"
+    pub delay_seconds: u32 = 0
+    pub after_copy: bool = true
+    pub after_save: bool = true
+    pub after_edit: bool = true
+    pub record_fps: u32 = 30
+    pub record_format: VideoFormat = .Mp4
+    pub record_mic: bool = false
+    pub record_system_audio: bool = false
+    pub ocr_language: str = "eng"
+    pub upload_url: str = ""
+    pub upload_token: str = ""
+    /// GTK accelerator names, as in `Hotkeys`.
+    pub hotkey_area: str = "<Control><Shift>4"
+    pub hotkey_screen: str = "<Control><Shift>3"
+    pub hotkey_record: str = "<Control><Shift>5"
+}
+
+/// The shortcuts that the settings ask for.
+pub fn Settings.hotkeys(s: Settings) -> Hotkeys {
+    Hotkeys { area: s.hotkey_area.clone(), screen: s.hotkey_screen.clone(), record: s.hotkey_record.clone() }
+}
+
+pub struct Loaded {
+    pub settings: Settings = Settings {}
+    /// Set when the file exists but cannot be used. The settings are then the defaults.
+    pub error: Option<str> = .None
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "settings.json")
+}
+
+priv fn clamp_values(mut s: Settings) {
+    s.jpeg_quality = std.num.clamp(s.jpeg_quality, 1, 100)
+    s.record_fps = std.num.clamp(s.record_fps, 1, 120)
+    s.delay_seconds = std.num.min(s.delay_seconds, 60)
+}
+
+priv fn read_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+        std.Malformed { .. } => fail .File { path: path.clone(), message: "not UTF-8 text" }
+    }
+    try {
+        std.json.decode<Settings>(text)?
+    } catch {
+        std.json.Bad { .. } => fail .File { path: path.clone(), message: "not a valid settings file" }
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+}
+
+/// Never fails. A missing file gives the defaults. A broken file gives the defaults and an error.
+pub fn load_settings(path: str) -> Loaded needs { std.sys.Fs } {
+    if !file_exists(path) { return Loaded {} }
+    try {
+        let s = read_settings(path)?
+        clamp_values(mut s)
+        Loaded { settings: move s }
+    } catch {
+        e => Loaded { error: .Some(e.message()) }
+    }
+}
+
+/// Writes through a temporary file in the same folder. The new file has mode 0600.
+/// Only the user can read the file, because the settings have a token.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } { replace_file(path, bytes, 0o600)? }
+
+/// Writes a small text file that only the user can read.
+pub fn save_private(path: str, text: str) needs { std.sys.Fs } fails { Error } { write_private(path, std.bytes.of_str(text).view_of())? }
+
+/// Replaces a file in one step.
+fn replace_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let file = std.sys.AtomicFile.create(path, mode)?
+        let written: bool = try {
+            file.write_all(bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !written {
+            file.abort()
+            fail .File { path: path.clone(), message: "cannot write" }
+        }
+        file.commit()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+        _ => ?
+    }
+}
+
+priv fn write_settings(path: str, s: Settings) needs { std.sys.Fs } fails { Error } {
+    let text = std.json.format_pretty(std.json.encode(s)) catch {
+        std.json.Bad { .. } => std.json.encode(s)
+    }
+    text.push("\n")
+    write_private(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Saves the settings. Fails and changes nothing if the present file is broken.
+pub fn save_settings(path: str, s: Settings) needs { std.sys.Fs } fails { Error } {
+    if file_exists(path) {
+        let _ = read_settings(path)?
+    }
+    write_settings(path, s)?
+}
+
+/// Saves over a broken file, after a copy to `NAME.bak`. Returns the backup path.
+pub fn replace_broken_settings(path: str, s: Settings) -> str needs { std.sys.Fs } fails { Error } {
+    let backup = next_free("$path.bak")
+    try {
+        std.sys.Fs.rename(path, backup)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+    }
+    write_settings(path, s)?
+    backup
+}
+
+priv fn next_free(path: str) -> str needs { std.sys.Fs } {
+    if !file_exists(path) { return path.clone() }
+    loop (i: u64 = 1) {
+        let candidate = "$path$i"
+        if !file_exists(candidate) { return candidate }
+        continue(i + 1)
+    }
+}
+
+/// The folder for saved images, as a full path.
+pub fn save_folder(s: Settings) -> str needs { std.sys.Env, std.sys.Fs } {
+    if s.save_dir != "" { return expand_home(s.save_dir, home_dir()) }
+    std.path.join(pictures_dir(), "bloodshot")
+}
+
+/// The folder for recordings, as a full path.
+pub fn record_folder(s: Settings) -> str needs { std.sys.Env, std.sys.Fs } {
+    if s.record_dir != "" { return expand_home(s.record_dir, home_dir()) }
+    std.path.join(videos_dir(), "bloodshot")
+}

@@ -1,0 +1,23 @@
+/// The core of bloodshot: the command line and all functions for pictures.
+/// It must not depend on `reel` or `recorder`. It asks the recorder part through `part`.
+Package {
+    name: "bloodshot"
+    version: "0.1.0"
+    entry: "bloodshot.main"
+    caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Tty, .Random]
+    deps: [
+        Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "image" }
+        Dep { name: "mark" }
+        Dep { name: "pick", caps: [.Env, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "paint", allow_ffi: true }
+        Dep { name: "editor", caps: [.Env, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "base", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process] }
+        Dep { name: "part", caps: [.Fs, .Process] }
+        Dep { name: "scroll", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process], allow_ffi: true }
+        Dep { name: "shelf", caps: [.Fs, .Env, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

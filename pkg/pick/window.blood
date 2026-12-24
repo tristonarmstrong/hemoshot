@@ -1,0 +1,414 @@
+/// The window: it feeds the model with input and draws it.
+namespace pick
+
+@derive(Copy) pub struct Options {
+    /// The release of the mouse confirms at once.
+    pub quick: bool = false
+    /// The action of Enter, of a double click, and of quick mode.
+    pub accept: Action = .Copy
+    /// Whether the bar has the Record button.
+    pub recorder: bool = true
+}
+
+@derive(Copy, Eq) pub enum Picked {
+    Cancelled
+    /// `rect` is in pixels of the image. It is always inside the image.
+    /// `desktop` is the place of the whole desktop in the units of the compositor. Its width is 0 when it is not known.
+    Area { action: Action, rect: mark.Rect, desktop: mark.Rect }
+}
+
+/// The desktop did not let us open a window.
+@derive(Copy) pub struct NoWindow {}
+
+/// What the window draws.
+pub struct Scene {
+    pub m: Model = Model {}
+    pub picture: ui.ImageId = ui.ImageId { raw: 0 }
+    pub visible: bool = false
+    /// The pixels around the pointer as 0xRRGGBB, or -1 outside the picture. Row by row.
+    pub near: Vec<i64> = []
+    pub pixel_x: i64 = 0
+    pub pixel_y: i64 = 0
+    pub desktop: mark.Rect = mark.Rect {}
+}
+
+/// How long to wait for the compositor, for the full screen size and for the name of the output.
+priv const PATIENCE_NS: u64 = 400_000_000
+/// The largest texture side that each GPU has.
+priv const TEXTURE_MAX: i64 = 8192
+
+/// Shows `img`, a picture of the whole desktop, full screen. The user selects an area of it.
+///
+/// It returns when the user confirms or cancels. Run it on the main thread.
+pub fn area(img: image.Image, o: Options) -> Picked needs { ui.WindowHost } fails { NoWindow } {
+    let r = ui.app.Runner.open<ui.app.Main, Event>()
+    defer r.close()
+    drive(mut r, img, o, false) { _r, _s => {} }?
+}
+
+/// The loop behind `area`. `watch` runs after each turn, so that a test can send events and save pictures.
+@inline
+pub fn drive(mut r: ui.app.Runner<ui.app.Main, Event>, img: image.Image, o: Options, headless: bool, watch: |mut ui.app.Runner<ui.app.Main, Event>, Scene| -> ()) -> Picked needs { ui.WindowHost } fails { NoWindow } {
+    if img.w == 0 || img.h == 0 { fail NoWindow {} }
+    let s = Scene { m: Model { quick: o.quick, accept: o.accept, recorder: o.recorder } }
+    let begin = ui.WindowHost.now_ns()
+    let asked = headless
+    let settled = false
+    r.set_idle_wait_ms(2)
+    while r.next(mut s,
+        { s, mut sh => sh.window_with(ui.app.MAIN, "Bloodshot", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 720.0 }, visible: s.visible || headless }
+            capacity: 512
+        }) },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move e, mut c => {
+            s.m.step(e)
+            look(mut s, img)
+            if !(s.m.result is .Open) { c.quit() }
+        } }) {
+        if r.has_open_error(ui.app.MAIN) { fail NoWindow {} }
+        let handle = r.window_handle(ui.app.MAIN)
+        if !asked {
+            // The window is hidden now. It goes full screen before it shows, so no small window flashes.
+            let _ = ui.WindowHost.toggle_fullscreen(handle)
+            asked = true
+            continue
+        }
+        let info = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
+        let win = Size { w: info.w, h: info.h }
+        let late = ui.WindowHost.now_ns() - begin > PATIENCE_NS
+        let place = find_screens(handle, win)
+        if !settled && !headless && !late {
+            if !place.covered { continue }
+            if !s.visible {
+                s.visible = true
+                r.invalidate_all()
+                // With one output, or one of this size, the first frame already has the picture.
+                if !place.known { continue }
+            } else if !place.known { continue }
+        }
+        if !settled {
+            settled = true
+            s.visible = true
+            r.set_idle_wait_ms(2000)
+        }
+        s.desktop = around(place.screens)
+        let map = map_for(place.screens, win.w, win.h, img.w.to_i64(), img.h.to_i64())
+        if win != s.m.win || map != s.m.map || s.picture.raw == 0 {
+            let changed = map.src != s.m.map.src || s.picture.raw == 0
+            s.m.remap(map, win)
+            look(mut s, img)
+            if changed { s.picture = upload(mut r, img, map.src, s.picture) }
+            r.invalidate_all()
+        }
+        watch(mut r, s)
+    }
+    match s.m.result {
+        .Taken { action, area: a } => .Area { action, rect: a.rect(), desktop: s.desktop }
+        _ => .Cancelled
+    }
+}
+
+/// The smallest rectangle with all outputs. The screenshot shows this rectangle.
+fn around(screens: Vec<mark.Rect>) -> mark.Rect {
+    if screens.len() == 0 { return mark.Rect {} }
+    let (x0, y0, x1, y1) = (screens[0].x, screens[0].y, screens[0].x + screens[0].w, screens[0].y + screens[0].h)
+    for r in screens {
+        x0 = std.f32.min(x0, r.x)
+        y0 = std.f32.min(y0, r.y)
+        x1 = std.f32.max(x1, r.x + r.w)
+        y1 = std.f32.max(y1, r.y + r.h)
+    }
+    mark.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+priv struct Place {
+    /// The output of the window is the first one.
+    screens: Vec<mark.Rect>
+    /// The window has the size of an output.
+    covered: bool
+    /// We know which output has the window.
+    known: bool
+}
+
+priv fn find_screens(handle: u64, win: Size) -> Place needs { ui.WindowHost } {
+    let slots: [ui.DisplayMetrics; 8] = [ui.DisplayMetrics.zero(); 8]
+    let n = std.num.min(ui.WindowHost.window_display(handle, mut slots), 8)
+    let screens: Vec<mark.Rect> = []
+    let fits: Vec<u64> = []
+    for i in 0..n {
+        let f = slots[i].frame_rect()
+        screens.push(mark.Rect { x: f.x, y: f.y, w: f.w, h: f.h })
+        if (f.w - win.w).abs() <= 1.0 && (f.h - win.h).abs() <= 1.0 { fits.push(i) }
+    }
+    let told = n > 0 && (slots[0].flags & ui.DISPLAY_HOLDS_WINDOW) != 0
+    if !told && fits.len() == 1 {
+        let own = screens[fits[0]]
+        screens[fits[0]] = screens[0]
+        screens[0] = own
+    }
+    Place { screens: move screens, covered: fits.len() > 0, known: told || fits.len() == 1 }
+}
+
+/// Sends the part `src` of the image to the GPU. A part that is too large loses rows and columns.
+priv fn upload(mut r: ui.app.Runner<ui.app.Main, Event>, img: image.Image, src: Area, old: ui.ImageId) -> ui.ImageId needs { ui.WindowHost } {
+    let id = old
+    let step = (std.num.max(src.w, src.h) + TEXTURE_MAX - 1) / TEXTURE_MAX
+    if step == 1 && src.w == img.w.to_i64() && src.h == img.h.to_i64() {
+        r.with_window(ui.app.MAIN) { mut win => id = send(mut win, old, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64()) }
+        return id
+    }
+    let part = cut(img, src, step)
+    r.with_window(ui.app.MAIN) { mut win => id = send(mut win, old, part.pixels.view_of(), part.w.to_u64(), part.h.to_u64()) }
+    id
+}
+
+priv fn send(mut win: ui.Window, old: ui.ImageId, px: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if old.raw == 0 { win.upload_image(px, w, h) } else { win.replace_image(old, px, w, h) }
+}
+
+/// Copies a part of the image, each `step`th pixel of it.
+fn cut(img: image.Image, src: Area, step: i64) -> image.Image {
+    let w = src.w / step
+    let h = src.h / step
+    let px = std.bytes.Bytes.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        let row = ((src.y + y * step) * img.w.to_i64() + src.x) * 4
+        if step == 1 {
+            px.push_bytes(img.pixels.view_of()[row.to_u64()..(row + w * 4).to_u64()])
+        } else {
+            for x in 0..w {
+                let i = (row + x * step * 4).to_u64()
+                px.push_bytes(img.pixels.view_of()[i..i + 4])
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+/// Reads the pixels for the magnifier.
+priv fn look(mut s: Scene, img: image.Image) {
+    if s.m.lens() is .None { return }
+    let .Some(p) = s.m.pointer else { return }
+    let (px, py) = s.m.map.pixel(p)
+    s.pixel_x = px
+    s.pixel_y = py
+    s.near.clear()
+    let half = CELLS / 2
+    for y in (py - half)..(py + half + 1) {
+        for x in (px - half)..(px + half + 1) { s.near.push(color_at(img, s.m.map.src, x, y)) }
+    }
+}
+
+priv fn color_at(img: image.Image, src: Area, x: i64, y: i64) -> i64 {
+    if x < src.x || y < src.y || x >= src.right() || y >= src.bottom() { return -1 }
+    let i = ((y * img.w.to_i64() + x) * 4).to_u64()
+    img.pixels[i].to_i64() * 65536 + img.pixels[i + 1].to_i64() * 256 + img.pixels[i + 2].to_i64()
+}
+
+/// `#RRGGBB`, or a dash outside the picture.
+fn hex(rgb: i64) -> str {
+    if rgb < 0 { return "-" }
+    let digits = "0123456789ABCDEF"
+    let out: str = "#"
+    for i in 0..6i64 {
+        let d = ((rgb >> (20 - i * 4)) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+priv const ACCENT: u32 = 0xff3b30
+priv const PANEL: u32 = 0x18181c
+priv const INK: u32 = 0xf2f2f4
+priv const FAINT: u32 = 0x9a9aa4
+
+priv fn fill(rgb: u32, a: f32) -> ui.Style { ui.Style { bg: .Some(ui.Color.from_rgb(rgb, a)) } }
+
+priv fn panel_style(radius: f32) -> ui.Style {
+    ui.Style {
+        radius
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0xffffff, 0.14))
+        shadow_blur: 18.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.35
+        ..fill(PANEL, 1.0)
+    }
+}
+
+priv fn words(rgb: u32, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)), font: ui.Font { size_pt, face, explicit_face: true } }
+}
+
+/// A box at a fixed place of the window.
+priv fn put(mut v: ui.View<Event>, key: str, r: mark.Rect, style: ui.Style) { panel(mut v, key, r, style) { _v => {} } }
+
+/// A box at a fixed place, with things in its center.
+priv fn panel(mut v: ui.View<Event>, key: str, r: mark.Rect, style: ui.Style, body: |mut ui.View<Event>| -> ()) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let look = v.style(style)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(r.w), h: .Fixed(r.h), align: .Center, justify: .Center, gap: 6.0, style: look }) { mut v => body(mut v) }
+    }
+}
+
+priv fn draw(s: Scene, mut v: ui.View<Event>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, ..fill(0x0c0c0e, 1.0) }) }) { mut v =>
+        if s.picture.raw != 0 { layers(s, s.m, mut v) }
+    }
+    v.on_input() { move e =>
+        let at = mark.Pt { x: e.x, y: e.y }
+        match e.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(Event.Down { at, clicks })
+                .Right => .Send(Event.Clear { at })
+                _ => .Take
+            }
+            .Up { button } => if button is .Left { .Send(Event.Up { at }) } else { .Take }
+            .Move => .Send(Event.Move { at })
+            .Leave => .Send(Event.Leave)
+            .Cancel => .Send(Event.Drop)
+            _ => .Pass
+        }
+    }
+    keys(mut v)
+}
+
+priv fn keys(mut v: ui.View<Event>) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, Event.Escape)
+    v.key(.Enter, none, Event.Accept)
+    for (mods, d) in [(none, 1i64), (ui.Mods { shift: true }, 10)] {
+        v.key(.Left, mods, Event.Nudge { dx: -d, dy: 0 })
+        v.key(.Right, mods, Event.Nudge { dx: d, dy: 0 })
+        v.key(.Up, mods, Event.Nudge { dx: 0, dy: -d })
+        v.key(.Down, mods, Event.Nudge { dx: 0, dy: d })
+    }
+    // Caps Lock or Shift gives the capital letter.
+    for (low, action) in [(99u32, Action.Copy), (115, .Save), (101, .Edit), (116, .Text), (114, .Record), (108, .Scroll)] {
+        v.key(.Char { ch: low }, none, Event.Do { action })
+        v.key(.Char { ch: low - 32 }, none, Event.Do { action })
+        v.key(.Char { ch: low - 32 }, ui.Mods { shift: true }, Event.Do { action })
+    }
+    v.key(.Char { ch: 99 }, ui.Mods { cmd: true }, Event.Do { action: .Copy })
+}
+
+priv fn layers(s: Scene, m: Model, mut v: ui.View<Event>) {
+    let at = m.map.at
+    v.stack("picture", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+        v.image("img", ui.Size { w: at.w, h: at.h }, s.picture)
+    }
+    let dim = fill(0x000000, 0.6)
+    let win = m.win
+    match m.area {
+        .None => put(mut v, "dim", mark.Rect { w: win.w, h: win.h }, dim)
+        .Some(a) => {
+            let r = m.map.spot(a)
+            put(mut v, "dim-n", mark.Rect { w: win.w, h: r.y }, dim)
+            put(mut v, "dim-s", mark.Rect { y: r.y + r.h, w: win.w, h: win.h - r.y - r.h }, dim)
+            put(mut v, "dim-w", mark.Rect { y: r.y, w: r.x, h: r.h }, dim)
+            put(mut v, "dim-e", mark.Rect { x: r.x + r.w, y: r.y, w: win.w - r.x - r.w, h: r.h }, dim)
+            frame(mut v, r, win, m.phase)
+        }
+    }
+    if m.area is .None && m.pointer is .Some(p) {
+        let line = fill(0xffffff, 0.55)
+        put(mut v, "guide-x", mark.Rect { x: p.x.floor(), y: 0.0, w: 1.0, h: win.h }, line)
+        put(mut v, "guide-y", mark.Rect { x: 0.0, y: p.y.floor(), w: win.w, h: 1.0 }, line)
+    }
+    if m.lens() is .Some(r) { lens(mut v, r, s) }
+    if m.area is .Some(a) && m.label() is .Some(r) {
+        let text = v.style(words(INK, 12.5, ui.FACE_TABULAR_MONO))
+        panel(mut v, "label", r, panel_style(7.0)) { mut v => v.text("size", "${a.w} x ${a.h}", text) }
+    }
+    if m.bar() is .Some(r) { bar(mut v, r, m) }
+}
+
+/// The red outline and the grips. The outline is outside the selection, so it hides no pixel of it.
+priv fn frame(mut v: ui.View<Event>, r: mark.Rect, win: Size, phase: Phase) {
+    let x0 = std.num.max(r.x - 1.5, 0.0)
+    let y0 = std.num.max(r.y - 1.5, 0.0)
+    let x1 = std.num.min(r.x + r.w + 1.5, win.w)
+    let y1 = std.num.min(r.y + r.h + 1.5, win.h)
+    let red = fill(ACCENT, 1.0)
+    put(mut v, "edge-n", mark.Rect { x: x0, y: y0, w: x1 - x0, h: 1.5 }, red)
+    put(mut v, "edge-s", mark.Rect { x: x0, y: y1 - 1.5, w: x1 - x0, h: 1.5 }, red)
+    put(mut v, "edge-w", mark.Rect { x: x0, y: y0, w: 1.5, h: y1 - y0 }, red)
+    put(mut v, "edge-e", mark.Rect { x: x1 - 1.5, y: y0, w: 1.5, h: y1 - y0 }, red)
+    if phase is .Drag { .. } | .Press { .. } { return }
+    let d: f32 = 10.0
+    let dot = ui.Style { radius: d / 2.0, border_w: 2.0, border: .Some(ui.Color.from_rgb(ACCENT, 1.0)), ..fill(0xffffff, 1.0) }
+    for g in GRIPS {
+        let (sx, sy) = g.sides()
+        // The middle grips need room between the corners.
+        if (sx == 0 && r.w < 40.0) || (sy == 0 && r.h < 40.0) { continue }
+        // The grips of a tiny selection go outside, so that they do not hide it.
+        let out: f32 = if r.w < 24.0 || r.h < 24.0 { 7.0 } else { 0.0 }
+        let c = g.center(mark.Rect { x: r.x - out, y: r.y - out, w: r.w + out * 2.0, h: r.h + out * 2.0 })
+        if out > 0.0 && (c.x < d / 2.0 || c.y < d / 2.0 || c.x > win.w - d / 2.0 || c.y > win.h - d / 2.0) { continue }
+        put(mut v, "grip-${sx + 1}-${sy + 1}", mark.Rect {
+            x: std.num.clamp(c.x - d / 2.0, 0.0, win.w - d)
+            y: std.num.clamp(c.y - d / 2.0, 0.0, win.h - d)
+            w: d
+            h: d
+        }, dot)
+    }
+}
+
+priv fn lens(mut v: ui.View<Event>, r: mark.Rect, s: Scene) {
+    put(mut v, "lens", r, panel_style(9.0))
+    if s.near.len() < (CELLS * CELLS).to_u64() { return }
+    let grid = mark.Rect { x: r.x + 1.0, y: r.y + 1.0, w: CELL * CELLS.to_f32(), h: CELL * CELLS.to_f32() }
+    v.stack("cells", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: grid.x, top: grid.y } }) { mut v =>
+        let round = v.style(ui.Style { radii: .Some(ui.CornerRadii { tl: 8.0, tr: 8.0, br: 0.0, bl: 0.0 }), clip_children: true })
+        v.col("rows", ui.Box { w: .Fixed(grid.w), h: .Fixed(grid.h), style: round }) { mut v =>
+            for y in 0..CELLS {
+                v.row("r$y", ui.Box { w: .Fixed(grid.w), h: .Fixed(CELL) }) { mut v =>
+                    for x in 0..CELLS {
+                        let rgb = s.near[(y * CELLS + x).to_u64()]
+                        let tone = v.style(if rgb < 0 { fill(0x0c0c0e, 1.0) } else { fill(rgb.to_u32(), 1.0) })
+                        v.rect("c$x", ui.Box { w: .Fixed(CELL), h: .Fixed(CELL), style: tone })
+                    }
+                }
+            }
+        }
+    }
+    let mid = CELL * (CELLS / 2).to_f32()
+    // White inside black stays visible on each color.
+    let ring = ui.Style { border_w: 1.0, border: .Some(ui.Color.from_rgb(0x000000, 0.8)) }
+    put(mut v, "ring-out", mark.Rect { x: grid.x + mid - 2.0, y: grid.y + mid - 2.0, w: CELL + 4.0, h: CELL + 4.0 }, ring)
+    put(mut v, "ring-in", mark.Rect { x: grid.x + mid - 1.0, y: grid.y + mid - 1.0, w: CELL + 2.0, h: CELL + 2.0 }, ui.Style { border: .Some(ui.Color.from_rgb(0xffffff, 1.0)), ..ring })
+    let rgb = s.near[(CELLS * CELLS / 2).to_u64()]
+    let strong = v.style(words(INK, 12.5, ui.FACE_TABULAR_MONO))
+    let faint = v.style(words(FAINT, 11.0, ui.FACE_TABULAR_MONO))
+    let chip = v.style(ui.Style { radius: 3.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffff, 0.25)), ..fill(std.num.max(rgb, 0).to_u32(), 1.0) })
+    panel(mut v, "lens-hex", mark.Rect { x: r.x, y: grid.y + grid.h + 5.0, w: r.w, h: 20.0 }, ui.Style {}) { mut v =>
+        v.rect("chip", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: chip })
+        v.text("hex", hex(rgb), strong)
+    }
+    panel(mut v, "lens-at", mark.Rect { x: r.x, y: grid.y + grid.h + 25.0, w: r.w, h: 18.0 }, ui.Style {}) { mut v =>
+        v.text("at", "${s.pixel_x}, ${s.pixel_y}", faint)
+    }
+}
+
+priv fn bar(mut v: ui.View<Event>, r: mark.Rect, m: Model) {
+    put(mut v, "bar", r, panel_style(11.0))
+    let pressed = m.phase is .Bar { .. }
+    for i in 0..buttons(m.recorder) {
+        let b = button(i, m.recorder)
+        let main = b.action == .Some(m.accept)
+        let hot = m.hot == .Some(i)
+        let ground = if main { fill(if hot && pressed { 0xd92f25 } else if hot { 0xff5147 } else { ACCENT }, 1.0) }
+            else { fill(0xffffff, if hot && pressed { 0.2 } else if hot { 0.12 } else { 0.0 }) }
+        let name = v.style(words(INK, 13.0, ui.FACE_MEDIUM))
+        let hint = v.style(words(if main { 0xffd5d2 } else { FAINT }, 10.5, ui.FACE_REGULAR))
+        let place = button_rect(r, i, m.recorder)
+        panel(mut v, "button-$i", mark.Rect { x: place.x + 1.0, w: place.w - 2.0, ..place }, ui.Style { radius: 7.0, ..ground }) { mut v =>
+            v.text("name", b.name, name)
+            v.text("hint", b.hint, hint)
+        }
+    }
+    let last = button_rect(r, buttons(m.recorder) - 1, m.recorder)
+    put(mut v, "split", mark.Rect { x: last.x - 1.0, y: last.y + 6.0, w: 1.0, h: last.h - 12.0 }, fill(0xffffff, 0.14))
+}

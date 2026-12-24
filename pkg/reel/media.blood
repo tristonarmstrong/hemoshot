@@ -1,0 +1,303 @@
+/// The workers of the video editor. Each one runs on its own thread, so that the window never waits
+/// for `ffmpeg`: one makes single frames, one plays, and one exports.
+namespace reel
+
+/// A job for the worker that makes single frames.
+enum Ask {
+    Open { path: str, turn: u64 }
+    /// One frame in a size. Only the newest request counts.
+    Still { frame: u64, w: u32, h: u32 }
+    /// The small pictures of the timeline.
+    Strip { count: u32, w: u32, h: u32, turn: u64 }
+}
+
+/// Plays from `from` up to `end` in a size, until the next order.
+struct Play {
+    pub turn: u64
+    pub clip: Clip
+    pub from: u64
+    pub end: u64
+    pub speed: f64
+    pub sound: bool
+    pub w: u32
+    pub h: u32
+}
+
+enum Reel { Play(Play), Stop }
+
+struct ExportJob {
+    pub clip: Clip
+    pub edit: desk.Edit
+    pub folder: str
+    pub stem: str
+}
+
+/// What the workers tell the window.
+enum Media {
+    Opened { clip: Clip, turn: u64 }
+    Broken { path: str, why: str, turn: u64 }
+    Still { frame: u64, picture: image.Image }
+    Thumb { at: u32, turn: u64, picture: image.Image }
+    StripDone { turn: u64 }
+    Played { turn: u64, frame: u64, picture: image.Image }
+    PlayEnd { turn: u64, why: str }
+    Progress { permille: u32 }
+    Exported { path: str }
+    ExportStopped
+    ExportFailed { why: str }
+}
+
+/// The channel has no limit, so this fails only after the window is gone.
+priv fn report(news: std.sync.Channel<Media>, move n: Media) {
+    let _ = news.try_send(move n)
+}
+
+/// The words for an error of a program. The user does not need the whole output of ffmpeg.
+priv fn first_line(e: desk.Error) -> str {
+    match e {
+        .Missing { .. } => e.message()
+        _ => short_reason(e.message())
+    }
+}
+
+// ---- Single frames
+
+@derive(Copy) struct Strip { count: u32, w: u32, h: u32, turn: u64, next: u32 = 0 }
+
+fn serve_stills(asks: std.sync.Channel<Ask>, news: std.sync.Channel<Media>) needs { std.sys.Fs, std.sys.Process } {
+    let clip = Clip {}
+    let strip: Option<Strip> = .None
+    loop {
+        // The newest request for a frame goes first. The small pictures use the free time.
+        let still: Option<(u64, u32, u32)> = .None
+        let open: Option<(str, u64)> = .None
+        loop {
+            let wait: u64 = if strip is .None && still is .None && open is .None { 3_600_000_000_000 } else { 0 }
+            let got = asks.recv_timeout(wait)
+            match move got {
+                .Ok(.Open { path, turn }) => {
+                    open = .Some((path.clone(), turn))
+                    still = .None
+                    strip = .None
+                }
+                .Ok(.Still { frame, w, h }) => still = .Some((frame, w, h))
+                .Ok(.Strip { count, w, h, turn }) => strip = .Some(Strip { count, w, h, turn })
+                .Err(.Closed) => return
+                .Err(.Timeout) => if wait == 0 { break }
+            }
+        }
+        if open is .Some((path, turn)) {
+            let got = try open_clip(path)
+            match got {
+                .Ok(c) => {
+                    clip = c.clone()
+                    report(news, .Opened { clip: c.clone(), turn })
+                }
+                .Err(e) => report(news, .Broken { path: path.clone(), why: first_line(e), turn })
+            }
+        } else if still is .Some((frame, w, h)) {
+            if frame_near(clip, frame, w, h) is .Some(picture) { report(news, .Still { frame, picture }) }
+        } else if strip is .Some(s) {
+            if s.next >= s.count {
+                report(news, .StripDone { turn: s.turn })
+                strip = .None
+            } else {
+                // The middle of the cell.
+                let at = clip.frames() * (2 * s.next.to_u64() + 1) / (2 * s.count.to_u64())
+                if frame_near(clip, at, s.w, s.h) is .Some(picture) { report(news, .Thumb { at: s.next, turn: s.turn, picture }) }
+                strip = .Some(Strip { next: s.next + 1, ..s })
+            }
+        }
+    }
+}
+
+priv fn open_clip(path: str) -> Clip needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { fail desk.Error.Invalid { message: "The file does not exist." } }
+    let info = desk.probe_video(path) catch {
+        desk.Error.Missing { program } => fail desk.Error.Missing { program: program.clone() }
+        _ => fail desk.Error.Invalid { message: "ffmpeg cannot read this file as a video." }
+    }
+    if info.width == 0 || info.height == 0 || info.duration_ms == 0 { fail desk.Error.Invalid { message: "The file has no video." } }
+    let c = Clip.of(path, info)
+    // A cut file can have a good head and no pictures.
+    let (w, h) = (64u32, 36u32)
+    if frame_near(c, 0, w, h) is .None { fail desk.Error.Invalid { message: "The file has no picture that ffmpeg can read." } }
+    c
+}
+
+/// A frame. The sound of a file can be longer than its pictures, so near the end an earlier frame can take its place.
+priv fn frame_near(c: Clip, frame: u64, w: u32, h: u32) -> Option<image.Image> needs { std.sys.Process } {
+    let at = c.seek_ms(frame)
+    for back in [0u64, 60, 400, 1500] {
+        if back > 0 && at == 0 { return .None }
+        let got = try desk.frame_rgba(c.path, if back > at { 0 } else { at - back }, w, h)
+        if got is .Ok(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// ---- Playback
+
+/// The most pictures in one second. More than this only makes the computer warm.
+priv const MOST_FPS: f64 = 30.0
+priv const NS: f64 = 1_000_000_000.0
+
+/// A number with three decimals.
+priv fn thousandths(x: f64) -> str {
+    let n = (x * 1000.0 + 0.5).to_u64()
+    let f = "${n % 1000}"
+    while f.len() < 3 { f = "0$f" }
+    "${n / 1000}.$f"
+}
+
+/// The pictures in one second of playback.
+fn play_fps(c: Clip, speed: f64) -> f64 {
+    let f = c.fps * speed
+    if f > MOST_FPS { MOST_FPS } else if f < 1.0 { 1.0 } else { f }
+}
+
+fn play_argv(p: Play) -> Vec<str> {
+    let seconds = p.clip.ms_of(p.end - p.from).to_f64() / 1000.0
+    ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", thousandths(p.clip.seek_ms(p.from).to_f64() / 1000.0), "-t", thousandths(seconds)
+        , "-i", "file:${p.clip.path}", "-an", "-vf", "setpts=PTS/${thousandths(p.speed)},fps=${thousandths(play_fps(p.clip, p.speed))},scale=${p.w}:${p.h}"
+        , "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]
+}
+
+/// `ffplay` plays the sound. It has no window and stops by itself.
+fn sound_argv(p: Play) -> Vec<str> {
+    let seconds = p.clip.ms_of(p.end - p.from).to_f64() / 1000.0
+    // One `atempo` filter takes 0.5 or more.
+    let tempo = if p.speed < 0.5 { "atempo=0.500,atempo=${thousandths(p.speed * 2.0)}" } else { "atempo=${thousandths(p.speed)}" }
+    ["ffplay", "-hide_banner", "-nostats", "-v", "quiet", "-nodisp", "-autoexit", "-vn", "-ss", thousandths(p.clip.seek_ms(p.from).to_f64() / 1000.0)
+        , "-t", thousandths(seconds), "-af", tempo, "-i", "file:${p.clip.path}"]
+}
+
+priv fn start_child(argv: Vec<str>, move out: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = std.sys.StdinMode.Null
+    o.stdout = move out
+    o.stderr = std.sys.Stream.Null
+    std.sys.spawn_io(cmd, o)?
+}
+
+fn serve_player(orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) needs { std.sys.Process, std.sys.Clock } {
+    let next: Option<Reel> = .None
+    loop {
+        if next is .None {
+            let got = try orders.recv()
+            match move got {
+                .Ok(o) => next = .Some(move o)
+                .Err(_) => return
+            }
+        }
+        let now = std.mem.take(mut next)
+        if now is .Some(.Play(p)) { next = play(p, orders, news) }
+    }
+}
+
+/// Plays one part. It gives the order that ended it.
+priv fn play(p: Play, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { std.sys.Process, std.sys.Clock } {
+    let started = try start_child(play_argv(p), std.sys.Stream.Capture)
+    let video = match move started {
+        .Ok(c) => c
+        .Err(_) => {
+            report(news, .PlayEnd { turn: p.turn, why: "ffmpeg does not start" })
+            return .None
+        }
+    }
+    let begin = std.sys.Clock.now()
+    let end = with_sound(mut video, p, begin, orders, news)
+    video.abort()
+    if end is .None { report(news, .PlayEnd { turn: p.turn, why: "" }) }
+    end
+}
+
+priv fn with_sound(mut video: std.sys.IoChild, p: Play, begin: u64, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { std.sys.Process, std.sys.Clock } {
+    if p.sound {
+        let sound = try start_child(sound_argv(p), std.sys.Stream.Null)
+        if move sound is .Ok(s) {
+            let end = show_frames(mut video, p, begin, orders, news)
+            s.abort()
+            return end
+        }
+    }
+    // Without ffplay, the video plays without sound.
+    show_frames(mut video, p, begin, orders, news)
+}
+
+/// The time that ffplay needs to start. The first picture waits for it.
+priv const SOUND_NS: u64 = 180_000_000
+
+priv fn show_frames(mut video: std.sys.IoChild, p: Play, begin: u64, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { std.sys.Clock } {
+    let size = p.w.to_u64() * p.h.to_u64() * 4
+    let fps = play_fps(p.clip, p.speed)
+    let data = std.bytes.Bytes.with_capacity(size * 2)
+    let zero: u64 = 0
+    loop (i: u64 = 0) {
+        while data.len() < size {
+            let n = video.read_stdout_some(mut data) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { return .None }
+        }
+        let now = std.sys.Clock.now()
+        if i == 0 { zero = if p.sound { std.num.max(now, begin + SOUND_NS) } else { now } }
+        let due = zero + (i.to_f64() / fps * NS).to_u64()
+        // Wait for the time of this picture, or for the next order.
+        let got = orders.recv_timeout(if due > now { due - now } else { 0 })
+        match move got {
+            .Ok(o) => return .Some(o.clone())
+            .Err(.Closed) => return .Some(.Stop)
+            .Err(.Timeout) => {}
+        }
+        // A late picture goes away, but some of them must show on a slow computer.
+        let late = now > due + (2.0 / fps * NS).to_u64()
+        if news.len() < 4 && (!late || i % 8 == 0) {
+            let frame = std.num.min(p.from + (i.to_f64() / fps * p.speed * p.clip.fps + 0.5).to_u64(), p.end - 1)
+            let pixels = std.bytes.Bytes.with_capacity(size)
+            pixels.push_bytes(data.view_of()[0..size])
+            report(news, .Played { turn: p.turn, frame, picture: image.Image { w: p.w, h: p.h, pixels: std.bytes.Bytes.into_vec(move pixels) } })
+        }
+        let rest = std.bytes.Bytes.with_capacity(size * 2)
+        rest.push_bytes(data.view_of()[size..])
+        data = move rest
+        continue(i + 1)
+    }
+}
+
+// ---- Export
+
+/// `halt` gets one item to stop the present export.
+fn serve_export(jobs: std.sync.Channel<ExportJob>, halt: std.sync.Channel<bool>, news: std.sync.Channel<Media>) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let got = try jobs.recv()
+        let job = match move got {
+            .Ok(j) => j
+            .Err(_) => return
+        }
+        let end = try export_one(job, halt, news)
+        report(news, match end {
+            .Ok("") => .ExportStopped
+            .Ok(path) => .Exported { path: path.clone() }
+            .Err(e) => .ExportFailed { why: first_line(e) }
+        })
+    }
+}
+
+/// The new file, or an empty path if the user stopped it.
+priv fn export_one(j: ExportJob, halt: std.sync.Channel<bool>, news: std.sync.Channel<Media>) -> str needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    desk.make_folder(j.folder)?
+    let output = desk.free_path(j.folder, j.stem, j.edit.format.extension())
+    let argv = desk.export_argv(j.clip.path, output, j.edit, j.clip.sound, desk.detect_encoders()?)?
+    let last: u32 = 0
+    let done = desk.run_export(argv, output, desk.output_ms(j.edit, j.clip.duration_ms)) { permille =>
+        if permille != last {
+            last = permille
+            report(news, .Progress { permille })
+        }
+        // A closed channel means that the window is gone.
+        let word = halt.try_recv()
+        word is .Err(.Empty)
+    }?
+    if done { output } else { "" }
+}

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Copy the sources of one part to build/PART, with a workspace that has only these sources.
+# So an error in one part cannot stop the build of the other part. usage: tools/stage core|recorder
+set -eu
+cd "$(dirname "$0")/.."
+shared="pkg/abi pkg/ui pkg/ui/app pkg/ui/authority pkg/ui/doc pkg/ui/handoff pkg/ui/render_plan pkg/ui/tokens pkg/verify pkg/image pkg/desk pkg/bus pkg/base pkg/part pkg/editor/testlib"
+case "${1:-}" in
+    core) own="app pkg/mark pkg/paint pkg/pick pkg/editor pkg/scroll pkg/scroll/stitch pkg/shelf" ;;
+    recorder) own="recorder pkg/reel" ;;
+    *) echo "usage: tools/stage core|recorder" >&2; exit 2 ;;
+esac
+to=build/$1
+mkdir -p "$to"
+# The Blood store in .blood stays, so a later build is fast.
+rm -rf "$to/app" "$to/recorder" "$to/pkg"
+members=
+for m in $own $shared; do
+    members="$members\"$m\", "
+    [ -d "$to/$m" ] && continue   # A parent folder already brought it.
+    mkdir -p "$to/$(dirname "$m")"
+    cp -Rp "$m" "$to/$m"
+done
+echo "Workspace { members: [${members%, }] }" > "$to/workspace.blood"

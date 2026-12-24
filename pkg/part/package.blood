@@ -1,0 +1,6 @@
+/// The adapter between the core of bloodshot and its recorder part. See `docs/architecture.md`.
+Package {
+    name: "part"
+    caps: [.Fs, .Process]
+    test_caps: [.Net, .Env, .Clock, .Stdio, .Tty, .Random]
+}

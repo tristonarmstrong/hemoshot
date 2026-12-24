@@ -1,0 +1,200 @@
+/// The window: it connects the state to the toolkit and keeps the picture on the GPU up to date.
+///
+/// ```
+/// let ed = editor.Editor.open(editor.State.new(move picture, "Screenshot"))
+/// defer ed.close()
+/// while ed.next() {
+///     while ed.s.take_job() is .Some(job) { ed.s.done(do_it(mut ed.s, job)) }
+/// }
+/// ```
+namespace editor
+
+pub struct Editor {
+    pub s: State
+    pub r: ui.app.Runner<ui.app.Main, Msg>
+    priv base: Option<paint.Base> = .None
+    priv plan: Option<Plan> = .None
+    /// The time of the last picture, in nanoseconds: render, then upload.
+    pub render_ns: u64 = 0
+    pub upload_ns: u64 = 0
+}
+
+priv const FIRST_W: f32 = 1200.0
+priv const FIRST_H: f32 = 800.0
+priv const MIN_W: f32 = 900.0
+priv const MIN_H: f32 = 600.0
+priv const TOAST_NS: u64 = 2_600_000_000
+priv const TOAST_BAD_NS: u64 = 6_000_000_000
+
+/// Opens the window.
+pub fn Editor.open(move s: State) -> Editor { Editor.on(ui.app.Runner.open<ui.app.Main, Msg>(), move s, FIRST_W, FIRST_H) }
+
+/// An editor without a display, for tests. The size is in points.
+pub fn Editor.open_headless(move s: State, w: f32, h: f32, scale: ui.BackingScale) -> Editor {
+    let e = Editor.on(ui.app.Runner.open_headless<ui.app.Main, Msg>(scale), move s, w, h)
+    e.r.set_idle_wait_ms(1)
+    e
+}
+
+priv fn Editor.on(move r: ui.app.Runner<ui.app.Main, Msg>, move s: State, w: f32, h: f32) -> Editor {
+    s.resize(w, h, 1.0)
+    Editor { s: move s, r: move r }
+}
+
+/// Closes the window. The picture on the GPU goes with it.
+pub fn Editor.close(mut e: Editor) needs { ui.WindowHost } {
+    let old = e.s.shot
+    if old.raw != 0 { e.r.with_window(ui.app.MAIN) { mut win => win.release_image(old) } }
+    e.s.shot = ui.ImageId { raw: 0 }
+    e.r.close()
+}
+
+/// True if the desktop refused the window.
+pub fn Editor.failed(e: Editor) -> bool { e.r.has_open_error(ui.app.MAIN) }
+
+/// One turn: it shows the last changes, waits for input and handles it. False means that the editor is closed.
+///
+/// It waits for the user. If a job runs in the background, call `e.r.set_idle_wait_ms(50)` until it ends.
+pub fn Editor.next(mut e: Editor) -> bool needs { ui.WindowHost, paint.Glyphs } {
+    let go = e.r.next(mut e.s,
+        { s, mut sh =>
+            let size = s.window_size()
+            sh.window_with(ui.app.MAIN, s.title, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: size.x, h: size.y }, min: .Some(ui.app.Size { w: MIN_W, h: MIN_H }) }
+                capacity: 1024
+            })
+            sh.on_close(Msg.Close)
+            if s.toast is .Some(t) && t.until_ns > 0 { sh.at("toast", t.until_ns, Msg.ToastGone) }
+            if s.typing is .Some(_) { sh.every("blink", std.time.millis(530), Msg.Blink) }
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move m, mut c =>
+            s.update(move m)
+            // The canvas gets the keys, except while the color field is open.
+            if !(s.menu is .Color) { c.focus(canvas_id()) }
+        })
+    if !go || e.s.quit { return false }
+    if e.r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 { e.s.resize(info.w, info.h, info.scale) }
+    e.clipboard()
+    e.set_toast_end()
+    e.show()
+    e.show_caret()
+    let cursor = e.s.cursor
+    e.r.with_window(ui.app.MAIN) { mut win => let _ = win.set_cursor(cursor) }
+    if job_waits(e.s) {
+        e.r.invalidate_all()
+        e.r.wake_now()
+    }
+    true
+}
+
+fn Editor.clipboard(mut e: Editor) needs { ui.WindowHost, paint.Glyphs } {
+    if e.s.clip_out.clone() is .Some(text) {
+        e.s.clip_out = .None
+        e.r.with_window(ui.app.MAIN) { mut win => let _ = win.clipboard_write(text) }
+    }
+    if e.s.want_paste {
+        e.s.want_paste = false
+        let got: Option<str> = .None
+        e.r.with_window(ui.app.MAIN) { mut win => got = win.clipboard_read() }
+        if got.clone() is .Some(text) {
+            e.s.update(Msg.Type { text })
+            e.r.invalidate_all()
+        }
+    }
+}
+
+fn Editor.set_toast_end(mut e: Editor) needs { ui.WindowHost } {
+    let .Some(t) = e.s.toast.clone() else { return }
+    if t.until_ns != 0 || t.tone is .Busy { return }
+    let end = ui.WindowHost.now_ns() + (if t.tone is .Bad { TOAST_BAD_NS } else { TOAST_NS })
+    e.s.toast = .Some(Toast { until_ns: end, ..t })
+    e.r.invalidate_all()
+}
+
+/// Renders the picture again if something changed, and gives it to the GPU.
+fn Editor.show(mut e: Editor) needs { ui.WindowHost, paint.Glyphs } {
+    if !e.s.has_image() { return }
+    let plan = e.s.stage.plan(framed(e.s))
+    if !e.s.stale && e.plan == .Some(plan) { return }
+    let t0 = ui.WindowHost.now_ns()
+    e.s.stale = false
+    let src = mark.Scene { w: e.s.image.w, h: e.s.image.h, crop: .Some(plan.crop) }
+    if plan.framed { src.backdrop = e.s.scene.backdrop }
+    let old = if e.base is .Some(b) { b.fits(src, e.s.image.w, e.s.image.h, plan.max_w, plan.max_h) && e.plan is .Some(_) } else { false }
+    if !old {
+        let made = try paint.prepare(e.s.image, src, plan.max_w, plan.max_h)
+        e.base = (move made).ok()
+    }
+    e.plan = .Some(plan)
+    let .Some(base) = e.base else {
+        e.s.say("The picture is too large to show.", .Bad)
+        return
+    }
+    let out = paint.draw(base, drawn_marks(e.s))
+    // One output pixel is one device pixel, except when the zoom makes pixels larger.
+    let k = std.f32.max(plan.at.w / out.w.to_f32(), 1.0 / e.s.stage.scale)
+    let at = trim(mut out, plan.at.x, plan.at.y, k, e.s.stage)
+    let t1 = ui.WindowHost.now_ns()
+    let id = e.s.shot
+    e.r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, out.pixels.view_of(), out.w.to_u64(), out.h.to_u64()) }
+    e.s.shot = id
+    e.s.shot_at = at
+    e.render_ns = t1 - t0
+    e.upload_ns = ui.WindowHost.now_ns() - t1
+    e.r.invalidate_all()
+}
+
+/// The caret also moves when the picture does not change.
+fn Editor.show_caret(mut e: Editor) needs { ui.WindowHost, paint.Glyphs } {
+    let now = e.s.caret()
+    if e.s.mark_caret != now {
+        let at: Option<mark.Rect> = if now is .Some(c) { .Some(c.at) } else { .None }
+        e.s.mark_caret = move now
+        // The input method shows its list next to the caret.
+        e.r.with_window(ui.app.MAIN) { mut win =>
+            if at is .Some(r) {
+                let _ = win.set_ime_cursor(ui.ImeCursor.at(ui.Rect { x: r.x + RAIL_W, y: r.y + TOP_H + PROPS_H, w: r.w, h: r.h }, 0, 0))
+            } else {
+                let _ = win.set_ime_cursor(ui.ImeCursor.inactive())
+            }
+        }
+        e.r.invalidate_all()
+    }
+}
+
+/// Cuts the part of a render that is outside of the canvas. Returns the place of the rest.
+priv fn trim(mut img: image.Image, x: f32, y: f32, k: f32, s: Stage) -> mark.Rect {
+    let whole = mark.Rect { x, y, w: img.w.to_f32() * k, h: img.h.to_f32() * k }
+    if x >= 0.0 && y >= 0.0 && x + whole.w <= s.w + 1.0 && y + whole.h <= s.h + 1.0 { return whole }
+    let x0 = std.num.min((std.f32.max(-x, 0.0) / k).to_u32(), img.w - 1)
+    let y0 = std.num.min((std.f32.max(-y, 0.0) / k).to_u32(), img.h - 1)
+    let x1 = std.num.clamp(((s.w - x) / k).ceil().to_u32(), x0 + 1, img.w)
+    let y1 = std.num.clamp(((s.h - y) / k).ceil().to_u32(), y0 + 1, img.h)
+    let row = (x1 - x0).to_u64() * 4
+    let px = std.Vec.zeroed_u8(row * (y1 - y0).to_u64())
+    for i in 0..(y1 - y0).to_u64() {
+        px.copy_from_slice(i * row, img.pixels, ((y0.to_u64() + i) * img.w.to_u64() + x0.to_u64()) * 4, row)
+    }
+    img.w = x1 - x0
+    img.h = y1 - y0
+    img.pixels = move px
+    mark.Rect { x: x + x0.to_f32() * k, y: y + y0.to_f32() * k, w: img.w.to_f32() * k, h: img.h.to_f32() * k }
+}
+
+/// Runs the editor until the user closes it. `work` does one job and returns its result.
+/// Returns the last state. Use `Editor` directly if jobs must run in the background.
+@inline
+pub fn run(move s: State, work: |mut State, Job| -> Outcome) -> State needs { ui.WindowHost, paint.Glyphs } {
+    let e = Editor.open(move s)
+    defer e.close()
+    while e.next() {
+        if e.failed() { break }
+        while e.s.take_job() is .Some(job) {
+            let result = work(mut e.s, job)
+            e.s.done(move result)
+            e.r.invalidate_all()
+        }
+    }
+    std.mem.replace(mut e.s, State.empty())
+}

@@ -1,0 +1,49 @@
+/// What the caller gives to the recorder, and what it gets back.
+namespace reel
+
+/// The settings that the user can change before a recording.
+@derive(Copy, Eq) pub struct Choices {
+    /// Record one window. False records a screen or the area.
+    pub window: bool = false
+    /// Record only the given area. It has no effect without an area.
+    pub use_area: bool = true
+    pub mic: bool = false
+    pub system_audio: bool = false
+    pub fps: u32 = 30
+    pub format: desk.VideoFormat = .Mp4
+    /// The wait before the start: 0, 3, 5 or 10 seconds.
+    pub countdown: u32 = 3
+    /// Hide the control bar while it records. `.None` hides it for a screen or an area, and not for a window.
+    pub hide: Option<bool> = .None
+}
+
+pub struct RecordOptions {
+    pub choices: Choices = Choices {}
+    /// The area to record, in pixels of a picture of the desktop.
+    pub area: Option<ScreenArea> = .None
+    /// The token of the last recording of a screen. With it, the desktop can skip its dialog.
+    pub restore_token: str = ""
+    /// The folder for the file. The recorder makes it.
+    pub folder: str = ""
+    /// The file name without its extension.
+    pub stem: str = "recording"
+    /// Start at once, without the settings window.
+    pub start_now: bool = false
+    /// The text of the notification when the bar hides. Tell the user how to stop.
+    pub stop_hint: str = "To stop, run: bloodshot record stop. You can also use the recording mark in the top bar."
+}
+
+/// The result of `record`.
+pub struct Recorded {
+    /// The new file. Empty when the user cancelled or discarded.
+    pub path: str = ""
+    /// Save this token for the next recording. It replaces the old one. It can be empty.
+    pub restore_token: str = ""
+    /// Save these for the next recording.
+    pub choices: Choices = Choices {}
+    /// A problem that did not lose the recording, for example "the disk is full". Empty when all is well.
+    pub warning: str = ""
+}
+
+/// Whether the control bar hides while it records.
+pub fn Choices.hides(c: Choices) -> bool { c.hide ?? !c.window }

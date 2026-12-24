@@ -1,0 +1,175 @@
+/// Scroll capture from start to end: the screen cast, the frames, the bar and the picture.
+namespace scroll
+
+pub struct Options {
+    pub area: ScreenArea
+    /// The token from an earlier cast. With it, the desktop can skip its dialog. It works once.
+    pub restore_token: str = ""
+    /// The largest height of the picture.
+    pub limit: u64 = scroll.stitch.MAX_ROWS
+}
+
+pub struct Captured {
+    /// `.None` when the user cancels, or when the capture fails.
+    pub picture: Option<image.Image>
+    /// Save this token for the next cast.
+    pub restore_token: str
+    /// Empty when all is well. With a picture, it is a warning. Without a picture, it says why
+    /// the capture failed. It is empty when the user cancels.
+    pub problem: str = ""
+}
+
+priv const DIALOG_MS: u64 = 300_000
+priv const TURN_MS: u64 = 30
+priv const NO_FRAME_NS: u64 = 10_000_000_000
+/// The time for the last frame to arrive after `Done`.
+priv const LAST_NS: u64 = 300_000_000
+
+/// Why a capture failed, for the user.
+priv struct Why { text: str }
+
+/// Plain words for a portal error. An empty text means that the user cancelled.
+priv fn portal_words(e: bus.Error) -> str {
+    match e {
+        .Cancelled => ""
+        .Denied(_) => "The desktop did not allow the screen cast."
+        .Timeout => "The desktop did not answer in time."
+        .NoBus(_) => "There is no desktop session."
+        _ => "The desktop portal failed: $e"
+    }
+}
+
+/// Lets the user scroll the area, and gives one tall picture. Run it on the main thread.
+///
+/// Enter or the Done button ends it. Escape, the Cancel button, a closed window and the signals
+/// SIGINT, SIGTERM and SIGHUP cancel it. `stop` runs on each turn. When it gives true, the capture
+/// ends as with Done.
+pub fn capture(o: Options, stop: || -> bool) -> Captured needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, ui.WindowHost } {
+    let asked = try bus.cast_start(bus.CastOptions { monitors: true, windows: false, cursor: false, restore_token: o.restore_token.clone(), timeout_ms: DIALOG_MS })
+    let cast = match move asked {
+        .Ok(k) => k
+        .Err(e) => return Captured { picture: .None, restore_token: o.restore_token.clone(), problem: portal_words(e) }
+    }
+    // The old token does not work any more.
+    let out = Captured { picture: .None, restore_token: cast.restore_token.clone() }
+    let got = try with_cast(mut cast, o, stop)
+    bus.cast_stop(move cast)
+    match move got {
+        .Ok((picture, warning)) => {
+            out.picture = move picture
+            out.problem = warning.clone()
+        }
+        .Err(why) => out.problem = why.text.clone()
+    }
+    out
+}
+
+/// Gives the picture and a warning. It fails with the reason.
+priv fn with_cast(mut cast: bus.Cast, o: Options, stop: || -> bool) -> (Option<image.Image>, str) needs { bus.Wire, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, ui.WindowHost } fails { Why } {
+    let stream = cast.stream
+    let (w, h) = stream.size ?? (0, 0)
+    let shape = Shape { w: std.num.max(w, 0).to_u32(), h: std.num.max(h, 0).to_u32() }
+    let frame = frame_size(stream.node) ?? (shape.w, shape.h)
+    shape.frame_w = frame.0
+    shape.frame_h = frame.1
+    if stream.position is .Some(at) {
+        shape.x = .Some(at.0)
+        shape.y = .Some(at.1)
+    }
+    let .Some(crop) = stream_area(o.area, shape) else { fail Why { text: "The area is not on the screen that you chose. Choose the screen with the area." } }
+    // Open the watcher first, so that a signal cannot leave the program that writes the frames.
+    let watcher = try std.sys.Signals.open([.Int, .Term, .Hup])
+    let started = try start_grab(stream.node, crop, frame)
+    let got: Result<(Option<image.Image>, str), Why> = match move started {
+        .Ok(grab) => {
+            let r = try run_bar(mut cast, mut grab, o, stop, watcher)
+            stop_grab(move grab)
+            r
+        }
+        .Err(e) => .Err(Why { text: "Cannot start gst-launch-1.0: ${e.kind.message()}" })
+    }
+    match move watcher {
+        .Ok(w) => { let _ = (try w.close()).is_ok() }
+        .Err(_) => {}
+    }
+    match move got {
+        .Ok(v) => v.clone()
+        .Err(why) => fail why.clone()
+    }
+}
+
+priv fn feed(mut s: BarState, mut st: scroll.stitch.Stitcher, frame: image.Image) {
+    match st.add(frame) {
+        .Lost => s.lost = true
+        .Full => s.full = true
+        .Same => s.lost = false
+        .Added { .. } => s.lost = false
+    }
+    s.rows = st.rows()
+}
+
+priv fn signalled(w: Result<std.sys.SignalWatcher, std.sys.IoError>) -> bool needs { std.sys.Signals } {
+    if w is .Ok(watcher) {
+        try { return std.sys.Signals.try_recv(watcher)?.is_some() } catch { std.sys.IoError { .. } => return false }
+    }
+    false
+}
+
+priv fn run_bar(mut cast: bus.Cast, mut grab: Grab, o: Options, stop: || -> bool, watcher: Result<std.sys.SignalWatcher, std.sys.IoError>) -> (Option<image.Image>, str) needs { bus.Wire, std.sys.Fs, std.sys.Signals, ui.WindowHost } fails { Why } {
+    let st = scroll.stitch.stitcher(o.limit)
+    let s = BarState {}
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(TURN_MS)
+    let t0 = std.sys.Clock.now()
+    let turn: u64 = 0
+    let warning: str = ""
+    let shown: (u64, bool, bool) = (0, false, false)
+    while r.next(mut s,
+        { s, mut sh => declare_windows(s, mut sh) },
+        { _id, s, mut v => draw_bar(s, mut v) },
+        { mut s, move m, mut _c => s.update(m) }) {
+        if r.has_open_error(.Bar) { fail Why { text: "The desktop did not let us open a window." } }
+        if signalled(watcher) { s.cancelled = true }
+        if s.cancelled || s.done { break }
+        // At most two frames in one turn, so that the buttons stay quick.
+        for _ in 0..2 {
+            let .Some(f) = grab.take() else { break }
+            feed(mut s, mut st, f)
+        }
+        if stop() { s.done = true }
+        if s.done { break }
+        turn += 1
+        if turn % 8 == 0 {
+            if cast.has_ended() {
+                warning = "The desktop ended the screen cast."
+                break
+            }
+            if !grab.running() {
+                warning = "The program that reads the screen ended."
+                break
+            }
+        }
+        if s.rows == 0 && std.sys.Clock.now() - t0 > NO_FRAME_NS { fail Why { text: "No picture came from the screen." } }
+        let now = (s.rows, s.lost, s.full)
+        if now != shown {
+            shown = now
+            r.invalidate_all()
+        }
+    }
+    // The window can also close without a message.
+    if s.cancelled || (!s.done && warning == "") { return (.None, "") }
+    if s.done {
+        // Take the frames of the last scroll.
+        let end = std.sys.Clock.now() + LAST_NS
+        while std.sys.Clock.now() < end {
+            if grab.take() is .Some(f) { feed(mut s, mut st, f) } else { std.sys.Clock.sleep(std.time.millis(20)) }
+        }
+    }
+    if s.rows == 0 {
+        if warning == "" { fail Why { text: "No picture came from the screen." } }
+        fail Why { text: warning.clone() }
+    }
+    (.Some(st.finish()), warning)
+}

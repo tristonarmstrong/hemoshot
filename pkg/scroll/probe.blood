@@ -1,0 +1,84 @@
+/// A command to test this package without a real desktop. The app does not use it.
+/// Build: `tools/probe scroll.probe.main build/scroll-probe`.
+///
+/// `scroll-probe capture OUT.png X Y W H SCREEN_W SCREEN_H` runs `capture` in `tools/headless/live.sh`.
+/// `scroll-probe bench` measures the time of `Stitcher.add` for frames of 1600 x 1000.
+namespace scroll.probe
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_out("$line\n")
+    let _ = written.is_ok()
+}
+
+priv fn number(args: Vec<str>, at: u64) -> u32 {
+    let n = std.num.parse_u64(args.get_cloned(at) ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    n.to_u32()
+}
+
+/// One frame of 1600 x 1000 at `pos`, with a header of 60 rows and lines of blocks that depend on the line.
+@overflow(wrap)
+priv fn frame(pos: u64) -> image.Image {
+    let (w, h) = (1600u64, 1000u64)
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let row = if y < 60 { y } else { pos + y }
+        let line = row / 22
+        let seed = (line * 2654435761) ^ (if y < 60 { 77u64 } else { 0 })
+        for x in 0..w {
+            let ink = row % 22 >= 5 && row % 22 < 17 && x > 40 && x < 1300 && (((seed + x / 3 * 40503 + row % 22 / 2 * 9176) * 2246822519) >> 17) & 3 == 0
+            let v: u8 = if ink { 30 } else { 250 }
+            px.push(v)
+            px.push(v)
+            px.push(v)
+            px.push(255)
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+}
+
+priv fn bench() needs { std.sys.Stdio, std.sys.Clock } {
+    let st = scroll.stitch.stitcher()
+    let places = [0u64, 0, 3, 20, 67, 130, 200, 330, 460, 461, 560, 700, 900, 1100, 1350, 1351, 1500, 1700, 1900, 1900, 2000, 1950, 2100]
+    let total: u64 = 0
+    let worst: u64 = 0
+    for p in places {
+        let f = frame(p)
+        let t0 = std.sys.Clock.now()
+        let got = st.add(f)
+        let took = std.sys.Clock.now() - t0
+        total += took
+        worst = std.num.max(worst, took)
+        say("at $p: $got in ${took / 1_000_000} ms")
+    }
+    say("mean ${total / places.len() / 1_000_000} ms, worst ${worst / 1_000_000} ms, rows ${st.rows()}")
+}
+
+pub fn main() -> u8 needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let mode = args.get_cloned(0) ?? ""
+    if mode == "bench" {
+        bench()
+        return 0
+    }
+    if mode != "capture" || args.len() < 8 || std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+        say("use: bench, or capture OUT.png X Y W H SCREEN_W SCREEN_H inside tools/headless/live.sh")
+        return 2
+    }
+    let area = scroll.ScreenArea { x: number(args, 2), y: number(args, 3), w: number(args, 4), h: number(args, 5), image_w: number(args, 6), image_h: number(args, 7) }
+    // A file with this name ends the capture, for a test of `stop`.
+    let flag = "${args[1]}.stop"
+    let got = provide { ui.WindowHost } {
+        scroll.capture(scroll.Options { area }) { => std.sys.Fs.exists(flag) catch { std.sys.IoError { .. } => false } }
+    }
+    let scroll.Captured { picture, restore_token, problem } = move got
+    say("token $restore_token problem '$problem'")
+    let .Some(shot) = move picture else {
+        say("no picture")
+        return 1
+    }
+    say("picture ${shot.w}x${shot.h}")
+    let png = try image.png_encode(shot)
+    let .Ok(bytes) = move png else { return 1 }
+    let written = try std.sys.Fs.write(args[1], bytes)
+    if written.is_ok() { 0 } else { 1 }
+}

@@ -1,0 +1,258 @@
+/// The desktop portals: screenshot and screen cast. Also desktop notifications.
+/// The user can see a dialog for each portal request.
+namespace bus
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const REQUEST: str = "org.freedesktop.portal.Request"
+priv const SESSION: str = "org.freedesktop.portal.Session"
+priv const SCREENSHOT: str = "org.freedesktop.portal.Screenshot"
+priv const SCREENCAST: str = "org.freedesktop.portal.ScreenCast"
+
+fn portal(iface: str) -> Object { Object { dest: PORTAL.clone(), path: PORTAL_PATH.clone(), iface: iface.clone() } }
+/// A Request or a Session, which the portal makes for us.
+fn portal_object(path: str, iface: str) -> Object { Object { dest: PORTAL.clone(), path: path.clone(), iface: iface.clone() } }
+
+/// The path of the Request object that the portal makes for `token`.
+/// `:1.42` and `t1` give `/org/freedesktop/portal/desktop/request/1_42/t1`.
+pub fn request_path(unique_name: str, token: str) -> str {
+    let name = if unique_name.starts_with(":") { unique_name[1..].clone() } else { unique_name.clone() }
+    "$PORTAL_PATH/request/${name.replace(".", "_")}/$token"
+}
+
+/// The local path of a `file://` URI, with each `%XX` decoded.
+pub fn path_of_uri(uri: str) -> str fails { Error } {
+    if !uri.starts_with("file://") { fail .BadMessage("the URI is not a file: $uri") }
+    let from: u64 = if uri.starts_with("file://localhost/") { 16 } else { 7 }
+    let path: str = ""
+    std.url.decode_segment(uri[from..], mut path) catch { std.Malformed { .. } => fail .BadMessage("the URI has a bad escape: $uri") }
+    if !path.starts_with("/") || path.contains("\0") { fail .BadMessage("the URI has no local path: $uri") }
+    path
+}
+
+fn Conn.next_token(mut c: Conn) -> str {
+    c.token += 1
+    "bloodshot${c.token}"
+}
+
+/// Gives the portal's own errors their simple names.
+fn portal_error(move e: Error) -> Error {
+    if e is .Remote { name, text } {
+        if name.ends_with(".AccessDenied") || name.ends_with(".NotAllowed") { return .Denied(text.clone()) }
+        if name.ends_with("portal.Error.Cancelled") { return .Cancelled }
+    }
+    e
+}
+
+/// Makes one portal request and waits for its Response signal. Returns the results dictionary.
+/// `args` are the method arguments before the options. On a failure it closes the request,
+/// so that no dialog stays on the screen.
+priv fn Conn.request(mut c: Conn, iface: str, method: str, move args: Vec<Value>, move opts: Vec<Value>, deadline: u64) -> Value needs { Wire } fails { Error } {
+    let token = c.next_token()
+    put_option(mut opts, "handle_token", .Str(token.clone()))
+    args.push(options(move opts))
+    let path = request_path(c.name, token)
+    // Subscribe before the call. A fast portal can answer before we read the reply.
+    let rule = response_rule(path)
+    let _ = call_by(mut c, BUS, "AddMatch", [.Str(rule.clone())], deadline)?
+    let got = try c.await_response(iface, method, move args, mut path, deadline)
+    let failed = got.is_err()
+    if failed && !c.broken { let _ = (try c.call(portal_object(path, REQUEST), "Close", [], 1000)).ok() }
+    if !c.broken { let _ = (try c.remove_match(rule, 1000)).ok() }
+    match move got { .Ok(v) => v, .Err(e) => fail portal_error(move e) }
+}
+
+fn response_rule(path: str) -> str { "type='signal',interface='$REQUEST',member='Response',path='$path'" }
+
+priv fn Conn.await_response(mut c: Conn, iface: str, method: str, move args: Vec<Value>, mut path: str, deadline: u64) -> Value needs { Wire } fails { Error } {
+    let reply = call_by(mut c, portal(iface), method, move args, deadline)?
+    if reply.body.len() != 1 { fail .BadMessage("the portal gave no request") }
+    let .Path(handle) = reply.body[0] else { fail .BadMessage("the portal gave no request") }
+    if handle != path {
+        // Portals before version 0.9 choose their own path.
+        path = handle.clone()
+        let _ = call_by(mut c, BUS, "AddMatch", [.Str(response_rule(path))], deadline)?
+    }
+    // Any program can send us a signal. Accept only the program that answered the call.
+    let want = Want { path: path.clone(), iface: REQUEST.clone(), member: "Response", sender: reply.sender.clone() }
+    let m = wait_signal_by(mut c, want, deadline)?
+    if m.body.len() != 2 { fail .BadMessage("the portal gave a bad response") }
+    let .U32(code) = m.body[0] else { fail .BadMessage("the portal gave a bad response") }
+    match code {
+        0 => m.body[1].clone(),
+        1 => fail .Cancelled,
+        _ => fail .Denied("it could not complete the request, or it has no permission"),
+    }
+}
+
+/// Takes a screenshot and returns the path of the image file. The caller owns that file.
+/// With `interactive`, the desktop shows its own dialog and the user picks a window or an area.
+/// Fails with `.Cancelled` when the user cancels, `.Denied` when the portal refuses,
+/// and `.Timeout` when the limit passes.
+pub fn screenshot(interactive: bool, timeout_ms: u64 = 120_000) -> str needs { Sys } fails { Error } {
+    let c = connect()?
+    let got = try c.take_screenshot(interactive, deadline_in(timeout_ms))
+    close(move c)
+    match move got { .Ok(path) => path, .Err(e) => fail e }
+}
+
+priv fn Conn.take_screenshot(mut c: Conn, interactive: bool, deadline: u64) -> str needs { Wire } fails { Error } {
+    let opts: Vec<Value> = []
+    put_option(mut opts, "interactive", .Bool(interactive))
+    let results = c.request(SCREENSHOT, "Screenshot", [.Str("")], move opts, deadline)?
+    if results.lookup("uri") is .Some(.Str(uri)) { path_of_uri(uri)? } else { fail .BadMessage("the portal gave no image") }
+}
+
+/// What to record. The user picks one source in the desktop's dialog.
+pub struct CastOptions {
+    pub monitors: bool = true
+    pub windows: bool = false
+    /// Draw the pointer in the picture.
+    pub cursor: bool = true
+    /// The token from an earlier `Cast`. With it, the portal can skip the dialog.
+    pub restore_token: str = ""
+    /// The limit for the whole start, with the time that the user needs in the dialog.
+    pub timeout_ms: u64 = 120_000
+}
+
+/// One PipeWire video stream. The size and position are `.None` when the portal does not tell them.
+@derive(Copy, Eq)
+pub struct Stream {
+    /// The node ID on the default PipeWire remote.
+    pub node: u32 = 0
+    pub size: Option<(i32, i32)> = .None
+    /// The position in the desktop layout. Windows have none.
+    pub position: Option<(i32, i32)> = .None
+}
+
+/// A running screen cast. The stream lives until `cast_stop`, so keep this value while you record.
+pub linear struct Cast {
+    priv conn: Conn
+    priv session: str
+    pub stream: Stream
+    /// Save this token for the next `cast_start`. Each token works once. It can be empty.
+    pub restore_token: str
+}
+
+/// Starts a screen cast. Fails in the same ways as `screenshot`.
+pub fn cast_start(source: CastOptions) -> Cast needs { Sys } fails { Error } {
+    cast_start_on(connect()?, source)?
+}
+
+/// `cast_start` on a connection from `connect`. It can run on a worker thread. It closes the connection on failure.
+pub fn cast_start_on(move c: Conn, source: CastOptions) -> Cast needs { Wire } fails { Error } {
+    if !source.monitors && !source.windows {
+        close(move c)
+        fail .Denied("there is no source type to record")
+    }
+    let got = try c.open_cast(source, deadline_in(source.timeout_ms))
+    match move got {
+        .Ok((session, stream, restore_token)) => Cast { conn: move c, session, stream, restore_token },
+        .Err(e) => {
+            // The portal ends the session when its owner leaves the bus.
+            close(move c)
+            fail e
+        }
+    }
+}
+
+priv fn Conn.open_cast(mut c: Conn, source: CastOptions, deadline: u64) -> (str, Stream, str) needs { Wire } fails { Error } {
+    let create: Vec<Value> = []
+    let token = c.next_token()
+    put_option(mut create, "session_handle_token", .Str(token))
+    let made = c.request(SCREENCAST, "CreateSession", [], move create, deadline)?
+    // The specification has a string here, not an object path. Accept both.
+    let session = if made.lookup("session_handle") is .Some(v) { v.text() ?? "" } else { "" }
+    if !is_path(session) { fail .BadMessage("the portal gave no session") }
+    let _ = call_by(mut c, BUS, "AddMatch", [.Str("type='signal',interface='$SESSION',member='Closed',path='$session'")], deadline)?
+
+    let modes = try c.property(portal(SCREENCAST), "AvailableCursorModes")
+    let select: Vec<Value> = []
+    let types: u32 = (if source.monitors { 1u32 } else { 0 }) | (if source.windows { 2u32 } else { 0 })
+    put_option(mut select, "types", .U32(types))
+    put_option(mut select, "multiple", .Bool(false))
+    // The portal refuses a mode that it does not list. 1 is hidden, 2 is embedded.
+    let mode: u32 = if source.cursor { 2 } else { 1 }
+    if modes is .Ok(.U32(have)) && have & mode != 0 { put_option(mut select, "cursor_mode", .U32(mode)) }
+    // 2 keeps the permission until the user removes it.
+    put_option(mut select, "persist_mode", .U32(2))
+    if !source.restore_token.is_empty() { put_option(mut select, "restore_token", .Str(source.restore_token.clone())) }
+    let _ = c.request(SCREENCAST, "SelectSources", [.Path(session.clone())], move select, deadline)?
+
+    let started = c.request(SCREENCAST, "Start", [.Path(session.clone()), .Str("")], [], deadline)?
+    let restore = if started.lookup("restore_token") is .Some(v) { v.text() ?? "" } else { "" }
+    let stream = first_stream(started)?
+    (session, stream, restore)
+}
+
+/// Reads the first item of `streams`, which has the type `a(ua{sv})`.
+priv fn first_stream(started: Value) -> Stream fails { Error } {
+    if started.lookup("streams") is .Some(.List { items, .. }) && items.len() > 0 && items[0] is .Struct(parts) {
+        if parts.len() == 2 && parts[0] is .U32(node) {
+            return Stream { node, size: pair_of(parts[1].lookup("size")), position: pair_of(parts[1].lookup("position")) }
+        }
+    }
+    fail .BadMessage("the portal gave no stream")
+}
+
+priv fn pair_of(v: Option<Value>) -> Option<(i32, i32)> {
+    if v is .Some(.Struct(xy)) && xy.len() == 2 && xy[0] is .I32(x) && xy[1] is .I32(y) { .Some((x, y)) } else { .None }
+}
+
+/// Whether the desktop ended the cast, for example with its own stop button.
+/// It returns at once. Call it from time to time while you record.
+pub fn Cast.has_ended(mut k: Cast) -> bool needs { Wire } {
+    let want = Want { path: k.session.clone(), iface: SESSION.clone(), member: "Closed" }
+    let got = try k.conn.wait_signal(want, 1)
+    match got { .Ok(_) => true, .Err(e) => !(e is .Timeout) }
+}
+
+/// Ends the cast and closes its connection.
+pub fn cast_stop(move k: Cast) needs { Wire } {
+    let Cast { conn, session, .. } = move k
+    let _ = (try conn.call(portal_object(session, SESSION), "Close", [], 2000)).ok()
+    close(move conn)
+}
+
+/// The version of a portal interface, for example `Screenshot` or `ScreenCast`. It shows no dialog.
+pub fn portal_version(name: str) -> u32 needs { Sys } fails { Error } {
+    let c = connect()?
+    let got = try c.property(portal("org.freedesktop.portal.$name"), "version")
+    close(move c)
+    match move got {
+        .Ok(.U32(v)) => v,
+        .Ok(_) => fail .BadMessage("the version is not a number"),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// One desktop notification. `body` is plain text.
+pub struct Note {
+    pub title: str
+    pub body: str = ""
+    /// An icon name or a file path.
+    pub icon: str = "bloodshot"
+    /// The path of an image to show, for example the new screenshot.
+    pub image: str = ""
+}
+
+/// Shows a notification and returns its ID. It does not wait for the user.
+pub fn notify(note: Note) -> u32 needs { Sys } fails { Error } {
+    let c = connect()?
+    let hints: Vec<Value> = []
+    put_option(mut hints, "desktop-entry", .Str("bloodshot"))
+    if !note.image.is_empty() { put_option(mut hints, "image-path", .Str(note.image.clone())) }
+    let args: Vec<Value> = [
+        .Str("bloodshot"), .U32(0), .Str(note.icon.clone()), .Str(note.title.clone()), .Str(escape_markup(note.body)),
+        .List { elem: "s", items: [] }, options(move hints), .I32(-1),
+    ]
+    let got = try c.call(Object { dest: "org.freedesktop.Notifications", path: "/org/freedesktop/Notifications", iface: "org.freedesktop.Notifications" }, "Notify", move args)
+    close(move c)
+    match move got {
+        .Ok(m) => if m.body.len() == 1 && m.body[0] is .U32(id) { id } else { fail .BadMessage("the notification has no ID") },
+        .Err(e) => fail e,
+    }
+}
+
+/// The notification body can hold markup, so plain text needs escapes.
+priv fn escape_markup(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

@@ -1,0 +1,67 @@
+/// A small command for tests with `tools/mock-portal`. The app does not use it.
+/// Build: `tools/probe bus.probe.main build/bus-probe`
+namespace bus.probe
+
+priv const USAGE: str = "usage: bus-probe version | screenshot [interactive] | cast [TOKEN] | cast-wait | notify\n"
+
+/// Waits up to about half a second for the dialog.
+priv fn ask_file(save: bool) -> str needs { bus.Sys } fails { bus.Error } {
+    let d = bus.dialog_start(bus.FileAsk { title: "Choose", save, folder: "/tmp", name: "é.png", filter: "Pictures", patterns: ["*.png"] })?
+    let got = try wait_file(mut d)
+    bus.dialog_end(move d)
+    match got {
+        .Ok(p) => p.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn wait_file(mut d: bus.Dialog) -> str needs { bus.Sys } fails { bus.Error } {
+    for _i in 0..500u64 {
+        if d.poll()? is .Some(p) { return p.clone() }
+    }
+    "none"
+}
+
+priv fn run(args: Vec<str>) -> str needs { bus.Sys } fails { bus.Error } {
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let extra = if args.len() > 1 { args[1].clone() } else { "" }
+    if what == "version" {
+        return "Screenshot ${bus.portal_version("Screenshot")?} ScreenCast ${bus.portal_version("ScreenCast")?}\n"
+    }
+    // The other commands open dialogs on a real desktop, so they need the mock.
+    if std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+        fail .Denied("run this command through tools/mock-portal/run.py")
+    }
+    let limit = std.num.parse_u64(std.sys.Env.var("PROBE_TIMEOUT_MS") ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 5000 }
+    match what {
+        "screenshot" => "path ${bus.screenshot(extra == "interactive", limit)?}\n",
+        "notify" => "notification ${bus.notify(bus.Note { title: "Saved", body: "a < b & c", image: "/tmp/a.png" })?}\n",
+        "open" | "save" => "file ${ask_file(what == "save")?}\n",
+        "cast" | "cast-wait" => {
+            let k = bus.cast_start(bus.CastOptions { windows: true, restore_token: extra, timeout_ms: limit })?
+            let s = k.stream
+            let (w, h) = s.size ?? (0, 0)
+            let (x, y) = s.position ?? (0, 0)
+            let out: str = "node ${s.node} size ${w}x$h at $x,$y token ${k.restore_token}\n"
+            // `cast-wait` looks for the desktop's own stop for up to 3 seconds.
+            let ended = k.has_ended()
+            for _i in 0..(if what == "cast-wait" { 60u64 } else { 0 }) {
+                if ended { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+                ended = k.has_ended()
+            }
+            bus.cast_stop(move k)
+            out.push("ended ${if ended { "true" } else { "false" }}\n")
+            out
+        }
+        _ => USAGE.clone(),
+    }
+}
+
+/// Prints the result, or `error: ...` with the exit status 1.
+pub fn main() -> u8 needs { bus.Sys, std.sys.Stdio } {
+    let got = try run(std.os.args())
+    let text = match got { .Ok(s) => s.clone(), .Err(e) => "error: $e\n" }
+    let written = try std.sys.Stdio.write_out(text)
+    if got.is_ok() && written.is_ok() { 0 } else { 1 }
+}

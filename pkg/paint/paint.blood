@@ -1,0 +1,287 @@
+/// Draw a scene on an image. The preview and the export use the same code at different sizes.
+///
+/// For a drag, call `prepare` once and then `draw` for each frame.
+namespace paint
+
+/// Where the image is in the output, and how large one source pixel is there.
+@derive(Copy, Eq) pub struct View {
+    /// The size of the output, with the backdrop.
+    pub w: u32
+    pub h: u32
+    /// The image area in the output.
+    pub left: u32
+    pub top: u32
+    pub image_w: u32
+    pub image_h: u32
+    /// The visible part of the source, in whole pixels.
+    pub crop: mark.Rect
+    /// Output pixels for each source pixel.
+    pub sx: f32
+    pub sy: f32
+}
+
+/// The layout for a `src_w` by `src_h` image. A limit of 0 means no limit. The image never grows.
+pub fn view(scene: mark.Scene, src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> View {
+    let crop = scene.visible(src_w, src_h)
+    let pad = padding(scene.backdrop)
+    let full_w = crop.w.to_f64() + pad.to_f64() * 2.0
+    let full_h = crop.h.to_f64() + pad.to_f64() * 2.0
+    let s: f64 = 1.0
+    if max_w > 0 { s = std.f64.min(s, max_w.to_f64() / full_w) }
+    if max_h > 0 { s = std.f64.min(s, max_h.to_f64() / full_h) }
+    let most = image.MAX_RASTER_PIXELS.to_f64()
+    if full_w * full_h * s * s > most { s = (most / (full_w * full_h)).sqrt() }
+    let left = fit(pad.to_f64(), s)
+    let image_w = std.num.max(fit(crop.w.to_f64(), s), 1)
+    let image_h = std.num.max(fit(crop.h.to_f64(), s), 1)
+    View {
+        w: image_w + left * 2,
+        h: image_h + left * 2,
+        left,
+        top: left,
+        image_w,
+        image_h,
+        crop,
+        sx: image_w.to_f32() / std.f32.max(crop.w, 1.0),
+        sy: image_h.to_f32() / std.f32.max(crop.h, 1.0),
+    }
+}
+
+/// Round down, but not because of a tiny error in the scale.
+priv fn fit(n: f64, s: f64) -> u32 { (n * s + 0.0001).to_u32() }
+
+priv fn padding(b: mark.Backdrop) -> u32 {
+    if b.style == 0 { return 0 }
+    (safe(b.pad) + 0.5).to_u32()
+}
+
+/// Convert an output position, such as the mouse, to source pixels.
+pub fn View.to_source(v: View, p: mark.Pt) -> mark.Pt {
+    mark.Pt { x: (p.x - v.left.to_f32()) / v.sx + v.crop.x, y: (p.y - v.top.to_f32()) / v.sy + v.crop.y }
+}
+
+/// Convert a source position to the output.
+pub fn View.to_output(v: View, p: mark.Pt) -> mark.Pt {
+    let q = v.on_layer(p)
+    mark.Pt { x: q.x + v.left.to_f32(), y: q.y + v.top.to_f32() }
+}
+
+pub fn View.rect_to_output(v: View, r: mark.Rect) -> mark.Rect {
+    let p = v.to_output(mark.Pt { x: r.x, y: r.y })
+    mark.Rect { x: p.x, y: p.y, w: r.w * v.sx, h: r.h * v.sy }
+}
+
+/// Output pixels for each source pixel, as one number. Use it for line widths and tolerances.
+pub fn View.scale(v: View) -> f32 { (v.sx + v.sy) / 2.0 }
+
+priv fn View.on_layer(v: View, p: mark.Pt) -> mark.Pt {
+    mark.Pt { x: (p.x - v.crop.x) * v.sx, y: (p.y - v.crop.y) * v.sy }
+}
+
+/// The part of a frame that marks do not change: the scaled image and the backdrop.
+pub struct Base {
+    pub view: View
+    priv backdrop: mark.Backdrop
+    priv opaque: bool
+    priv layer: Vec<u8>
+    priv under: Vec<u8>
+}
+
+/// Scale and crop the image, and draw the backdrop. Keep the result while only the marks change.
+pub fn prepare(src: view image.Image, scene: mark.Scene, max_w: u32, max_h: u32) -> Base fails { image.Error } {
+    if src.w == 0 || src.h == 0 { fail image.Error.Unsupported }
+    if src.pixels.len() != src.w.to_u64() * src.h.to_u64() * 4 { fail image.Error.Malformed }
+    let v = view(scene, src.w, src.h, max_w, max_h)
+    let layer = cut(src, v)?
+    let opaque = premultiply(mut layer)
+    let b = Base { view: v, backdrop: scene.backdrop, opaque, layer: move layer, under: [] }
+    if scene.backdrop.style != 0 { b.under = backdrop(v, scene.backdrop) }
+    b
+}
+
+/// True if `prepare` with the same image and limits gives the same base. If false, call `prepare` again.
+pub fn Base.fits(b: Base, scene: mark.Scene, src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> bool {
+    b.backdrop == scene.backdrop && b.view == view(scene, src_w, src_h, max_w, max_h)
+}
+
+/// The scaled image. Full size keeps the original pixels.
+priv fn cut(src: view image.Image, v: View) -> Vec<u8> fails { image.Error } {
+    let w = v.crop.w.to_u32()
+    let h = v.crop.h.to_u32()
+    let same = v.image_w == w && v.image_h == h
+    if w == src.w && h == src.h {
+        if same { return src.pixels.clone() }
+        return shrunk(src, v)?
+    }
+    let x = v.crop.x.to_u64()
+    let y = v.crop.y.to_u64()
+    let row = w.to_u64() * 4
+    let part = std.Vec.zeroed_u8(row * h.to_u64())
+    for i in 0..h.to_u64() {
+        part.copy_from_slice(i * row, src.pixels, ((y + i) * src.w.to_u64() + x) * 4, row)
+    }
+    if same { return part }
+    shrunk(image.Image { w, h, pixels: move part }, v)?
+}
+
+priv fn shrunk(src: view image.Image, v: View) -> Vec<u8> fails { image.Error } {
+    let big = src.w.to_u64() * src.h.to_u64() > image.DEFAULT_MAX_PIXELS
+    let out = if big {
+        image.resize_with_cap(src, v.image_w, v.image_h, image.MAX_RASTER_PIXELS)?
+    } else {
+        image.resample(src, v.image_w, v.image_h, .Box)?
+    }
+    std.mem.take(mut out.pixels)
+}
+
+/// Returns true if all pixels were opaque, which means that nothing changed.
+priv fn premultiply(mut px: Vec<u8>) -> bool {
+    let n = px.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        if (std.bytes.load_u64_le(px, i) & std.bytes.load_u64_le(px, i + 8) & 0xff00_0000_ff00_0000) != 0xff00_0000_ff00_0000 { break }
+        i += 16
+    }
+    let opaque = true
+    while i < n {
+        let a = px[i + 3].to_u32()
+        if a != 255 {
+            opaque = false
+            let p = std.bytes.load_u32_le(px, i)
+            put(mut px, i, scaled(p | 0xff00_0000, a))
+        }
+        i += 4
+    }
+    opaque
+}
+
+priv fn unpremultiply(mut px: Vec<u8>) {
+    let i: u64 = 0
+    while i < px.len() {
+        let a = px[i + 3].to_u32()
+        if a != 0 && a != 255 {
+            for j in i..i + 3 { px[j] = std.num.min((px[j].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        i += 4
+    }
+}
+
+/// Draw the marks of `scene` on a prepared base. Crop and backdrop come from the base.
+pub fn draw(base: Base, scene: mark.Scene) -> image.Image needs { Glyphs } {
+    let v = base.view
+    let c = Canvas { w: v.image_w.to_u64(), h: v.image_h.to_u64(), px: base.layer.clone() }
+    let focused = false
+    for raw in scene.marks {
+        if raw.kind is .Focus {
+            // All Focus marks are one effect, so they do not darken each other.
+            if !focused { dim_outside(mut c, focus_areas(scene, v), 6.0 * v.scale()) }
+            focused = true
+            continue
+        }
+        draw_mark(mut c, raw.clean(), v)
+    }
+    let opaque = base.opaque
+    if !base.under.is_empty() {
+        c = frame(base, c)
+        opaque = base.backdrop.from.a == 255 && (base.backdrop.style != 2 || base.backdrop.to.a == 255)
+    }
+    if !opaque { unpremultiply(mut c.px) }
+    image.Image { w: v.w, h: v.h, pixels: std.mem.take(mut c.px) }
+}
+
+/// Render `scene` on `src`. The limits give a smaller preview; 0 and 0 give the full size.
+pub fn render(src: view image.Image, scene: mark.Scene, max_w: u32, max_h: u32) -> image.Image needs { Glyphs } fails { image.Error } {
+    draw(prepare(src, scene, max_w, max_h)?, scene)
+}
+
+priv fn focus_areas(scene: mark.Scene, v: View) -> Vec<mark.Rect> {
+    let out: Vec<mark.Rect> = []
+    for m in scene.marks {
+        if m.kind is .Focus { out.push(placed(m.frame(), v)) }
+    }
+    out
+}
+
+/// A source rectangle on the image layer.
+priv fn placed(r: mark.Rect, v: View) -> mark.Rect {
+    let p = v.on_layer(mark.Pt { x: r.x, y: r.y })
+    mark.Rect { x: p.x, y: p.y, w: r.w * v.sx, h: r.h * v.sy }
+}
+
+/// The part of `r` on the source image, in whole pixels. Pixels that `r` only touches are included.
+priv fn whole(r: mark.Rect, v: View) -> mark.Rect {
+    let x0 = std.f32.max(r.x.floor(), 0.0)
+    let y0 = std.f32.max(r.y.floor(), 0.0)
+    mark.Rect { x: x0, y: y0, w: std.f32.max(r.right().ceil() - x0, 0.0), h: std.f32.max(r.bottom().ceil() - y0, 0.0) }
+}
+
+priv fn draw_mark(mut c: Canvas, m: mark.Mark, v: View) needs { Glyphs } {
+    let k = v.scale()
+    let a = v.on_layer(m.a)
+    let b = v.on_layer(m.b)
+    let ink = premultiplied(m.ink)
+    let width = m.stroke() * k
+    match m.kind {
+        .Arrow => fill(mut c, arrow(a, b, width, m.head() * k), ink)
+        .Line => fill(mut c, line(a, b, width), ink)
+        .Rect => fill(mut c, rect_shape(placed(m.frame(), v), width, m.filled, k), ink)
+        .Ellipse => fill(mut c, ellipse_shape(placed(m.frame(), v), width, m.filled), ink)
+        .Pen | .Highlight => {
+            let pts = [v.on_layer(p) for p in m.pts]
+            if pts.is_empty() { pts = [a, b] }
+            let mask = stroke_mask(c, pts, width)
+            if m.kind is .Pen { fill_mask(mut c, mask, ink) } else { multiply_mask(mut c, mask, m.ink) }
+        }
+        .Text => draw_label(mut c, m, a, k, ink)
+        .Step => draw_step(mut c, m, a, k, ink)
+        .Pixelate => {
+            let r = whole(m.frame(), v)
+            let block = std.f32.max(m.size * 0.6, 12.0)
+            pixelate(mut c, placed(r, v), block_count(r.w, block), block_count(r.h, block))
+        }
+        .Blur => blur(mut c, placed(whole(m.frame(), v), v), std.f32.max(m.size * 0.35, 4.0) * k)
+        .Focus => {}
+    }
+}
+
+/// Black or white, whichever is easier to read on `ink`.
+priv fn contrast(ink: mark.Ink) -> u32 {
+    let light = ink.r.to_u32() * 299 + ink.g.to_u32() * 587 + ink.b.to_u32() * 114
+    if light > 165_000 { 0xff1c_1c1c } else { 0xffff_ffff }
+}
+
+priv fn draw_label(mut c: Canvas, m: mark.Mark, at: mark.Pt, k: f32, ink: u32) needs { Glyphs } {
+    if !m.filled {
+        draw_text(mut c, m.text, at, m.size * k, ink)
+        return
+    }
+    let box = measure(m.text, m.size)
+    if box.w <= 0.0 { return }
+    let r = mark.Rect { x: at.x, y: at.y, w: box.w * k, h: box.h * k }.grow(m.text_margin() * k)
+    let path = Path {}
+    add_outline(mut path, round_rect(r, m.size * 0.25 * k), false)
+    fill(mut c, path, ink)
+    draw_text(mut c, m.text, at, m.size * k, contrast(m.ink))
+}
+
+/// A numbered circle with a thin ring, so it stays visible on a background of the same color.
+priv fn draw_step(mut c: Canvas, m: mark.Mark, at: mark.Pt, k: f32, ink: u32) needs { Glyphs } {
+    let r = m.step_radius()
+    let front = contrast(m.ink)
+    let label = "${m.step}"
+    let ring = std.f32.max(r * 0.09, 1.0)
+    fill(mut c, disc(at, r * k), scaled(front, m.ink.a.to_u32()))
+    fill(mut c, disc(at, (r - ring) * k), ink)
+    // Long numbers become smaller to stay inside the circle.
+    let size = r * 1.15
+    let wide = measure(label, size).w
+    if wide > r * 1.4 { size = size * r * 1.4 / wide }
+    let box = measure(label, size)
+    // Digits are about 0.71 em high.
+    let top = 0.357 * size - box.ascent
+    draw_text(mut c, label, mark.Pt { x: at.x - box.w / 2.0 * k, y: at.y + top * k }, size * k, front)
+}
+
+priv fn disc(at: mark.Pt, r: f32) -> Path {
+    ellipse_shape(mark.Rect { x: at.x - r, y: at.y - r, w: r * 2.0, h: r * 2.0 }, 0.0, true)
+}

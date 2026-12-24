@@ -1,0 +1,54 @@
+/// Text recognition through `tesseract`.
+namespace desk
+
+priv const OCR_TIMEOUT_S: u64 = 120
+
+priv fn is_language(lang: str) -> bool {
+    if lang == "" || lang.starts_with("-") || lang.starts_with("/") || lang.contains("..") { return false }
+    for i in 0..lang.len() {
+        let c = lang.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '/' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The command that reads a PNG from standard input and writes the text to standard output.
+pub fn ocr_argv(language: str) -> Vec<str> fails { Error } {
+    if !is_language(language) { fail .Invalid { message: "bad OCR language: $language" } }
+    ["tesseract", "stdin", "stdout", "-l", language.clone()]
+}
+
+/// The text in a PNG. `language` is a tesseract code such as `eng` or `eng+deu`.
+pub fn recognize_text(png: [u8], language: str) -> str needs { std.sys.Process } fails { Error } {
+    let r = run_input(ocr_argv(language)?, png, OCR_TIMEOUT_S)?
+    printed(r)
+}
+
+priv fn printed(r: Ran) -> str {
+    let text = std.bytes.to_str(r.out.view_of()) ?? ""
+    text.trim().clone()
+}
+
+/// As `recognize_text`, with `go_on` as in `run_input_watched`. `.None` means that it stopped.
+pub fn recognize_text_watched(png: [u8], language: str, go_on: () -> bool) -> Option<str> needs { std.sys.Process } fails { Error } {
+    let got = run_input_watched(ocr_argv(language)?, png, OCR_TIMEOUT_S, go_on)?
+    let .Some(r) = got else { return .None }
+    .Some(printed(r))
+}
+
+/// The language codes in the output of `tesseract --list-langs`.
+pub fn parse_languages(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim().clone()
+        if t == "" || t.contains(" ") || t == "osd" { continue }
+        out.push(t.clone())
+    }
+    out
+}
+
+pub fn ocr_languages() -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let r = run(["tesseract", "--list-langs"], 30)?
+    parse_languages(std.bytes.to_str(r.out.view_of()) ?? "")
+}

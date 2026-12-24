@@ -1,0 +1,167 @@
+/// The geometry of the selection: image pixels, window points, and the map between them. No UI types.
+namespace pick
+
+/// A rectangle in whole image pixels. The right and bottom edges are not part of it.
+@derive(Copy, Eq, Show) pub struct Area { pub x: i64 = 0, pub y: i64 = 0, pub w: i64 = 0, pub h: i64 = 0 }
+
+pub fn Area.right(a: Area) -> i64 { a.x + a.w }
+pub fn Area.bottom(a: Area) -> i64 { a.y + a.h }
+
+/// The area as a `mark.Rect`. An f32 holds each pixel number of an image exactly.
+pub fn Area.rect(a: Area) -> mark.Rect {
+    mark.Rect { x: a.x.to_f32(), y: a.y.to_f32(), w: a.w.to_f32(), h: a.h.to_f32() }
+}
+
+/// The rectangle that holds both pixels, in any drag direction.
+pub fn between(ax: i64, ay: i64, bx: i64, by: i64) -> Area {
+    let x = std.num.min(ax, bx)
+    let y = std.num.min(ay, by)
+    Area { x, y, w: std.num.max(ax, bx) + 1 - x, h: std.num.max(ay, by) + 1 - y }
+}
+
+/// Moves `a` by a number of pixels. It keeps its size and stays in `bounds`.
+pub fn shifted(a: Area, dx: i64, dy: i64, bounds: Area) -> Area {
+    Area {
+        x: std.num.clamp(a.x + dx, bounds.x, bounds.right() - a.w)
+        y: std.num.clamp(a.y + dy, bounds.y, bounds.bottom() - a.h)
+        ..a
+    }
+}
+
+/// The part of the image that the window shows (`src`, pixels) and where it is (`at`, points).
+@derive(Copy, Eq) pub struct Map { pub src: Area = Area {}, pub at: mark.Rect = mark.Rect {} }
+
+/// The pixel under a point, on one axis. A point outside gives the nearest pixel.
+priv fn pixel_on(p: f32, lo: f32, len: f32, first: i64, count: i64) -> i64 {
+    let last = first + count - 1
+    let d = p.to_f64() - lo.to_f64()
+    let size = len.to_f64()
+    if d <= 0.0 || size <= 0.0 { return first }
+    // GNOME stops the pointer one point before the screen edge. That point must reach the last pixel.
+    if d >= size || d == size - 1.0 { return last }
+    // The small term removes the f32 error of a point that lies exactly on a pixel edge.
+    std.num.min(first + (d * count.to_f64() / size + 0.001).to_i64(), last)
+}
+
+pub fn Map.pixel(m: Map, p: mark.Pt) -> (i64, i64) {
+    (pixel_on(p.x, m.at.x, m.at.w, m.src.x, m.src.w), pixel_on(p.y, m.at.y, m.at.h, m.src.y, m.src.h))
+}
+
+/// The top left corner of a pixel, in points.
+pub fn Map.point(m: Map, x: i64, y: i64) -> mark.Pt {
+    let kx = m.at.w.to_f64() / m.src.w.to_f64()
+    let ky = m.at.h.to_f64() / m.src.h.to_f64()
+    mark.Pt {
+        x: (m.at.x.to_f64() + (x - m.src.x).to_f64() * kx).to_f32()
+        y: (m.at.y.to_f64() + (y - m.src.y).to_f64() * ky).to_f32()
+    }
+}
+
+/// An area of the image, in points.
+pub fn Map.spot(m: Map, a: Area) -> mark.Rect {
+    let p = m.point(a.x, a.y)
+    let q = m.point(a.right(), a.bottom())
+    mark.Rect { x: p.x, y: p.y, w: q.x - p.x, h: q.y - p.y }
+}
+
+/// Fits `src` into a window of `w` x `h` points. The picture keeps its shape and goes to the center.
+pub fn fitted(src: Area, w: f32, h: f32) -> Map {
+    let k = std.num.min(w / src.w.to_f32(), h / src.h.to_f32())
+    let pw = src.w.to_f32() * k
+    let ph = src.h.to_f32() * k
+    Map { src, at: mark.Rect { x: (w - pw) / 2.0, y: (h - ph) / 2.0, w: pw, h: ph } }
+}
+
+priv fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+/// Chooses the part of the image for one window.
+///
+/// `screens` holds the logical rect of each output, and the first one is the output of the window.
+/// The desktop portal gives one picture of all outputs, at one scale. If the window covers its
+/// output and the picture has the shape of the desktop, the window shows only its own part. If not,
+/// the window shows the full picture, fitted.
+pub fn map_for(screens: Vec<mark.Rect>, w: f32, h: f32, image_w: i64, image_h: i64) -> Map {
+    let whole = Area { w: image_w, h: image_h }
+    if screens.len() == 0 { return fitted(whole, w, h) }
+    let own = screens[0]
+    let left = own.x
+    let top = own.y
+    let right = own.x + own.w
+    let bottom = own.y + own.h
+    for s in screens {
+        left = std.num.min(left, s.x)
+        top = std.num.min(top, s.y)
+        right = std.num.max(right, s.x + s.w)
+        bottom = std.num.max(bottom, s.y + s.h)
+    }
+    if right <= left || bottom <= top { return fitted(whole, w, h) }
+    let kx = image_w.to_f32() / (right - left)
+    let ky = image_h.to_f32() / (bottom - top)
+    if !near(w, own.w, 1.0) || !near(h, own.h, 1.0) || !near(kx / ky, 1.0, 0.01) { return fitted(whole, w, h) }
+    let x0 = ((own.x - left) * kx).round().to_i64()
+    let y0 = ((own.y - top) * ky).round().to_i64()
+    let x1 = std.num.min(((own.x + own.w - left) * kx).round().to_i64(), image_w)
+    let y1 = std.num.min(((own.y + own.h - top) * ky).round().to_i64(), image_h)
+    if x1 <= x0 || y1 <= y0 { return fitted(whole, w, h) }
+    Map { src: Area { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, at: mark.Rect { w, h } }
+}
+
+/// The 8 places that resize the selection.
+@derive(Copy, Eq, Show) pub enum Grip { NW, N, NE, E, SE, S, SW, W }
+
+pub const GRIPS: [Grip; 8] = [.NW, .N, .NE, .E, .SE, .S, .SW, .W]
+
+/// Which edges a grip moves: -1 is left or top, 1 is right or bottom, 0 is none.
+pub fn Grip.sides(g: Grip) -> (i64, i64) {
+    match g {
+        .NW => (-1, -1), .N => (0, -1), .NE => (1, -1), .E => (1, 0)
+        .SE => (1, 1), .S => (0, 1), .SW => (-1, 1), .W => (-1, 0)
+    }
+}
+
+/// The center of a grip on the rect `r`.
+pub fn Grip.center(g: Grip, r: mark.Rect) -> mark.Pt {
+    let (sx, sy) = g.sides()
+    mark.Pt { x: r.x + r.w * (sx + 1).to_f32() / 2.0, y: r.y + r.h * (sy + 1).to_f32() / 2.0 }
+}
+
+/// One axis of a resize. The edge can cross the other edge. The result has one pixel or more.
+priv fn pulled(start: i64, len: i64, side: i64, from: i64, to: i64, lo: i64, hi: i64) -> (i64, i64) {
+    if side == 0 || from == to { return (start, len) }
+    let fixed = if side < 0 { start + len } else { start }
+    let edge = if side < 0 { start } else { start + len }
+    // The outer pixels pull the edge to the border of the picture, from any grab point.
+    let moved = if to <= lo { lo } else if to >= hi - 1 { hi } else { std.num.clamp(edge + to - from, lo, hi) }
+    if moved == fixed {
+        // Keep one pixel on the side that the edge came from.
+        return if side < 0 { (fixed - 1, 1) } else { (fixed, 1) }
+    }
+    (std.num.min(moved, fixed), (moved - fixed).abs())
+}
+
+/// Resizes `a` with the grip `g`, after a drag from pixel `(fx, fy)` to pixel `(tx, ty)`.
+pub fn resized(a: Area, g: Grip, fx: i64, fy: i64, tx: i64, ty: i64, bounds: Area) -> Area {
+    let (sx, sy) = g.sides()
+    let (x, w) = pulled(a.x, a.w, sx, fx, tx, bounds.x, bounds.right())
+    let (y, h) = pulled(a.y, a.h, sy, fy, ty, bounds.y, bounds.bottom())
+    Area { x, y, w, h }
+}
+
+/// How far from an edge the pointer takes it, in points.
+priv const REACH: f32 = 9.0
+
+/// The grip under `p` for a selection drawn at `r`. The full length of each edge is a grip.
+pub fn grip_at(r: mark.Rect, p: mark.Pt) -> Option<Grip> {
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    if p.x < r.x - REACH || p.x > right + REACH || p.y < r.y - REACH || p.y > bottom + REACH { return .None }
+    // In a small selection the grips stay outside, so that the inside can still move it.
+    let inner_x = if r.w < 4.0 * REACH { 0.0 } else { REACH }
+    let inner_y = if r.h < 4.0 * REACH { 0.0 } else { REACH }
+    let sx: i64 = if p.x < r.x + inner_x { -1 } else if p.x > right - inner_x { 1 } else { 0 }
+    let sy: i64 = if p.y < r.y + inner_y { -1 } else if p.y > bottom - inner_y { 1 } else { 0 }
+    for g in GRIPS { if g.sides() == (sx, sy) { return .Some(g) } }
+    .None
+}
+
+pub fn holds(r: mark.Rect, p: mark.Pt) -> bool { p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h }

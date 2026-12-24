@@ -1,0 +1,9 @@
+/// What each program of bloodshot needs: messages, settings, exit status, and small state files.
+Package {
+    name: "base"
+    caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process]
+    deps: [
+        Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+    ]
+}

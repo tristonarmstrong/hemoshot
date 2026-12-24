@@ -1,0 +1,460 @@
+/// What each message does to the state.
+namespace editor
+
+/// `x` and `y` are points on the canvas.
+pub enum Msg {
+    Down { x: f32, y: f32, shift: bool, clicks: u32, pan: bool }
+    Move { x: f32, y: f32, shift: bool }
+    Up
+    Leave
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, zoom: bool }
+    /// A key and text for the text on the canvas.
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Type { text: str }
+    Compose { text: str, caret: u64 }
+    Pick { tool: Tool }
+    Undo
+    Redo
+    Delete
+    Duplicate
+    Nudge { dx: f32, dy: f32 }
+    Escape
+    Enter
+    Bracket { up: bool }
+    ZoomStep { up: bool }
+    ZoomFit
+    ZoomFull
+    Ink { rgb: u32 }
+    Hex { text: str }
+    Fill
+    Slide { prop: Prop, value: f32, first: bool }
+    Wall { style: u8, wall: Wall }
+    Panel
+    Open { menu: Menu }
+    CropReset
+    Do { job: Job }
+    /// The close button of the window.
+    Close
+    AskSave
+    AskDiscard
+    AskCancel
+    ToastGone
+    Blink
+}
+
+pub fn State.update(mut s: State, move msg: Msg) needs { paint.Glyphs } {
+    match move msg {
+        .Down { x, y, shift, clicks, pan } => if pan { s.pan_from(mark.Pt { x, y }) } else { s.down(mark.Pt { x, y }, shift, clicks) }
+        .Move { x, y, shift } => s.drag(mark.Pt { x, y }, shift)
+        .Up => s.up()
+        .Leave => { s.cursor = .Default }
+        .Wheel { x, y, dx, dy, zoom } => s.wheel(mark.Pt { x, y }, dx, dy, zoom)
+        .Key { key, mods } => s.typing_key(key, mods)
+        .Type { text } => s.write(text)
+        .Compose { text, caret } => {
+            if s.typing.clone() is .Some(t) {
+                s.typing = .Some(Typing { draft: text, draft_caret: caret, ..t })
+                s.blink = true
+                s.stale = true
+            }
+        }
+        .Pick { tool } => s.set_tool(tool)
+        .Undo => {
+            s.gesture = .None
+            if s.history.undo(mut s.scene) { s.settle() }
+        }
+        .Redo => {
+            s.gesture = .None
+            if s.history.redo(mut s.scene) { s.settle() }
+        }
+        .Delete => if s.typing is .None && s.gesture is .None && s.selected() is .Some(_) {
+            s.record(0)
+            s.remove(s.picked)
+        }
+        .Duplicate => s.duplicate()
+        .Nudge { dx, dy } => if s.typing is .None && s.selected() is .Some(i) {
+            s.record(CODE_NUDGE)
+            s.scene.marks[i].shift(dx, dy)
+        }
+        .Escape => s.escape()
+        .Enter => {
+            if s.tool is .Crop { s.apply_crop() }
+            else if s.selected() is .Some(i) && s.scene.marks[i].kind is .Text { s.start_typing(s.picked, s.scene.marks[i].text.len()) }
+        }
+        .Bracket { up } => if s.kind() is .Some(k) {
+            let p: Prop = if uses(k).width { .Width } else { .Size }
+            if uses(k).width || uses(k).size {
+                let step = (if p is .Width { 1.0 } else { 4.0 }) * s.unit.round()
+                s.set_value(p, s.value(p) + (if up { step } else { -step }), false)
+            }
+        }
+        .ZoomStep { up } => if s.has_image() { s.zoom_to(next_zoom(s.stage.z * s.scale, up) / s.scale, middle(s)) }
+        .ZoomFit => {
+            s.zoom = 0.0
+            s.place()
+        }
+        .ZoomFull => if s.has_image() { s.zoom_to(1.0 / s.scale, middle(s)) }
+        .Ink { rgb } => {
+            let look = s.current()
+            look.ink = ink_of(rgb, look.ink.a)
+            s.hex_text = hex(look.ink)
+            s.set_look(look, 0)
+        }
+        .Hex { text } => {
+            if parse_hex(text) is .Some(rgb) {
+                let look = s.current()
+                look.ink = ink_of(rgb, look.ink.a)
+                s.set_look(look, CODE_LOOK + 4)
+            }
+            s.hex_text = move text
+        }
+        .Fill => {
+            let look = s.current()
+            look.filled = !look.filled
+            s.set_look(look, 0)
+        }
+        .Slide { prop, value, first } => s.set_value(prop, value, first)
+        .Wall { style, wall } => s.pick_wall(style, wall)
+        .Panel => {
+            s.panel = !s.panel
+            s.menu = .None
+            s.place()
+        }
+        .Open { menu } => {
+            s.menu = if menu == s.menu { .None } else { menu }
+            if s.menu is .Color { s.hex_text = hex(s.current().ink) }
+        }
+        .CropReset => s.crop = mark.Rect { w: s.image.w.to_f32(), h: s.image.h.to_f32() }
+        .Do { job } => {
+            s.menu = .None
+            if job is .OpenImage | .OpenProject && s.dirty() { s.ask = .Open(job) } else { s.request(job) }
+        }
+        .Close => {
+            s.menu = .None
+            if s.dirty() { s.ask = .Close } else { s.quit = true }
+        }
+        .AskSave => s.request(.Save)
+        .AskDiscard => {
+            let next = s.ask
+            s.ask = .None
+            if next is .Close { s.quit = true }
+            if next is .Open(job) { s.request(job) }
+        }
+        .AskCancel => { s.ask = .None }
+        .ToastGone => { s.toast = .None }
+        .Blink => { s.blink = !s.blink }
+    }
+}
+
+fn State.escape(mut s: State) {
+    if s.stop_job() { return }
+    if !(s.ask is .None) { s.ask = .None }
+    else if !(s.menu is .None) { s.menu = .None }
+    else if s.typing is .Some(_) { s.finish_typing() }
+    else if !(s.tool is .Select) { s.set_tool(.Select) }
+    else { s.picked = 0 }
+}
+
+fn State.duplicate(mut s: State) {
+    if !(s.typing is .None) || !(s.gesture is .None) { return }
+    let .Some(i) = s.selected() else { return }
+    s.record(0)
+    let copy = s.scene.marks[i].clone()
+    copy.id = s.scene.next_id()
+    copy.shift(16.0 * s.unit, 16.0 * s.unit)
+    if copy.kind is .Step { copy.step = s.scene.next_step() }
+    s.picked = copy.id
+    s.scene.marks.push(move copy)
+}
+
+fn State.wheel(mut s: State, at: mark.Pt, dx: f32, dy: f32, zoom: bool) {
+    if !s.has_image() { return }
+    if zoom {
+        s.zoom_to(s.stage.z * (dy * -0.004).exp(), at)
+    } else {
+        s.look = mark.Pt { x: s.look.x + dx / s.stage.z, y: s.look.y + dy / s.stage.z }
+        s.place()
+    }
+}
+
+/// The resize handles of the selected mark that are far enough from each other.
+pub fn State.grips(s: State) -> Vec<mark.Grip> {
+    let .Some(i) = s.selected() else { return [] }
+    if s.typing is .Some(_) { return [] }
+    let m = s.scene.marks[i]
+    spaced(m.grips(), m.frame(), s.stage.z)
+}
+
+/// The handles without the ones that are too near to the corners.
+pub fn spaced(all: Vec<mark.Grip>, r: mark.Rect, z: f32) -> Vec<mark.Grip> {
+    let out: Vec<mark.Grip> = []
+    for g in all {
+        if g.handle is .N | .S && r.w * z < 48.0 { continue }
+        if g.handle is .E | .W && r.h * z < 48.0 { continue }
+        out.push(g)
+    }
+    out
+}
+
+/// How near a click must be, in image pixels.
+priv fn reach(s: State, points: f32) -> f32 { points / s.stage.z }
+
+/// Starts to move the view.
+fn State.pan_from(mut s: State, at: mark.Pt) {
+    s.menu = .None
+    if s.has_image() && s.gesture is .None { s.gesture = .Pan { from: at, look: s.look } }
+}
+
+fn State.down(mut s: State, at: mark.Pt, shift: bool, clicks: u32) needs { paint.Glyphs } {
+    s.menu = .None
+    if !s.has_image() || !(s.gesture is .None) { return }
+    let p = s.stage.to_image(at)
+    if s.tool is .Crop {
+        s.crop_down(p)
+        return
+    }
+    if s.typing.clone() is .Some(t) {
+        if at_id(s, t.id) is .Some(i) && s.scene.marks[i].hit(p, reach(s, 4.0)) {
+            s.text_down(i, p, shift, clicks)
+            return
+        }
+        s.finish_typing()
+        s.picked = 0
+        if s.tool is .Text { return }
+    }
+    if s.selected() is .Some(i) && mark.grip_at(s.grips(), p, reach(s, 9.0)) is .Some(handle) {
+        s.origin = s.scene.marks[i].clone()
+        s.gesture = .Resize { handle, moved: false }
+        return
+    }
+    match s.tool {
+        .Select => {
+            let hit = s.scene.pick(p, reach(s, 5.0))
+            if hit is .Some(i) {
+                s.picked = s.scene.marks[i].id
+                s.origin = s.scene.marks[i].clone()
+                if clicks >= 2 && s.origin.kind is .Text {
+                    s.start_typing(s.picked, 0)
+                    s.text_down(i, p, false, 1)
+                    return
+                }
+                s.gesture = .Move { from: p, moved: false, inside: false }
+            } else if s.selected() is .Some(i) && s.scene.marks[i].frame().contains(p) {
+                s.origin = s.scene.marks[i].clone()
+                s.gesture = .Move { from: p, moved: false, inside: true }
+            } else {
+                s.picked = 0
+                s.gesture = .Pan { from: at, look: s.look }
+            }
+        }
+        .Text => {
+            let k = s.scene.marks.len()
+            while k > 0 {
+                k -= 1
+                if s.scene.marks[k].kind is .Text && s.scene.marks[k].hit(p, reach(s, 4.0)) {
+                    s.start_typing(s.scene.marks[k].id, 0)
+                    s.text_down(k, p, false, 1)
+                    return
+                }
+            }
+            s.record(0)
+            let m = s.fresh(.Text, p)
+            // The middle of the first line is at the click.
+            m.a.y -= paint.measure("", m.size).h / 2.0
+            paint.fit_text(mut m)
+            s.start_typing(m.id, 0)
+            s.scene.marks.push(move m)
+        }
+        .Step => {
+            s.record(0)
+            let m = s.fresh(.Step, p)
+            m.step = s.scene.next_step()
+            s.picked = m.id
+            s.origin = m.clone()
+            s.scene.marks.push(move m)
+            s.gesture = .Move { from: p, moved: true, inside: false }
+        }
+        _ => {
+            s.picked = 0
+            s.gesture = .Draw { from: p, made: false }
+        }
+    }
+}
+
+/// A new mark with the look of its kind.
+fn State.fresh(mut s: State, kind: mark.Kind, p: mark.Pt) -> mark.Mark {
+    let l = s.looks[index(kind)]
+    mark.Mark { id: s.scene.next_id(), kind, a: p, b: p, ink: l.ink, width: l.width, size: l.size, filled: l.filled }
+}
+
+/// A press in the text that the user writes.
+fn State.text_down(mut s: State, i: u64, p: mark.Pt, shift: bool, clicks: u32) needs { paint.Glyphs } {
+    let .Some(t) = s.typing.clone() else { return }
+    let m = s.scene.marks[i]
+    let k = paint.index_at(m.text, m.size, mark.Pt { x: p.x - m.a.x, y: p.y - m.a.y })
+    let next = Typing { id: t.id, caret: k, anchor: if shift { t.anchor } else { k } }
+    if clicks == 2 {
+        next.anchor = if k > 0 && !blank(m.text.byte(k - 1)) { word_before(m.text, k) } else { k }
+        next.caret = if k < m.text.len() && !blank(m.text.byte(k)) { word_after(m.text, k) } else { k }
+    } else if clicks > 2 {
+        next.anchor = 0
+        next.caret = m.text.len()
+    }
+    s.typing = .Some(move next)
+    s.blink = true
+    s.gesture = .TextPick
+}
+
+fn State.crop_down(mut s: State, p: mark.Pt) {
+    let near = mark.grip_at(spaced(s.crop.grips(), s.crop, s.stage.z), p, reach(s, 12.0))
+    s.gesture = if near is .Some(handle) { .CropSize { handle, start: s.crop } }
+        else if s.crop.contains(p) && s.crop_is_part() { .CropMove { from: p, start: s.crop } }
+        else { .CropNew { from: p } }
+}
+
+priv fn inside(s: State, p: mark.Pt) -> mark.Pt {
+    mark.Pt { x: std.f32.clamp(p.x, 0.0, s.image.w.to_f32()), y: std.f32.clamp(p.y, 0.0, s.image.h.to_f32()) }
+}
+
+/// The smallest side of a new crop.
+priv const CROP_MIN: f32 = 8.0
+
+fn State.set_crop(mut s: State, r: mark.Rect) {
+    if r.w >= CROP_MIN && r.h >= CROP_MIN { s.crop = r }
+}
+
+/// The corner on the other side of a handle.
+priv fn opposite(r: mark.Rect, h: mark.Handle) -> mark.Pt {
+    mark.Pt { x: if h is .Nw | .Sw { r.right() } else { r.x }, y: if h is .Nw | .Ne { r.bottom() } else { r.y } }
+}
+
+fn State.drag(mut s: State, at: mark.Pt, shift: bool) needs { paint.Glyphs } {
+    if !s.has_image() { return }
+    let p = s.stage.to_image(at)
+    match s.gesture {
+        .None => s.cursor = s.shape_at(p)
+        .Pan { from, look } => {
+            s.look = mark.Pt { x: look.x - (at.x - from.x) / s.stage.z, y: look.y - (at.y - from.y) / s.stage.z }
+            s.place()
+        }
+        .Draw { from, made } => if made || far(s, from, p) { s.draw_to(from, p, shift) }
+        .Move { from, moved, inside: was } => {
+            let .Some(i) = s.selected() else { return }
+            let dx = p.x - from.x
+            let dy = p.y - from.y
+            if !moved {
+                if std.f32.max(dx.abs(), dy.abs()) < reach(s, 3.0) { return }
+                s.record(0)
+                s.gesture = .Move { from, moved: true, inside: was }
+            }
+            if shift { if dx.abs() > dy.abs() { dy = 0.0 } else { dx = 0.0 } }
+            let m = s.origin.clone()
+            m.shift(dx, dy)
+            s.scene.marks[i] = move m
+            s.stale = true
+        }
+        .Resize { handle, moved } => {
+            let .Some(i) = s.selected() else { return }
+            if !moved {
+                s.record(0)
+                s.gesture = .Resize { handle, moved: true }
+            }
+            let to = p
+            if shift {
+                to = match handle {
+                    .Start => snap_line(s.origin.b, p)
+                    .End => snap_line(s.origin.a, p)
+                    .Nw | .Ne | .Sw | .Se => snap_box(opposite(s.origin.frame(), handle), p)
+                    _ => p
+                }
+            }
+            let m = s.origin.resized(handle, to)
+            if m.kind is .Text { paint.fit_text(mut m) }
+            s.scene.marks[i] = move m
+            s.stale = true
+        }
+        .TextPick => {
+            let .Some(t) = s.typing.clone() else { return }
+            let .Some(i) = at_id(s, t.id) else { return }
+            let m = s.scene.marks[i]
+            let k = paint.index_at(m.text, m.size, mark.Pt { x: p.x - m.a.x, y: p.y - m.a.y })
+            s.typing = .Some(Typing { id: t.id, caret: k, anchor: t.anchor })
+        }
+        .CropNew { from } => {
+            let a = inside(s, from)
+            s.set_crop(mark.Rect.between(a, inside(s, if shift { snap_box(a, p) } else { p })))
+        }
+        .CropMove { from, start } => {
+            let x = std.f32.clamp(start.x + p.x - from.x, 0.0, s.image.w.to_f32() - start.w)
+            let y = std.f32.clamp(start.y + p.y - from.y, 0.0, s.image.h.to_f32() - start.h)
+            s.crop = mark.Rect { x: x.round(), y: y.round(), ..start }
+        }
+        .CropSize { handle, start } => s.set_crop(start.resized(handle, inside(s, p)))
+    }
+}
+
+/// True if the pointer moved far enough for a drag.
+priv fn far(s: State, a: mark.Pt, b: mark.Pt) -> bool { std.f32.max((b.x - a.x).abs(), (b.y - a.y).abs()) >= reach(s, 3.0) }
+
+/// The first call makes the mark. Later calls change its end.
+fn State.draw_to(mut s: State, from: mark.Pt, p: mark.Pt, shift: bool) {
+    let .Some(kind) = s.tool.kind() else { return }
+    if s.gesture is .Draw { made: false, .. } {
+        s.record(0)
+        let m = s.fresh(kind, from)
+        if kind is .Pen | .Highlight { m.pts.push(from) }
+        s.picked = m.id
+        s.scene.marks.push(move m)
+        s.gesture = .Draw { from, made: true }
+    }
+    let .Some(i) = s.selected() else { return }
+    s.stale = true
+    if kind is .Pen | .Highlight {
+        if shift {
+            s.scene.marks[i].pts = [from, snap_line(from, p)]
+            return
+        }
+        let n = s.scene.marks[i].pts.len()
+        let last = s.scene.marks[i].pts[n - 1]
+        if mark.segment_distance(p, last, last) >= reach(s, 1.0) { s.scene.marks[i].pts.push(p) }
+        return
+    }
+    s.scene.marks[i].b = if !shift { p } else if kind is .Arrow | .Line { snap_line(from, p) } else { snap_box(from, p) }
+}
+
+fn State.up(mut s: State) {
+    let g = s.gesture
+    s.gesture = .None
+    match g {
+        .Draw { from, made } => {
+            if !made {
+                // A click without a drag selects what is there.
+                s.picked = if s.scene.pick(from, reach(s, 5.0)) is .Some(i) { s.scene.marks[i].id } else { 0 }
+            } else if s.tool is .Pen | .Highlight { s.picked = 0 }
+        }
+        .Move { moved, inside: was, .. } => if was && !moved { s.picked = 0 }
+        .CropNew { .. } | .CropSize { .. } => { s.crop = mark.normalize_crop(s.crop, s.image.w, s.image.h) }
+        _ => {}
+    }
+}
+
+priv fn handle_cursor(h: mark.Handle) -> ui.PointerCursor {
+    match h {
+        .N | .S => .ResizeNS
+        .E | .W => .ResizeEW
+        _ => .Pointer
+    }
+}
+
+/// The shape of the pointer at a place of the image.
+fn State.shape_at(s: State, p: mark.Pt) -> ui.PointerCursor {
+    if s.tool is .Crop {
+        if mark.grip_at(spaced(s.crop.grips(), s.crop, s.stage.z), p, reach(s, 12.0)) is .Some(h) { return handle_cursor(h) }
+        return .Default
+    }
+    if s.typing.clone() is .Some(t) && at_id(s, t.id) is .Some(i) && s.scene.marks[i].hit(p, reach(s, 4.0)) { return .Text }
+    if mark.grip_at(s.grips(), p, reach(s, 9.0)) is .Some(h) { return handle_cursor(h) }
+    if s.tool is .Text { return .Text }
+    if s.tool is .Select && s.scene.pick(p, reach(s, 5.0)) is .Some(_) { return .Pointer }
+    .Default
+}

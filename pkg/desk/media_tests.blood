@@ -1,0 +1,168 @@
+/// Real ffmpeg, ffprobe and GStreamer, on generated test pictures and tones.
+namespace desk
+
+priv fn make_clip(path: str) needs { std.sys.Process } fails { Error } {
+    let _ = run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=321x240:rate=25:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv444p", "-c:a", "libopus", "-f", "webm", path.clone()], 60)?
+}
+
+priv fn near(a: u64, b: u64, slack: u64) -> bool {
+    a + slack >= b && b + slack >= a
+}
+
+test "export arguments" {
+    let e = Edit { start_ms: 500, end_ms: 1500, speed: 0.25, mute: false }
+    let argv = export_argv("/in.mp4", "/out.mp4", e, true, Encoders {})?
+    assert argv.contains("atempo=0.500,atempo=0.500")
+    assert argv.contains("-n")
+    assert argv[argv.len() - 1] == "file:/out.mp4"
+    assert output_ms(e, 2000) == 4000
+    for bad in [Edit { speed: 0.0 }, Edit { start_ms: 5, end_ms: 4 }, Edit { crop: .Some(CropBox {}) }] {
+        let refused = try { export_argv("a", "b", bad, false, Encoders {})?; "" } catch { e => e.message() }
+        assert refused != ""
+    }
+    assert progress_ms("out_time_us=1500000") == .Some(1500)
+    assert progress_ms("out_time_us=N/A").is_none()
+    assert parse_encoders(" V....D libopenh264          OpenH264\n A....D aac                  AAC\n").h264 == "libopenh264"
+}
+
+test "record arguments" {
+    let r = Recording { node: 42, output: "/v/a.mp4", area: .Some(Area { x: 10, y: 20, w: 101, h: 51, source_w: 800, source_h: 600 }), mic: true, system_audio: true }
+    let argv = record_argv(r)?
+    assert argv.contains("path=42") && argv.contains("-e")
+    assert argv.contains("left=10") && argv.contains("right=690") && argv.contains("top=20") && argv.contains("bottom=530")
+    assert argv.contains("audiomixer") && argv.contains("device=@DEFAULT_MONITOR@")
+    let outside = Recording { output: "a", area: .Some(Area { x: 799, y: 0, w: 4, h: 4, source_w: 800, source_h: 600 }) }
+    let refused = try { record_argv(outside)?; "" } catch { e => e.message() }
+    assert refused != ""
+}
+
+test "probe, export, frames and join with real ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+        let clip = "$dir/in: it's.webm"
+        make_clip(clip)?
+
+        let info = probe_video(clip)?
+        assert info.width == 321 && info.height == 240
+        assert near(info.duration_ms, 2000, 60)
+        assert info.fps == 25.0
+        assert info.video_codec == "vp9" && info.has_audio()
+
+        let enc = detect_encoders()?
+        let formats: [ExportFormat; 3] = [.Mp4, .Webm, .Gif]
+        for i in 0..3 {
+            let format = formats[i]
+            let out = "$dir/out.${format.extension()}"
+            let e = Edit { start_ms: 400, end_ms: 1600, speed: 2.0, crop: .Some(CropBox { x: 20, y: 10, w: 201, h: 151 }), width: 100, format }
+            let argv = export_argv(clip, out, e, info.has_audio(), enc)?
+            let seen: Vec<u32> = []
+            let done = run_export(argv, out, output_ms(e, info.duration_ms), { p =>
+                seen.push(p)
+                true
+            })?
+            assert done
+            assert seen.len() > 0
+            let got = probe_video(out)?
+            assert near(got.width.to_u64(), 100, 1)
+            assert near(got.duration_ms, 600, 150)
+            assert got.has_audio() == (format != .Gif)
+        }
+
+        // Mute, and a slow speed that needs a chain of tempo filters.
+        let slow = "$dir/slow.mp4"
+        let se = Edit { end_ms: 500, speed: 0.25 }
+        assert run_export(export_argv(clip, slow, se, true, enc)?, slow, 2000, { _ => true })?
+        assert near(probe_video(slow)?.duration_ms, 2000, 200)
+        let muted = "$dir/muted.mp4"
+        assert run_export(export_argv(clip, muted, Edit { mute: true }, true, enc)?, muted, 2000, { _ => true })?
+        assert !probe_video(muted)?.has_audio()
+
+        // A stopped export leaves no file. An existing file stays.
+        let stopped = "$dir/stopped.webm"
+        assert !run_export(export_argv(clip, stopped, Edit { format: .Webm }, true, enc)?, stopped, 2000, { _ => false })?
+        assert !std.sys.Fs.exists(stopped)?
+        let refused = try { run_export(export_argv(clip, muted, Edit {}, true, enc)?, muted, 2000, { _ => true })?; "" } catch { e => e.message() }
+        assert refused != ""
+        assert std.sys.Fs.exists(muted)?
+
+        let png = frame_png(clip, 1000)?
+        let decoded = image.decode(png.view_of(), image.Caps.default())?
+        assert decoded.w == 321 && decoded.h == 240
+        let raw = frame_rgba(clip, 1000, 40, 30)?
+        assert raw.pixels.len() == 4800
+        let strip = thumbnails(clip, info.duration_ms, 3, 32, 24)?
+        assert strip.len() == 3 && strip[0].pixels != strip[2].pixels
+        let past = try { frame_png(clip, 9000)?; "" } catch { e => e.message() }
+        assert past != ""
+
+        let joined = "$dir/joined.mp4"
+        concat_videos([muted.clone(), muted.clone()], "$dir/list.txt", joined)?
+        assert near(probe_video(joined)?.duration_ms, 4000, 200)
+        assert !std.sys.Fs.exists("$dir/list.txt")?
+    }
+}
+
+/// Puts test sources where the screen and the sound devices are.
+priv fn without_devices(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv {
+        if a.starts_with("device=") { continue }
+        if a == "pulsesrc" {
+            out.push("audiotestsrc")
+            out.push("is-live=true")
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn record_briefly(r: Recording, source_caps: str) -> VideoInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let source: Vec<str> = ["videotestsrc", "is-live=true", "!", source_caps.clone()]
+    let argv = without_devices(pipeline_argv(r, source, false)?)
+    let rec = start_recording(argv, r.output)?
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_800_000_000 })
+    let alive = rec.running()
+    let path = stop_recording(move rec)?
+    if !alive { fail .Invalid { message: "the recorder ended early" } }
+    probe_video(path)?
+}
+
+test "record a test picture to MP4 and WebM and stop with SIGINT" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+
+        // An odd size, sound from both inputs, and a space in the name.
+        let a = Recording { output: "$dir/my screen's ! (x=1).mp4", mic: true, system_audio: true }
+        let one = record_briefly(a, "video/x-raw,width=321,height=241,framerate=30/1")?
+        assert one.video_codec == "h264" && one.audio_codec == "aac"
+        assert one.width % 2 == 0 && one.height % 2 == 0
+        assert one.duration_ms > 800 && one.duration_ms < 3500
+        assert !std.sys.Fs.exists("${a.output}.log")?
+
+        let area = Area { x: 40, y: 30, w: 201, h: 101, source_w: 320, source_h: 240 }
+        let b = Recording { output: "$dir/area.webm", format: .Webm, area: .Some(area), system_audio: true, fps: 15 }
+        let two = record_briefly(b, "video/x-raw,width=320,height=240,framerate=30/1")?
+        assert two.width == 200 && two.height == 100
+        assert two.video_codec == "vp8" && two.audio_codec == "opus"
+
+        let c = Recording { output: "$dir/silent.mp4" }
+        let three = record_briefly(c, "video/x-raw,width=64,height=64,framerate=30/1")?
+        assert !three.has_audio()
+
+        // A pipeline that fails reports the reason.
+        let rec = start_recording(["gst-launch-1.0", "-e", "-q", "no-such-element"], "$dir/x.mp4")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        assert !rec.running()
+        let why = try { stop_recording(move rec)?; "" } catch { e => e.message() }
+        assert why.contains("no-such-element")
+
+        let rec2 = start_recording(without_devices(pipeline_argv(Recording { output: "$dir/c.mp4" }, ["videotestsrc", "is-live=true"], false)?), "$dir/c.mp4")?
+        cancel_recording(move rec2)
+        assert !std.sys.Fs.exists("$dir/c.mp4")?
+    }
+}

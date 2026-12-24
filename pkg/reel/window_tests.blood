@@ -1,0 +1,138 @@
+/// The states of both windows, without a window.
+namespace reel
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn recorder(c: Choices) -> RecorderState { RecorderState { choices: c, area: .None, token: "old" } }
+
+test "the bar hides before the recording starts" {
+    let s = recorder(Choices { countdown: 3 })
+    s.update(.Start)
+    assert s.start && s.phase == .Asking
+    s.hear(.At { stage: .Ready, done_ms: 0, at_ns: 10 * SECOND })
+    s.tick(10 * SECOND + 1)
+    assert s.phase == .Counting && s.count() == 3 && !s.hidden
+    s.tick(13 * SECOND)
+    assert s.phase == .Hiding && s.hidden && s.orders.len() == 0
+    s.tick(14 * SECOND)
+    assert s.orders == [Order.Go]
+    // The start goes out only once.
+    s.tick(15 * SECOND)
+    assert s.orders.len() == 1
+    s.hear(.At { stage: .Recording, done_ms: 0, at_ns: 15 * SECOND })
+    s.tick(17 * SECOND)
+    assert s.elapsed_ms() == 2000
+}
+
+test "the bar stays when nothing else can stop the recording" {
+    let s = recorder(Choices { countdown: 0, hide: .Some(true) })
+    s.controlled = false
+    s.hear(.At { stage: .Ready, done_ms: 0, at_ns: SECOND })
+    s.tick(SECOND)
+    assert !s.hidden && s.orders == [Order.Go]
+}
+
+test "a closed window saves the recording, and an error brings the settings back" {
+    let s = recorder(Choices {})
+    s.hear(.At { stage: .Recording, done_ms: 0, at_ns: 0 })
+    s.hidden = true
+    s.update(.Cancel)
+    assert s.orders == [Order.Stop]
+    s.hear(.Failed { why: "no space", token: "new" })
+    assert s.phase == .Setup && s.message == "no space" && s.token == "new" && !s.hidden
+    s.update(.Cancel)
+    assert s.phase == .Over
+}
+
+test "restart and discard ask first" {
+    let s = recorder(Choices {})
+    s.update(.Ask { order: .Discard })
+    assert s.ask is .None
+    s.hear(.At { stage: .Paused, done_ms: 700, at_ns: 0 })
+    s.update(.Ask { order: .Discard })
+    assert s.orders.len() == 0
+    s.update(.Keep)
+    s.update(.Sure)
+    assert s.orders.len() == 0
+    s.update(.Ask { order: .Restart })
+    s.update(.Sure)
+    assert s.orders == [Order.Restart]
+}
+
+test "another kind of source forgets the saved screen" {
+    let s = recorder(Choices {})
+    s.area = .Some(ScreenArea { x: 0, y: 0, w: 10, h: 10, image_w: 100, image_h: 100 })
+    assert s.source() == .Area
+    s.update(.Source { source: .Screen })
+    assert s.token == "old" && s.source() == .Screen
+    s.update(.Source { source: .Window })
+    assert s.token == "" && s.source() == .Window && !s.will_hide()
+}
+
+priv fn cutter() -> CutterState {
+    let s = CutterState { first: ui.app.Size { w: 1120.0, h: 736.0 } }
+    s.open(Clip { path: "/a/b.mp4", duration_ms: 10_000, w: 1920, h: 1080, sound: true })
+    s
+}
+
+test "the video editor plays, trims and scrubs" {
+    let s = cutter()
+    s.update(.Play)
+    assert s.playing && s.work == [Do.Play]
+    // A click on the track moves there and goes on.
+    s.update(.LineDown { x: s.track_w() / 2.0 })
+    assert !s.playing && s.at == 150
+    s.update(.Up)
+    assert s.playing && s.work == [Do.Play, Do.Pause, Do.Play]
+    s.update(.TrimStart)
+    assert !s.playing && s.cut.span == Span { start: 150, end: 300 }
+    s.update(.Step { by: -900 })
+    assert s.at == 0
+    // Outside of the part, playback starts at its start.
+    s.update(.Play)
+    assert s.at == 150
+    // The handle is left of the start.
+    let x = s.clip.x_of(150, s.track_w())
+    s.update(.LineDown { x: x - 6.0 })
+    s.update(.LineMove { x: x - 6.0 + s.clip.x_of(30, s.track_w()) })
+    s.update(.Up)
+    assert s.cut.span == Span { start: 180, end: 300 } && s.at == 180 && !s.playing
+}
+
+test "an export blocks the editor, and closing asks" {
+    let s = cutter()
+    s.update(.Export)
+    assert s.progress == .Some(0u32) && s.work == [Do.Export]
+    s.update(.TrimStart)
+    s.update(.Play)
+    assert !s.playing && s.cut.span.start == 0
+    s.update(.Close)
+    assert s.ask_close && !s.over
+    s.update(.CloseNow)
+    assert s.over && s.work == [Do.Export, Do.Halt]
+}
+
+test "a small crop drops a size that is too large" {
+    let s = cutter()
+    s.update(.Size { scale: .P720 })
+    s.update(.Crop)
+    let r = s.view()
+    s.update(.ViewDown { x: r.x, y: r.y })
+    s.update(.ViewMove { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    s.update(.Up)
+    assert s.crop() == desk.CropBox { x: 960, y: 540, w: 960, h: 540 }
+    assert s.cut.scale == .Original
+}
+
+test "an error of the recorder becomes a sentence" {
+    let sound = "Setting pipeline to PAUSED ...\nERROR: from element /GstPipeline:pipeline0/GstPulseSrc:pulsesrc0: Failed to connect stream: No such entity\nAdditional debug info:\n../ext/pulse/pulsesrc.c(1977)"
+    assert short_reason(sound) == "Cannot record sound. Turn it off and try again."
+    let disk = "ERROR: from element /GstPipeline:pipeline0/GstFileSink:filesink0: Could not write to resource.\nAdditional debug info:\nx"
+    assert short_reason(disk) == "Could not write to resource."
+    assert short_reason("WARNING: erroneous pipeline: no element \"x\"\n") == "WARNING: erroneous pipeline: no element \"x\""
+    assert short_reason("ERROR: from element broken") == "from element broken"
+    let cut = "GstPulseSrc:pulsesrc0\nERROR: pipeline doesn't want to preroll.\nERROR: from element /GstPipeline:pipeline0/GstPulseSrc:pulsesrc0: Internal data stream error."
+    assert short_reason(cut).starts_with("Cannot record sound.")
+    assert short_reason("ERROR: pipeline doesn't want to preroll.\nERROR: from element /GstPipeline:p/GstFileSink:f: Disk full.") == "Disk full."
+    assert short_reason("") == ""
+}

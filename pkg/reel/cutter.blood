@@ -1,0 +1,305 @@
+/// The state of the video editor and what its messages do. The loop and the workers are in `cutter_window.blood`.
+namespace reel
+
+@derive(Copy, Eq, Show) enum Scene { Empty, Loading, Broken, Ready }
+
+@derive(Copy, Eq) enum Drag {
+    None
+    Seek
+    /// The distance between the pointer and the edge at the start of the drag.
+    Start { off: f32 }
+    End { off: f32 }
+    Crop { grip: Grip, from: desk.CropBox, x: f32, y: f32 }
+}
+
+@derive(Copy, Eq) enum CutMsg {
+    Play
+    Step { by: i64 }
+    ToStart
+    ToEnd
+    TrimStart
+    TrimEnd
+    TrimReset
+    /// The pointer on the timeline.
+    LineDown { x: f32 }
+    LineMove { x: f32 }
+    /// The pointer on the picture.
+    ViewDown { x: f32, y: f32 }
+    ViewMove { x: f32, y: f32 }
+    Up
+    Speed { speed: f64 }
+    Size { scale: Scale }
+    Format { format: desk.ExportFormat }
+    Mute { on: bool }
+    Crop
+    CropReset
+    Export
+    Halt
+    Open
+    Close
+    /// Stop the export and close.
+    CloseNow
+    CloseNot
+    Escape
+}
+
+/// Work for the loop.
+@derive(Copy, Eq) enum Do { Play, Pause, Export, Halt }
+
+struct Notice { pub text: str, pub bad: bool = false, pub until_ns: u64 = 0 }
+
+const CUT_TOP: f32 = 52.0
+const CUT_SIDE: f32 = 288.0
+const CUT_BAR: f32 = 48.0
+const CUT_LINE: f32 = 84.0
+/// The space on each side of the track. A trim handle fits in it.
+const TRACK_PAD: f32 = 28.0
+const TRACK_H: f32 = 56.0
+const HANDLE_W: f32 = 12.0
+
+struct CutterState {
+    pub scene: Scene = .Empty
+    pub clip: Clip = Clip {}
+    /// The path of a file that did not open, and the reason.
+    pub bad_path: str = ""
+    pub why: str = ""
+    pub cut: Montage = Montage {}
+    /// The frame that shows.
+    pub at: u64 = 0
+    pub playing: bool = false
+    /// Play again after the drag.
+    pub resume: bool = false
+    pub cropping: bool = false
+    pub drag: Drag = .None
+    pub shot: ui.ImageId = ui.ImageId { raw: 0 }
+    pub thumbs: Vec<ui.ImageId> = []
+    /// The number of small pictures that show.
+    pub cells: u32 = 0
+    /// The size and the scale of the window.
+    pub w: f32 = 1120.0
+    pub h: f32 = 736.0
+    pub scale: f32 = 1.0
+    pub first: ui.app.Size
+    /// The progress of the export, 0 to 1000.
+    pub progress: Option<u32> = .None
+    pub ask_close: bool = false
+    pub notice: Option<Notice> = .None
+    pub work: Vec<Do> = []
+    pub made: Vec<str> = []
+    /// Show the file dialog.
+    pub choose: bool = false
+    pub over: bool = false
+}
+
+/// The last part of a path.
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Starts with a new video.
+fn CutterState.open(mut s: CutterState, c: Clip) {
+    s.clip = c.clone()
+    s.scene = .Ready
+    s.cut = Montage { span: Span { start: 0, end: c.frames() }, format: if c.path.ends_with(".webm") { .Webm } else if c.path.ends_with(".gif") { .Gif } else { .Mp4 } }
+    s.at = 0
+    s.playing = false
+    s.cropping = false
+    s.drag = .None
+    s.notice = .None
+}
+
+fn CutterState.track_w(s: CutterState) -> f32 { std.f32.max(s.w - TRACK_PAD * 2.0, 0.0) }
+
+/// The size of the area around the picture.
+fn CutterState.stage(s: CutterState) -> (f32, f32) {
+    (std.f32.max(s.w - CUT_SIDE, 0.0), std.f32.max(s.h - CUT_TOP - CUT_BAR - CUT_LINE, 0.0))
+}
+
+/// The place of the picture in that area.
+fn CutterState.view(s: CutterState) -> Spot {
+    let (w, h) = s.stage()
+    let (pw, ph) = fit_in(s.clip.w.to_f32(), s.clip.h.to_f32(), w - 48.0, h - 48.0, 2.0)
+    Spot { x: std.f32.floor((w - pw) / 2.0), y: std.f32.floor((h - ph) / 2.0), w: pw, h: ph }
+}
+
+/// The picture size to decode: as large as on the screen, but not larger than the video or `most`.
+fn CutterState.pixels(s: CutterState, most: f32) -> (u32, u32) {
+    let r = s.view()
+    let (vw, vh) = (s.clip.w.to_f32(), s.clip.h.to_f32())
+    let (w, h) = fit_in(vw, vh, std.f32.min(r.w * s.scale, most), std.f32.min(r.h * s.scale, most), 1.0)
+    (even(w), even(h))
+}
+
+fn CutterState.crop(s: CutterState) -> desk.CropBox {
+    s.cut.crop ?? desk.CropBox { x: 0, y: 0, w: s.clip.w / 2 * 2, h: s.clip.h / 2 * 2 }
+}
+
+/// The crop box in the coordinates of the area around the picture.
+fn CutterState.crop_spot(s: CutterState) -> Spot {
+    let r = s.view()
+    let k = r.w / std.f32.max(s.clip.w.to_f32(), 1.0)
+    let b = s.crop()
+    Spot { x: r.x + b.x.to_f32() * k, y: r.y + b.y.to_f32() * k, w: b.w.to_f32() * k, h: b.h.to_f32() * k }
+}
+
+/// Whether the result has sound.
+fn CutterState.loud(s: CutterState) -> bool { s.clip.sound && !s.cut.mute && s.cut.format != .Gif }
+
+fn CutterState.pause(mut s: CutterState) {
+    if s.playing { s.work.push(.Pause) }
+    s.playing = false
+}
+
+fn CutterState.play(mut s: CutterState) {
+    // From the end, it starts again.
+    if s.at + 1 >= s.cut.span.end || s.at < s.cut.span.start { s.at = s.cut.span.start }
+    s.playing = true
+    s.work.push(.Play)
+}
+
+fn CutterState.seek(mut s: CutterState, frame: u64) {
+    s.pause()
+    s.at = std.num.min(frame, s.clip.frames() - 1)
+}
+
+fn CutterState.update(mut s: CutterState, m: CutMsg) {
+    match m {
+        .Close => {
+            if s.progress is .None { s.over = true } else { s.ask_close = true }
+            return
+        }
+        .CloseNow => {
+            s.work.push(.Halt)
+            s.over = true
+            return
+        }
+        .CloseNot => {
+            s.ask_close = false
+            return
+        }
+        .Halt => {
+            s.work.push(.Halt)
+            return
+        }
+        .Open => {
+            if s.progress is .None {
+                s.pause()
+                s.choose = true
+            }
+            return
+        }
+        _ => {}
+    }
+    // The picture does not change during an export.
+    if s.scene != .Ready || s.progress.is_some() { return }
+    let c = s.clip.clone()
+    let span = s.cut.span
+    match m {
+        .Play => if s.playing { s.pause() } else { s.play() }
+        .Step { by } => {
+            let to = s.at.to_i64() + by
+            s.seek(if to < 0 { 0 } else { to.to_u64() })
+        }
+        .ToStart => s.seek(span.start)
+        .ToEnd => s.seek(span.end - 1)
+        .TrimStart => {
+            s.pause()
+            s.cut.span = c.set_start(span, s.at)
+        }
+        .TrimEnd => {
+            // The frame that shows stays in the video.
+            s.pause()
+            s.cut.span = c.set_end(span, s.at + 1)
+        }
+        .TrimReset => s.cut.span = Span { start: 0, end: c.frames() }
+        .LineDown { x } => {
+            let w = s.track_w()
+            let (a, b) = (c.x_of(span.start, w), c.x_of(span.end, w))
+            s.resume = s.playing
+            // The handles are outside of the part that stays, so they are free even for a short part.
+            if x <= a + 3.0 && x >= a - HANDLE_W - 6.0 { s.drag = .Start { off: x - a } }
+            else if x >= b - 3.0 && x <= b + HANDLE_W + 6.0 { s.drag = .End { off: x - b } }
+            else { s.drag = .Seek }
+            s.line(x)
+        }
+        .LineMove { x } => s.line(x)
+        .ViewDown { x, y } => {
+            if !s.cropping {
+                if s.view().holds(x, y) { s.update(.Play) }
+            } else if grip_at(s.crop_spot(), x, y) is .Some(grip) {
+                s.drag = .Crop { grip, from: s.crop(), x, y }
+            }
+        }
+        .ViewMove { x, y } => if s.drag is .Crop { grip, from, x: x0, y: y0 } {
+            let k = c.w.to_f32() / std.f32.max(s.view().w, 1.0)
+            let b = drag_crop(from, grip, (x - x0) * k, (y - y0) * k, c.w, c.h)
+            s.cut.crop = if b == whole(c) { .None } else { .Some(b) }
+            s.keep_scale()
+        }
+        .Up => {
+            if s.drag is .Seek && s.resume { s.play() }
+            s.drag = .None
+            s.resume = false
+        }
+        .Speed { speed } => {
+            s.cut.speed = speed
+            s.again()
+        }
+        .Size { scale } => {
+            s.cut.scale = scale
+            s.keep_scale()
+        }
+        .Format { format } => {
+            s.cut.format = format
+            s.again()
+        }
+        .Mute { on } => {
+            s.cut.mute = on
+            s.again()
+        }
+        .Crop => s.cropping = !s.cropping
+        .CropReset => s.cut.crop = .None
+        .Export => {
+            s.pause()
+            s.cropping = false
+            s.notice = .None
+            s.progress = .Some(0)
+            s.work.push(.Export)
+        }
+        .Escape => s.cropping = false
+        _ => {}
+    }
+}
+
+/// The crop box of the whole picture.
+fn whole(c: Clip) -> desk.CropBox { desk.CropBox { x: 0, y: 0, w: c.w / 2 * 2, h: c.h / 2 * 2 } }
+
+/// Playback starts again with the new settings.
+priv fn CutterState.again(mut s: CutterState) {
+    if s.playing { s.work.push(.Play) }
+}
+
+/// A small crop can be too small for the size preset.
+priv fn CutterState.keep_scale(mut s: CutterState) {
+    let (w, h) = s.cut.shape(s.clip)
+    if !s.cut.scale.fits(w, h) { s.cut.scale = .Original }
+}
+
+/// Moves what the pointer holds on the timeline.
+priv fn CutterState.line(mut s: CutterState, x: f32) {
+    let c = s.clip.clone()
+    let w = s.track_w()
+    match s.drag {
+        .Seek => s.seek(c.at_x(x, w))
+        .Start { off } => {
+            s.cut.span = c.set_start(s.cut.span, c.edge_at(x - off, w))
+            s.seek(s.cut.span.start)
+        }
+        .End { off } => {
+            s.cut.span = c.set_end(s.cut.span, c.edge_at(x - off, w))
+            s.seek(s.cut.span.end - 1)
+        }
+        _ => {}
+    }
+}

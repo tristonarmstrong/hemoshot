@@ -1,0 +1,6 @@
+namespace recorder
+
+test "an older state file keeps its token" {
+    let m = std.json.decode<Memory>("{\"token\":\"t\",\"window\":true,\"countdown\":5,\"scroll_token\":\"s\"}")?
+    assert m.token == "t" && m.window && m.countdown == 5
+}

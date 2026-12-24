@@ -1,0 +1,125 @@
+/// The frames of the cast, from `gst-launch-1.0`, as raw RGBA files in a private folder.
+namespace scroll
+
+/// A running program that writes frames.
+linear struct Grab {
+    child: std.sys.IoChild
+    dir: str
+    /// The start of the name of each file of this capture.
+    prefix: str
+    w: u32
+    h: u32
+    /// The number of the next frame file to read.
+    next: u64 = 0
+}
+
+fn frame_size(node: u32) -> Option<(u32, u32)> needs { std.sys.Process } {
+    let argv: Vec<str> = [
+        "gst-launch-1.0", "-v", "pipewiresrc", "path=$node", "keepalive-time=500",
+        "!", "videoconvert", "!", "identity", "eos-after=2", "!", "fakesink", "sync=false",
+    ]
+    try {
+        let r = desk.run_status(argv, 8)?
+        parse_frame_size(std.bytes.to_str(r.out.view_of()) ?? "")
+    } catch {
+        desk.Error.Missing { .. } | desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => .None
+    }
+}
+
+/// The command that writes the frames of the part `c` of a stream of the size `frame`.
+priv fn grab_command(node: u32, c: Crop, frame: (u32, u32), start: str) -> std.sys.Command {
+    let cmd = std.sys.command("gst-launch-1.0")
+    let args: Vec<str> = [
+        "-q", "pipewiresrc", "path=$node", "do-timestamp=true",
+        // Send the last frame again while the screen does not change.
+        "keepalive-time=100",
+        "!", "videorate", "!", "video/x-raw,framerate=10/1",
+        "!", "videocrop", "left=${c.x}", "top=${c.y}", "right=${frame.0 - c.x - c.w}", "bottom=${frame.1 - c.y - c.h}",
+        "!", "videoconvert", "!", "video/x-raw,format=RGBA",
+        "!", "multifilesink", "location=$start%08d.rgba", "max-files=8", "sync=false",
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd
+}
+
+/// The start of the file names of one capture. The folder is in the runtime folder of the session,
+/// which only this user can read. Other parts of the app can have files there.
+priv fn new_prefix() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !root.starts_with("/") { fail std.sys.io(.NotFound, "XDG_RUNTIME_DIR") }
+    let dir = std.path.join(root, "bloodshot")
+    std.sys.Fs.make_dir_all(dir)?
+    (dir, "scroll-${std.sys.Clock.now()}-")
+}
+
+/// Removes a file if it can. False if it cannot, for example because the program removed it first.
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes all files of one capture, with the files that the program did not finish.
+priv fn remove_frames(dir: str, prefix: str) needs { std.sys.Fs } {
+    let names: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in names {
+        if e.name.starts_with(prefix) { let _ = remove_quiet(std.path.join(dir, e.name)) }
+    }
+}
+
+fn start_grab(node: u32, c: Crop, frame: (u32, u32)) -> Grab needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let (dir, prefix) = new_prefix()?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    let child = std.sys.spawn_io(grab_command(node, c, frame, "$dir/$prefix"), options)?
+    Grab { child: move child, dir, prefix, w: c.w, h: c.h }
+}
+
+fn Grab.running(mut g: Grab) -> bool {
+    try { g.child.try_wait()?.is_none() } catch { std.sys.IoError { .. } => false }
+}
+
+/// The number in a name such as `scroll-12-00000034.rgba`, after the prefix.
+priv fn frame_number(name: str, prefix: str) -> Option<u64> {
+    if !name.starts_with(prefix) || !name.ends_with(".rgba") { return .None }
+    let n: Option<u64> = try std.num.parse_u64(name[prefix.len()..name.len() - 5].clone())
+    n
+}
+
+/// The oldest frame that was not read. The program removes old files, so frames can be missing.
+fn Grab.take(mut g: Grab) -> Option<image.Image> needs { std.sys.Fs } {
+    let found: Option<u64> = .None
+    let name: str = ""
+    try {
+        for e in std.sys.Fs.list(g.dir)? {
+            let .Some(n) = frame_number(e.name, g.prefix) else { continue }
+            if n >= g.next && (found is .None || n < (found ?? 0)) {
+                found = .Some(n)
+                name = e.name.clone()
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let .Some(n) = found else { return .None }
+    let data: Vec<u8> = std.sys.Fs.read(std.path.join(g.dir, name)) catch {
+        std.sys.IoError { .. } => {
+            g.next = n + 1
+            return .None
+        }
+    }
+    // A short file is not complete. Read it again later.
+    if data.len() != g.w.to_u64() * g.h.to_u64() * 4 { return .None }
+    g.next = n + 1
+    .Some(image.Image { w: g.w, h: g.h, pixels: move data })
+}
+
+/// Stops the program and removes the files.
+fn stop_grab(move g: Grab) needs { std.sys.Fs, std.sys.Process } {
+    let Grab { child, dir, prefix, .. } = move g
+    child.abort()
+    remove_frames(dir, prefix)
+}

@@ -1,0 +1,53 @@
+namespace reel
+
+test "control words" {
+    for c in [Control.Stop, .Pause, .Discard] { assert parse_control("${c.word()}\n") == .Some(c) }
+    assert parse_control("").is_none()
+    assert parse_control("stop now").is_none()
+}
+
+/// The checks while `c` holds the lock of `dir`.
+priv fn check_claimed(c: Claim, dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    assert is_active_in(dir)
+    assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+    assert std.sys.Fs.stat("$dir/record.lock")?.mode & 0o777 == 0o600
+    let second = try {
+        release_claim(claim(dir)?)
+        "claimed"
+    } catch { e => e.message() }
+    assert second == Error.Busy.message()
+
+    assert next_control(c).is_none()
+    std.sys.write_text("$dir/record.cmd", "pause")?
+    assert next_control(c) == .Some(.Pause)
+    assert next_control(c).is_none()
+
+    // Nobody answers: the sender gives up and removes its command.
+    let sent = try send_to(dir, .Stop)
+    assert sent is .Err(.Failed(_))
+    assert !std.sys.Fs.exists("$dir/record.cmd")?
+}
+
+test "claim, commands and old files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reel")?
+        defer tmp.close_quiet()
+        let dir = std.path.join(tmp.path(), "bloodshot")
+        assert !is_active_in(dir)
+        let sent = try send_to(dir, .Stop)
+        assert sent is .Err(.NotRecording)
+
+        let c = claim(dir)?
+        let checked = try check_claimed(c, dir)
+        release_claim(move c)
+        assert checked.is_ok()
+
+        // The files of an ended process stay, and they block nothing.
+        assert !is_active_in(dir)
+        std.sys.write_text("$dir/record.cmd", "discard")?
+        let again = claim(dir)?
+        let old = next_control(again)
+        release_claim(move again)
+        assert old.is_none()
+    }
+}

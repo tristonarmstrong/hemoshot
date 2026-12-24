@@ -1,0 +1,326 @@
+/// Pixels and coverage. All colors here are premultiplied RGBA8 in one little-endian `u32`.
+namespace paint
+
+pub struct Canvas {
+    priv w: u64
+    priv h: u64
+    priv px: Vec<u8>
+}
+
+priv const LANES: u32 = 0x00ff_00ff
+
+/// Each channel of `p` times `a / 255`, rounded.
+@inline @overflow(wrap)
+priv fn scaled(p: u32, a: u32) -> u32 {
+    let rb = (p & LANES) * a + 0x0080_0080
+    let ga = ((p >> 8) & LANES) * a + 0x0080_0080
+    (((rb + ((rb >> 8) & LANES)) >> 8) & LANES) | ((ga + ((ga >> 8) & LANES)) & 0xff00_ff00)
+}
+
+/// `scaled` for four pixels.
+@inline @overflow(wrap)
+priv fn scaled4(p: simd<u32, 4>, a: simd<u32, 4>) -> simd<u32, 4> {
+    let lanes = std.simd.u32x4.splat(LANES)
+    let half = std.simd.u32x4.splat(0x0080_0080)
+    let eight = std.simd.u32x4.splat(8)
+    let rb = (p & lanes) * a + half
+    let ga = ((p >> eight) & lanes) * a + half
+    (((rb + ((rb >> eight) & lanes)) >> eight) & lanes)
+        | ((ga + ((ga >> eight) & lanes)) & std.simd.u32x4.splat(0xff00_ff00))
+}
+
+priv fn premultiplied(c: mark.Ink) -> u32 {
+    let raw = c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | 0xff00_0000
+    scaled(raw, c.a.to_u32())
+}
+
+/// Put `src` over one pixel. `cover` is 0 to 255.
+@inline @overflow(wrap)
+priv fn blend(mut px: [u8], at: u64, src: u32, cover: u32) {
+    let s = scaled(src, cover)
+    let d = scaled(std.bytes.load_u32_le(px, at), 255 - (s >> 24))
+    put(mut px, at, s + d)
+}
+
+@inline
+priv fn put(mut px: [u8], at: u64, v: u32) {
+    px[at] = v.to_u8()
+    px[at + 1] = (v >> 8).to_u8()
+    px[at + 2] = (v >> 16).to_u8()
+    px[at + 3] = (v >> 24).to_u8()
+}
+
+/// Put one color over `count` pixels that start at byte `at`.
+@overflow(wrap)
+priv fn blend_run(mut px: [u8], at: u64, count: u64, src: u32, cover: u32) {
+    let s = scaled(src, cover)
+    if s == 0 { return }
+    let back = std.simd.u32x4.splat(255 - (s >> 24))
+    let front = std.simd.u32x4.splat(s)
+    let i = at
+    let end = at + count * 4
+    while i + 16 <= end {
+        let d = std.simd.u32x4.load(px, i)
+        std.simd.u32x4.store(front + scaled4(d, back), mut px, i)
+        i += 16
+    }
+    while i < end {
+        blend(mut px, i, src, cover)
+        i += 4
+    }
+}
+
+@derive(Copy)
+priv struct Edge { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// Closed outlines. Overlap counts once; an outline in the opposite direction makes a hole.
+priv struct Path { edges: Vec<Edge> = [] }
+
+priv fn add_outline(mut p: Path, pts: Vec<mark.Pt>, hole: bool) {
+    let n = pts.len()
+    if n < 3 { return }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[if i + 1 == n { 0 } else { i + 1 }]
+        if a.y != b.y {
+            p.edges.push(if hole { Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y } } else { Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y } })
+        }
+    }
+}
+
+priv const BAND: u64 = 64
+priv const TILE: u64 = 16
+
+/// The working memory for one band of rows. `sum` has two spare columns.
+priv struct Band {
+    w: u64
+    wf: f32
+    pitch: u64
+    tiles: u64
+    sum: Vec<f32>
+    used: Vec<u8>
+}
+
+/// Add the signed area of one edge piece. Coordinates are relative to the band, and `ya < yb`.
+@overflow(wrap)
+priv fn add_edge(mut b: Band, xa: f32, ya: f32, xb: f32, yb: f32, dir: f32) {
+    if !(ya < yb) || (xa >= b.wf && xb >= b.wf) { return }
+    if (xa < 0.0 && xb > 0.0) || (xa > 0.0 && xb < 0.0) {
+        let ym = std.f32.clamp(ya - xa * (yb - ya) / (xb - xa), ya, yb)
+        add_edge(mut b, xa, ya, 0.0, ym, dir)
+        add_edge(mut b, 0.0, ym, xb, yb, dir)
+        return
+    }
+    if (xa < b.wf && xb > b.wf) || (xa > b.wf && xb < b.wf) {
+        let ym = std.f32.clamp(ya + (b.wf - xa) * (yb - ya) / (xb - xa), ya, yb)
+        add_edge(mut b, xa, ya, b.wf, ym, dir)
+        add_edge(mut b, b.wf, ym, xb, yb, dir)
+        return
+    }
+    let slope = (xb - xa) / (yb - ya)
+    let row = ya.to_u64()
+    let x = std.f32.clamp(xa, 0.0, b.wf)
+    let y = ya
+    while y < yb && row < BAND {
+        let next = std.f32.min((row + 1).to_f32(), yb)
+        let xn = std.f32.clamp(xa + (next - ya) * slope, 0.0, b.wf)
+        let d = (next - y) * dir
+        let lo = std.f32.min(x, xn)
+        let hi = std.f32.max(x, xn)
+        let first = lo.to_u64()
+        let last = hi.ceil().to_u64()
+        let at = row * b.pitch + first
+        let f = lo - first.to_f32()
+        if last <= first + 1 {
+            let right = d * ((lo + hi) * 0.5 - first.to_f32())
+            b.sum[at] += d - right
+            b.sum[at + 1] += right
+        } else {
+            let s = 1.0 / (hi - lo)
+            let g = hi - last.to_f32() + 1.0
+            let head = 0.5 * s * (1.0 - f) * (1.0 - f)
+            let tail = 0.5 * s * g * g
+            let n = last - first
+            b.sum[at] += d * head
+            if n == 2 {
+                b.sum[at + 1] += d * (1.0 - head - tail)
+            } else {
+                let second = s * (1.5 - f)
+                b.sum[at + 1] += d * (second - head)
+                for i in 2..n - 1 { b.sum[at + i] += d * s }
+                let before = second + (n - 3).to_f32() * s
+                b.sum[at + n - 1] += d * (1.0 - before - tail)
+            }
+            b.sum[at + n] += d * tail
+        }
+        for t in first / TILE..=(last + 1) / TILE { b.used[row * b.tiles + t] = 1 }
+        x = xn
+        y = next
+        row += 1
+    }
+}
+
+/// Calculate the exact area coverage of `path` in a `w` by `h` area.
+/// `emit` gets runs: row, first column, column count, coverage 1 to 255.
+priv fn scan(path: Path, w: u64, h: u64, emit: (u64, u64, u64, u32) -> ()) {
+    if path.edges.is_empty() || w == 0 || h == 0 { return }
+    let top: f32 = h.to_f32()
+    let low: f32 = 0.0
+    for e in path.edges {
+        top = std.f32.min(top, std.f32.min(e.y0, e.y1))
+        low = std.f32.max(low, std.f32.max(e.y0, e.y1))
+    }
+    let y0 = top.to_u64()
+    let end = std.num.min(low.ceil().to_u64(), h)
+    if y0 >= end { return }
+    let pitch = w + 2
+    let tiles = pitch / TILE + 1
+    let b = Band { w, wf: w.to_f32(), pitch, tiles, sum: Vec.filled<f32>(pitch * BAND, 0.0), used: std.Vec.zeroed_u8(tiles * BAND) }
+    while y0 < end {
+        let rows = std.num.min(BAND, end - y0)
+        let lo = y0.to_f32()
+        let hi = (y0 + rows).to_f32()
+        for e in path.edges {
+            let down = e.y0 < e.y1
+            let a = if down { e } else { Edge { x0: e.x1, y0: e.y1, x1: e.x0, y1: e.y0 } }
+            if a.y1 <= lo || a.y0 >= hi { continue }
+            let slope = (a.x1 - a.x0) / (a.y1 - a.y0)
+            let ya = std.f32.max(a.y0, lo)
+            let yb = std.f32.min(a.y1, hi)
+            let xa = if a.y0 < lo { a.x0 + (lo - a.y0) * slope } else { a.x0 }
+            let xb = if a.y1 > hi { a.x0 + (hi - a.y0) * slope } else { a.x1 }
+            add_edge(mut b, xa, ya - lo, xb, yb - lo, if down { 1.0 } else { -1.0 })
+        }
+        for r in 0..rows {
+            let acc: f32 = 0.0
+            for t in 0..tiles {
+                let from = t * TILE
+                if from >= pitch { break }
+                let slot = r * tiles + t
+                if b.used[slot] == 0 {
+                    let cover = to_cover(acc)
+                    if cover != 0 && from < w { emit(y0 + r, from, std.num.min(TILE, w - from), cover) }
+                    continue
+                }
+                b.used[slot] = 0
+                for x in from..std.num.min(from + TILE, pitch) {
+                    let at = r * pitch + x
+                    acc += b.sum[at]
+                    b.sum[at] = 0.0
+                    let cover = to_cover(acc)
+                    if cover != 0 && x < w { emit(y0 + r, x, 1, cover) }
+                }
+            }
+        }
+        y0 += rows
+    }
+}
+
+@inline
+priv fn to_cover(acc: f32) -> u32 { (std.f32.min(acc.abs(), 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn fill(mut c: Canvas, path: Path, ink: u32) {
+    let w = c.w
+    scan(path, w, c.h) { y, x, n, cover =>
+        if n == 1 {
+            blend(mut c.px, (y * w + x) * 4, ink, cover)
+        } else {
+            blend_run(mut c.px, (y * w + x) * 4, n, ink, cover)
+        }
+    }
+}
+
+/// Coverage for a part of the canvas. Overlap keeps the largest value, so a stroke has one tone.
+priv struct Mask {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    a: Vec<u8>
+}
+
+/// An empty mask around `r`, clipped to the canvas.
+priv fn mask_around(c: Canvas, r: mark.Rect) -> Mask {
+    let x = std.num.min(r.x.floor().to_u64(), c.w)
+    let y = std.num.min(r.y.floor().to_u64(), c.h)
+    let w = std.num.min(r.right().ceil().to_u64(), c.w).saturating_sub(x)
+    let h = std.num.min(r.bottom().ceil().to_u64(), c.h).saturating_sub(y)
+    Mask { x, y, w, h, a: std.Vec.zeroed_u8(w * h) }
+}
+
+/// Add a line with round ends to the mask.
+priv fn add_capsule(mut m: Mask, a: mark.Pt, b: mark.Pt, r: f32) {
+    let ox = m.x.to_f32()
+    let oy = m.y.to_f32()
+    let ax = a.x - ox
+    let ay = a.y - oy
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let reach = r + 1.0
+    let x0 = (std.f32.min(ax, ax + vx) - reach).to_u64()
+    let y0 = (std.f32.min(ay, ay + vy) - reach).to_u64()
+    let x1 = std.num.min((std.f32.max(ax, ax + vx) + reach).ceil().to_u64(), m.w)
+    let y1 = std.num.min((std.f32.max(ay, ay + vy) + reach).ceil().to_u64(), m.h)
+    let len2 = vx * vx + vy * vy
+    let inv: f32 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+    let far2 = reach * reach
+    let solid = std.f32.max(r - 0.5, 0.0)
+    let solid2 = if r > 0.5 { solid * solid } else { -1.0 }
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5 - ay
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5 - ax
+            let t = std.f32.min(std.f32.max((px * vx + py * vy) * inv, 0.0), 1.0)
+            let dx = px - vx * t
+            let dy = py - vy * t
+            let d2 = dx * dx + dy * dy
+            if d2 >= far2 { continue }
+            let v: u8 = 255
+            if d2 > solid2 {
+                // The overlap of a pixel-wide window with the stroke.
+                let d = d2.sqrt()
+                let over = std.f32.min(r, d + 0.5) - std.f32.max(-r, d - 0.5)
+                v = (std.f32.min(std.f32.max(over, 0.0), 1.0) * 255.0 + 0.5).to_u8()
+            }
+            let at = y * m.w + x
+            if v > m.a[at] { m.a[at] = v }
+        }
+    }
+}
+
+priv fn fill_mask(mut c: Canvas, m: Mask, ink: u32) {
+    for y in 0..m.h {
+        let row = y * m.w
+        let out = ((m.y + y) * c.w + m.x) * 4
+        let x: u64 = 0
+        while x < m.w {
+            if x + 8 <= m.w && std.bytes.load_u64_le(m.a, row + x) == 0 {
+                x += 8
+                continue
+            }
+            let v = m.a[row + x]
+            if v != 0 { blend(mut c.px, out + x * 4, ink, v.to_u32()) }
+            x += 1
+        }
+    }
+}
+
+/// Multiply the canvas with the ink, like a real highlighter.
+/// A small part is normal paint, so the mark is visible on dark images too.
+priv fn multiply_mask(mut c: Canvas, m: Mask, ink: mark.Ink) {
+    let tint: [u32; 3] = [ink.r.to_u32(), ink.g.to_u32(), ink.b.to_u32()]
+    for y in 0..m.h {
+        for x in 0..m.w {
+            let v = m.a[y * m.w + x].to_u32()
+            if v == 0 { continue }
+            let k = v * ink.a.to_u32() / 255
+            let at = ((m.y + y) * c.w + m.x + x) * 4
+            let alpha = c.px[at + 3].to_u32()
+            for i in 0..3u64 {
+                let d = c.px[at + i].to_u32()
+                let goal = (d * tint[i] * 218 + tint[i] * alpha * 37 + 32512) / 65025
+                c.px[at + i] = ((d * (255 - k) + goal * k + 127) / 255).to_u8()
+            }
+        }
+    }
+}

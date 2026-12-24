@@ -1,0 +1,11 @@
+/// The history window and the settings window.
+Package {
+    name: "shelf"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "image" }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+    ]
+    caps: [.Fs, .Env, .Process, .Stdio]
+}

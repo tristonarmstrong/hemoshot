@@ -1,0 +1,215 @@
+/// Saved images, project files and the history list.
+namespace desk
+
+priv const IMAGE_EXTENSIONS: [str; 4] = ["png", "jpg", "jpeg", "webp"]
+priv const VIDEO_EXTENSIONS: [str; 4] = ["mp4", "webm", "gif", "mkv"]
+priv const PROJECT_SUFFIX: str = ".bloodshot.json"
+
+/// The image in the given format. JPEG puts transparent pixels on white. WebP is lossless.
+pub fn encode_image(img: image.Image, format: ImageFormat, quality: u32) -> Vec<u8> fails { Error } {
+    try {
+        match format {
+            .Png => image.png_encode(img)?
+            .Jpeg => {
+                let flat = image.flatten_rgba(img, 0xffffff)?
+                image.jpeg_encode(flat, std.num.clamp(quality, 1, 100))?
+            }
+            .Webp => image.webp_encode(img)?
+        }
+    } catch {
+        _ => fail .Invalid { message: "cannot encode this image" }
+    }
+}
+
+/// Creates `path` and writes it. Fails if the file exists.
+pub fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let made = false
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+        made = true
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // Half of a file helps nobody. A file that was there before stays.
+            if made { let _ = remove_quiet(path) }
+            fail .File { path: path.clone(), message: kind.message() }
+        }
+    }
+}
+
+/// Makes the folder and its parents, if they do not exist.
+pub fn make_folder(dir: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: dir.clone(), message: kind.message() }
+    }
+}
+
+/// Saves a new image in `dir` and returns its path. It never replaces an image or a project.
+pub fn save_image(img: image.Image, dir: str, stem: str, format: ImageFormat, quality: u32) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_image(img, format, quality)?
+    make_folder(dir)?
+    let taken: Vec<str> = ["png", "jpg", "jpeg", "webp", "bloodshot.json"]
+    let name = free_stem(dir, safe_name(stem), taken.view_of())
+    let path = std.path.join(dir, "$name.${format.extension()}")
+    write_new(path, bytes.view_of())?
+    path
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+    }
+}
+
+pub fn load_image(path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(path)?
+    try {
+        image.decode(bytes.view_of(), image.Caps.default())?
+    } catch {
+        _ => fail .File { path: path.clone(), message: "not an image that bloodshot can read" }
+    }
+}
+
+@derive(Eq, std.Json) pub struct Project {
+    pub version: u32 = 1
+    /// The image without annotations.
+    pub image: str = ""
+    /// The scene as JSON text.
+    pub scene: str = ""
+}
+
+priv fn strip_extension(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' { break }
+        if c == '.' {
+            // A name such as `.hidden` has no extension.
+            if i >= 2 && path.byte(i - 2) != '/' { return path[0..i - 1] }
+            break
+        }
+        i -= 1
+    }
+    path.clone()
+}
+
+/// `NAME.png` and `NAME.bloodshot.json` both give `NAME.bloodshot.json`.
+pub fn project_path(image_path: str) -> str {
+    if image_path.ends_with(PROJECT_SUFFIX) { return image_path.clone() }
+    "${strip_extension(image_path)}$PROJECT_SUFFIX"
+}
+
+pub fn load_project(path: str) -> Project needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(project_path(path))?
+    let text = std.bytes.to_str(bytes.view_of()) catch {
+        std.Malformed { .. } => fail .File { path: path.clone(), message: "not UTF-8 text" }
+    }
+    let p: Project = try {
+        std.json.decode<Project>(text)?
+    } catch {
+        std.json.Bad { .. } => fail .File { path: path.clone(), message: "not a bloodshot project" }
+    }
+    if p.version != 1 || p.image == "" { fail .File { path: path.clone(), message: "not a bloodshot project" } }
+    p
+}
+
+/// Writes the project beside `image_path`. It replaces a good project and keeps a broken one.
+pub fn save_project(image_path: str, original: str, scene: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = project_path(image_path)
+    if file_exists(path) {
+        let _ = load_project(path)?
+    }
+    let p = Project { image: original.clone(), scene: scene.clone() }
+    write_private(path, std.bytes.of_str(std.json.encode(p)).view_of())?
+    path
+}
+
+@derive(Copy, Eq) pub enum EntryKind { Image, Video, Project }
+
+pub struct Entry {
+    pub path: str = ""
+    pub kind: EntryKind = .Image
+    pub size: u64 = 0
+    /// Nanoseconds since 1970.
+    pub modified_ns: i64 = 0
+}
+
+priv fn has_extension(name: str, list: [str]) -> bool {
+    let lower = ascii_lower(name)
+    for ext in list {
+        if lower.ends_with(".$ext") { return true }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn kind_of(name: str) -> Option<EntryKind> {
+    if name.ends_with(PROJECT_SUFFIX) { return .Some(.Project) }
+    if has_extension(name, IMAGE_EXTENSIONS) { return .Some(.Image) }
+    if has_extension(name, VIDEO_EXTENSIONS) { return .Some(.Video) }
+    .None
+}
+
+/// Gives nothing for a folder, or for a file that went away.
+priv fn file_entry(path: str, kind: EntryKind) -> Option<Entry> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .File {
+            .Some(Entry { path: path.clone(), kind, size: st.len, modified_ns: st.modified.ns })
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The files of these folders, newest first. A folder that does not exist gives nothing.
+pub fn history(dirs: Vec<str>) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let seen: Vec<str> = []
+    for dir in dirs {
+        if seen.contains(dir.clone()) { continue }
+        seen.push(dir.clone())
+        let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+        for item in listed {
+            if item.name.starts_with(".") { continue }
+            let .Some(kind) = kind_of(item.name) else { continue }
+            if file_entry(std.path.join(dir, item.name), kind) is .Some(entry) {
+                out.push(Entry { path: entry.path.clone(), kind: entry.kind, size: entry.size, modified_ns: entry.modified_ns })
+            }
+        }
+    }
+    out.sort_by({ a, b =>
+        if a.modified_ns != b.modified_ns { b.modified_ns.cmp(a.modified_ns) } else { a.path.cmp(b.path) }
+    })
+    out
+}
+
+/// The format for the extension of `path`. `.None` for an unknown one.
+pub fn format_of(path: str) -> Option<ImageFormat> {
+    let low = ascii_lower(path)
+    if low.ends_with(".png") { return .Some(.Png) }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return .Some(.Jpeg) }
+    if low.ends_with(".webp") { return .Some(.Webp) }
+    .None
+}
+
+/// Writes an image over the file at `path`. The old file stays complete until the new one is ready.
+pub fn replace_image(img: image.Image, path: str, quality: u32) needs { std.sys.Fs } fails { Error } {
+    let .Some(format) = format_of(path) else { fail .Invalid { message: "use a name that ends with .png, .jpg or .webp" } }
+    replace_file(path, encode_image(img, format, quality)?.view_of(), 0o644)?
+}

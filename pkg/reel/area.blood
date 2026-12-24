@@ -1,0 +1,119 @@
+/// From an area of the desktop picture to an area of the recorded stream.
+namespace reel
+
+/// A rectangle in pixels of a picture of the whole desktop, as a screenshot gives it.
+@derive(Copy, Eq) pub struct ScreenArea {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The size of the picture.
+    pub image_w: u32 = 0
+    pub image_h: u32 = 0
+    /// The desktop in the units of the compositor. A width of 0 means that it is not known.
+    pub desktop_x: i32 = 0
+    pub desktop_y: i32 = 0
+    pub desktop_w: u32 = 0
+}
+
+/// The stream as the portal tells it, and the real size of its frames.
+@derive(Copy, Eq) pub struct StreamShape {
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    /// The size in the units of the compositor. 0 means that it is not known.
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The size of a frame in pixels.
+    pub frame_w: u32 = 0
+    pub frame_h: u32 = 0
+}
+
+priv const SMALLEST: f64 = 8.0
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() <= 2.0 }
+
+/// The part of the stream that shows `a`. `.None` when the stream does not show it.
+/// The result is inside the stream. An area that leaves the stream loses its outer part.
+pub fn stream_area(a: ScreenArea, s: StreamShape) -> Option<desk.Area> {
+    if a.w == 0 || a.h == 0 || a.image_w == 0 || a.image_h == 0 || s.frame_w == 0 || s.frame_h == 0 { return .None }
+    let (iw, ih) = (a.image_w.to_f64(), a.image_h.to_f64())
+    let (fw, fh) = (s.frame_w.to_f64(), s.frame_h.to_f64())
+    // Where the picture shows the stream: at (ox, oy) with the size (sw, sh).
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let sw = iw
+    let sh = ih
+    if s.w > 0 && s.h > 0 && s.x is .Some(x) && s.y is .Some(y) {
+        // Picture pixels for each unit of the compositor.
+        let k = if a.desktop_w > 0 { iw / a.desktop_w.to_f64() } else { fw / s.w.to_f64() }
+        let whole = close_to(s.w.to_f64() * k, iw) && close_to(s.h.to_f64() * k, ih)
+        if !whole && !(close_to(fw, iw) && close_to(fh, ih)) {
+            sw = s.w.to_f64() * k
+            sh = s.h.to_f64() * k
+            ox = (x - a.desktop_x).to_f64() * k
+            oy = (y - a.desktop_y).to_f64() * k
+        }
+    }
+    let x0 = std.num.max((a.x.to_f64() - ox) * fw / sw, 0.0).round()
+    let y0 = std.num.max((a.y.to_f64() - oy) * fh / sh, 0.0).round()
+    let x1 = std.num.min(((a.x + a.w).to_f64() - ox) * fw / sw, fw).round()
+    let y1 = std.num.min(((a.y + a.h).to_f64() - oy) * fh / sh, fh).round()
+    if x1 - x0 < SMALLEST || y1 - y0 < SMALLEST { return .None }
+    .Some(desk.Area {
+        x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32()
+        source_w: s.frame_w, source_h: s.frame_h
+    })
+}
+
+/// A pixel of a window has at least this alpha, also in a window that is a little transparent. A shadow has less.
+priv const SOLID: u8 = 160
+
+/// The window in a frame of a window cast, without its shadow.
+///
+/// GNOME sends frames with the size of the screen. The window is at the top left, and the rest is transparent.
+/// `.None` when the window fills the frame, or when the frame shows no window.
+pub fn window_area(frame: image.Image) -> Option<desk.Area> {
+    let (w, h) = (frame.w.to_u64(), frame.h.to_u64())
+    let px = frame.pixels.view_of()
+    if w == 0 || h == 0 || px.len() != w * h * 4 { return .None }
+    let (x0, y0, x1, y1) = (w, h, 0u64, 0u64)
+    for y in 0..h {
+        let row = px[y * w * 4..(y + 1) * w * 4]
+        let left: u64 = 0
+        while left < w && row[left * 4 + 3] < SOLID { left += 1 }
+        if left == w { continue }
+        let right = w
+        while row[right * 4 - 1] < SOLID { right -= 1 }
+        x0 = std.num.min(x0, left)
+        x1 = std.num.max(x1, right)
+        if y0 == h { y0 = y }
+        y1 = y + 1
+    }
+    if x1 < x0 + SMALLEST.to_u64() || y1 < y0 + SMALLEST.to_u64() { return .None }
+    if x1 - x0 == w && y1 - y0 == h { return .None }
+    .Some(desk.Area {
+        x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32()
+        source_w: frame.w, source_h: frame.h
+    })
+}
+
+/// Reads the frame size from the output of `gst-launch-1.0 -v`.
+pub fn parse_frame_size(text: str) -> Option<(u32, u32)> {
+    for line in text.lines() {
+        if !line.contains("video/x-raw") { continue }
+        let w = caps_number(line, "width=(int)")
+        let h = caps_number(line, "height=(int)")
+        if w > 0 && h > 0 { return .Some((w, h)) }
+    }
+    .None
+}
+
+priv fn caps_number(line: str, key: str) -> u32 {
+    let at: u64 = (line.find(key) ?? return 0) + key.len()
+    let n: u32 = 0
+    while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' && n < 100_000 {
+        n = n * 10 + (line.byte(at) - '0').to_u32()
+        at += 1
+    }
+    n
+}

@@ -1,0 +1,369 @@
+/// One recording from start to end, without a window. It runs beside the window, because the
+/// desktop's dialog and the end of a file can take a long time.
+///
+/// It owns the screen cast and the GStreamer process, and it closes both on each path.
+namespace reel
+
+/// What the window asks.
+@derive(Copy, Eq, Show) enum Order {
+    /// The countdown is over.
+    Go
+    /// Pause, or continue.
+    Pause
+    Stop
+    Restart
+    Discard
+}
+
+@derive(Copy, Eq, Show) enum Stage {
+    /// The desktop shows its dialog.
+    Asking
+    /// It waits for `Go`.
+    Ready
+    Recording
+    Paused
+    Saving
+}
+
+/// What the engine tells the window. `.Saved`, `.Dropped` and `.Failed` are the last news of a recording.
+enum News {
+    /// `done_ms` was recorded before `at_ns`.
+    At { stage: Stage, done_ms: u64, at_ns: u64 }
+    Saved { path: str, warning: str, token: str }
+    Dropped { token: str }
+    Failed { why: str, token: str }
+}
+
+/// Replacements for the hardware, for tests. The app uses the default.
+struct Rig {
+    /// GStreamer elements that take the place of the screen. Empty means the real screen.
+    pub video: Vec<str> = []
+    /// Test tones take the place of the sound devices.
+    pub tones: bool = false
+}
+
+struct Plan {
+    choices: Choices
+    area: Option<ScreenArea>
+    token: str
+    folder: str
+    stem: str
+    /// The folder from `control_dir`, or "".
+    control: str
+}
+
+priv const TICK_NS: u64 = 100_000_000
+priv const WRONG_SCREEN: str = "The area is not on the screen that you chose. Choose the screen with the area."
+priv const DIALOG_MS: u64 = 300_000
+
+priv fn tell(news: std.sync.Channel<News>, stage: Stage, done_ms: u64) needs { std.sys.Clock } {
+    post(news, .At { stage, done_ms, at_ns: std.sys.Clock.now() })
+}
+
+/// The channel has no limit, so this fails only after the window is gone.
+priv fn post(news: std.sync.Channel<News>, move n: News) {
+    let _ = news.try_send(move n)
+}
+
+/// The next order, from the window or from another process. A closed window means stop and save.
+priv fn next_order(orders: std.sync.Channel<Order>, c: Claim) -> Option<Order> needs { std.sys.Fs } {
+    if next_control(c) is .Some(word) {
+        return match word {
+            .Stop => .Some(.Stop)
+            .Pause => .Some(.Pause)
+            .Discard => .Some(.Discard)
+        }
+    }
+    match orders.recv_timeout(TICK_NS) {
+        .Ok(o) => .Some(o)
+        .Err(.Timeout) => .None
+        .Err(.Closed) => .Some(.Stop)
+    }
+}
+
+/// One recording to make. The window opens the connection, because a worker thread cannot.
+linear struct Job { conn: bus.Conn, plan: Plan }
+
+/// The worker: it makes one recording for each job, until the window closes the channel.
+fn serve(jobs: std.sync.Channel<Job>, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+    loop {
+        let got = try jobs.recv()
+        match move got {
+            .Ok(job) => {
+                let Job { conn, plan } = move job
+                run_take(move conn, plan, rig, orders, news)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+fn drop_job(move job: Job) needs { bus.Wire } {
+    let Job { conn, .. } = move job
+    bus.close(move conn)
+}
+
+fn send_job(jobs: std.sync.Channel<Job>, move job: Job) needs { bus.Wire } {
+    let sent = jobs.try_send(move job)
+    match move sent {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
+    }
+}
+
+/// Closes the channel and the connections that wait in it.
+fn drop_jobs(move jobs: std.sync.Channel<Job>) needs { bus.Wire } {
+    jobs.close_drain { move job => drop_job(move job) }
+}
+
+/// Makes one recording and tells the window how it goes.
+priv fn run_take(move conn: bus.Conn, p: Plan, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+    let got = try claim(p.control)
+    let c = match move got {
+        .Ok(c) => c
+        .Err(e) => {
+            bus.close(move conn)
+            post(news, .Failed { why: e.message(), token: p.token.clone() })
+            return
+        }
+    }
+    let end = with_cast(move conn, p, rig, c, orders, news)
+    // The next recording can start as soon as the window gets the news.
+    release_claim(move c)
+    post(news, move end)
+}
+
+/// Plain words for a portal error.
+fn portal_words(e: bus.Error) -> str {
+    match e {
+        .Cancelled => "You closed the desktop's dialog."
+        .Denied(_) => "The desktop did not allow the recording."
+        .Timeout => "The desktop did not answer in time."
+        .NoBus(_) => "There is no desktop session."
+        _ => "The desktop portal failed: $e"
+    }
+}
+
+priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> News needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+    tell(news, .Asking, 0)
+    let window = p.choices.window && !(p.area.is_some() && p.choices.use_area)
+    let asked = try bus.cast_start_on(move conn, bus.CastOptions { monitors: !window, windows: window, restore_token: p.token.clone(), timeout_ms: DIALOG_MS })
+    let cast = match move asked {
+        .Ok(k) => k
+        .Err(e) => return .Failed { why: portal_words(e), token: p.token.clone() }
+    }
+    // The old token does not work any more.
+    let token = cast.restore_token.clone()
+    let end = try session(mut cast, p, rig, c, orders, news)
+    bus.cast_stop(move cast)
+    match move end {
+        .Ok(.Some(f)) => .Saved { path: f.path.clone(), warning: f.warning.clone(), token }
+        .Ok(.None) => .Dropped { token }
+        .Err(e) => {
+            let why = e.message()
+            // With the token, the desktop would choose the same wrong screen again.
+            .Failed { why: why.clone(), token: if why == WRONG_SCREEN { "" } else { token.clone() } }
+        }
+    }
+}
+
+struct Finished { path: str, warning: str = "" }
+
+/// Why a segment ended.
+@derive(Copy, Eq) priv enum Cut { Pause, Stop, Restart, Discard, CastEnded, Died }
+
+/// `.None` means that the user threw the recording away.
+priv fn session(mut cast: bus.Cast, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process } fails { Error } {
+    let area: Option<desk.Area> = if p.choices.use_area && p.area is .Some(a) { .Some(find_area(cast.stream, a, rig)?) }
+        else if p.choices.window { find_window(cast.stream.node, rig) }
+        else { .None }
+    let spec = desk.Recording {
+        node: cast.stream.node, area, fps: p.choices.fps, format: p.choices.format,
+        mic: p.choices.mic, system_audio: p.choices.system_audio
+    }
+    if spec.system_audio && !rig.tones { spec.monitor = desk.default_monitor() }
+    std.sys.Fs.make_dir_all(p.folder) catch { e => fail cannot(p.folder, e) }
+    tell(news, .Ready, 0)
+    if !wait_for_go(mut cast, c, orders)? { return .None }
+    loop {
+        let files = Files.plan(p.folder, p.stem, p.choices.format.extension())
+        let (cut, why) = record_parts(mut cast, spec, rig, mut files, c, orders, news)
+        match cut {
+            .Restart => files.drop_all()
+            .Discard => {
+                files.drop_all()
+                return .None
+            }
+            _ => {
+                tell(news, .Saving, files.done_ms)
+                return .Some(files.finish(why)?)
+            }
+        }
+    }
+}
+
+/// False when the user stops before the start.
+priv fn wait_for_go(mut cast: bus.Cast, c: Claim, orders: std.sync.Channel<Order>) -> bool needs { bus.Wire, std.sys.Fs } fails { Error } {
+    loop {
+        match next_order(orders, c) {
+            .Some(.Go) => return true
+            .Some(.Stop) | .Some(.Discard) => return false
+            _ => {}
+        }
+        if cast.has_ended() { fail .Failed("The desktop ended the screen cast.") }
+    }
+}
+
+/// Records until something other than a pause ends it. The text says why it ended early.
+priv fn record_parts(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+    loop {
+        let (cut, why) = record_part(mut cast, spec, rig, mut files, c, orders, news)
+        if cut == .CastEnded { return (cut, "") }
+        if cut != .Pause || why != "" { return (cut, why) }
+        tell(news, .Paused, files.done_ms)
+        let next: Option<Cut> = loop {
+            match next_order(orders, c) {
+                .Some(.Pause) | .Some(.Go) => break .None
+                .Some(.Stop) => break .Some(.Stop)
+                .Some(.Restart) => break .Some(.Restart)
+                .Some(.Discard) => break .Some(.Discard)
+                .None => {}
+            }
+            if cast.has_ended() { break .Some(.CastEnded) }
+        }
+        if next is .Some(cut) { return (cut, "") }
+    }
+}
+
+/// Runs one GStreamer process from start to end.
+priv fn record_part(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+    let path = files.next_part()
+    let started = try {
+        let argv = record_command(desk.Recording { output: path.clone(), ..spec.clone() }, rig)?
+        desk.start_recording(argv, path)?
+    }
+    let rec = match move started {
+        .Ok(r) => r
+        .Err(e) => return (.Died, e.message())
+    }
+    let t0 = std.sys.Clock.now()
+    tell(news, .Recording, files.done_ms)
+    let turn: u64 = 0
+    let cut: Cut = loop {
+        if !rec.running() { break .Died }
+        turn += 1
+        if turn % 4 == 0 && cast.has_ended() { break .CastEnded }
+        match next_order(orders, c) {
+            .Some(.Pause) => break .Pause
+            .Some(.Stop) => break .Stop
+            .Some(.Restart) => break .Restart
+            .Some(.Discard) => break .Discard
+            _ => {}
+        }
+    }
+    files.done_ms += (std.sys.Clock.now() - t0) / 1_000_000
+    if cut == .Restart || cut == .Discard {
+        desk.cancel_recording(move rec)
+        return (cut, "")
+    }
+    let stopped = try desk.stop_recording(move rec)
+    match move stopped {
+        .Ok(_) => (cut, if cut == .Died { "The recorder ended by itself." } else { "" })
+        .Err(e) => (cut, desk_words(e))
+    }
+}
+
+/// The command for one segment. A segment stays readable when its process dies: an MP4 file gets
+/// an index four times each second, and WebM has none at its end. `Files.finish` makes the normal file.
+priv fn record_command(r: desk.Recording, rig: Rig) -> Vec<str> fails { desk.Error } {
+    let argv = if rig.video.len() > 0 { desk.pipeline_argv(r, rig.video, false)? } else { desk.record_argv(r)? }
+    let out: Vec<str> = []
+    for a in argv {
+        if rig.tones && a.starts_with("device=") { continue }
+        if rig.tones && a == "pulsesrc" {
+            out.push("audiotestsrc")
+            out.push("is-live=true")
+            continue
+        }
+        out.push(a.clone())
+        if a == "mp4mux" { out.push("fragment-duration=250") }
+    }
+    out
+}
+
+/// The part of the stream to record. It reads the real frame size, because the portal can tell a
+/// size in other units.
+priv fn find_area(s: bus.Stream, a: ScreenArea, rig: Rig) -> desk.Area needs { std.sys.Process } fails { Error } {
+    let (w, h) = s.size ?? (0, 0)
+    let frame = frame_size(s.node, rig) ?? (std.num.max(w, 0).to_u32(), std.num.max(h, 0).to_u32())
+    let shape = StreamShape { w: std.num.max(w, 0).to_u32(), h: std.num.max(h, 0).to_u32(), frame_w: frame.0, frame_h: frame.1 }
+    if s.position is .Some(at) {
+        shape.x = .Some(at.0)
+        shape.y = .Some(at.1)
+    }
+    let .Some(area) = stream_area(a, shape) else { fail .Failed(WRONG_SCREEN) }
+    area
+}
+
+/// The place of the window in the frames of a window cast. It is fixed for the full recording, because a video has one size.
+/// If the frame gives no answer, the recording has the full frame.
+priv fn find_window(node: u32, rig: Rig) -> Option<desk.Area> needs { std.sys.Process } {
+    let argv: Vec<str> = ["gst-launch-1.0", "-q"]
+    if rig.video.len() > 0 {
+        for a in rig.video { argv.push(a.clone()) }
+    } else {
+        for a in ["pipewiresrc", "path=$node", "keepalive-time=500"] { argv.push(a.clone()) }
+    }
+    for a in ["!", "videoconvert", "!", "video/x-raw,format=RGBA", "!", "pngenc", "snapshot=true", "compression-level=1", "!", "fdsink", "fd=1"] { argv.push(a.clone()) }
+    try {
+        let r = desk.run_status(argv, 8)?
+        window_area(image.decode(r.out.view_of(), image.Caps.default())?)
+    } catch {
+        desk.Error.Missing { .. } | desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => .None
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+/// Takes one frame from the stream to read its size.
+priv fn frame_size(node: u32, rig: Rig) -> Option<(u32, u32)> needs { std.sys.Process } {
+    let argv: Vec<str> = ["gst-launch-1.0", "-v"]
+    if rig.video.len() > 0 {
+        for a in rig.video { argv.push(a.clone()) }
+    } else {
+        for a in ["pipewiresrc", "path=$node", "keepalive-time=500"] { argv.push(a.clone()) }
+    }
+    for a in ["!", "videoconvert", "!", "identity", "eos-after=2", "!", "fakesink", "sync=false"] { argv.push(a.clone()) }
+    try {
+        let r = desk.run_status(argv, 8)?
+        parse_frame_size(std.bytes.to_str(r.out.view_of()) ?? "")
+    } catch {
+        desk.Error.Missing { .. } | desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => .None
+    }
+}
+
+/// The useful line of a GStreamer or ffmpeg message, in words for the user.
+/// A sound device that does not work gets its own sentence. The text can start in the middle of the
+/// messages, so the line with the cause can be missing.
+fn short_reason(text: str) -> str {
+    if text.contains("GstPulseSrc") {
+        return "Cannot record sound. Turn it off and try again."
+    }
+    let last: str = ""
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line == "" || line.contains("libva") || line.starts_with("Additional debug info") || line.contains("doesn't want to preroll") { continue }
+        if line.contains("ERROR: ") { return plain_reason(line[(line.find("ERROR: ") ?? 0) + 7..].clone()) }
+        last = line
+    }
+    plain_reason(last)
+}
+
+/// Removes "from element ...:".
+priv fn plain_reason(line: str) -> str {
+    let from = line.find("from element ") ?? line.len()
+    if from == line.len() { return line.clone() }
+    // The path of the element has a colon, but no colon with a space after it.
+    let end = line.find_from(": ", from) ?? line.len()
+    if end == line.len() { return line.clone() }
+    line[end + 2..].clone()
+}

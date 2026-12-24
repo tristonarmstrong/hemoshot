@@ -1,0 +1,27 @@
+/// Errors of this package.
+namespace desk
+
+pub enum Error {
+    /// The external program is not installed or not on PATH.
+    Missing { program: str },
+    /// The program ran and reported a failure.
+    Failed { program: str, message: str },
+    /// A file operation failed.
+    File { path: str, message: str },
+    /// Input that this package does not accept.
+    Invalid { message: str },
+}
+
+/// One line for the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Missing { program } => "$program is not installed or not on PATH"
+        .Failed { program, message } => "$program failed: $message"
+        .File { path, message } => "$path: $message"
+        .Invalid { message } => message.clone()
+    }
+}
+
+priv fn file_error(e: std.sys.IoError) -> Error {
+    .File { path: e.path.clone(), message: e.kind.message() }
+}

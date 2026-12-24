@@ -1,0 +1,121 @@
+/// The entry point. Each command loads the settings, does one job, and returns an exit status.
+namespace bloodshot
+
+/// The full path of this program. GNOME starts a shortcut with its own PATH.
+priv fn program() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "bloodshot" }
+}
+
+priv fn from_portal(e: bus.Error) -> base.Stop {
+    if e is .Cancelled { .Cancelled } else { .Why(portal_message(e)) }
+}
+
+/// Explains a portal error in plain words.
+pub fn portal_message(e: bus.Error) -> str {
+    match e {
+        .Cancelled => "cancelled"
+        .Denied(why) => "the desktop refused the screenshot: $why"
+        .Timeout => "the desktop did not answer in time"
+        .NoBus(why) => "no desktop session: $why"
+        _ => "the desktop portal failed: $e"
+    }
+}
+
+/// Takes one picture through the portal and deletes the portal's own file.
+priv fn grab(interactive: bool) -> image.Image needs { std.sys.Host } fails { base.Stop } {
+    let path = bus.screenshot(interactive) catch { e => fail from_portal(e) }
+    let shot = desk.load_image(path) catch { e => fail base.Stop.Why(e.message()) }
+    let _ = try std.sys.Fs.remove(path)
+    shot
+}
+
+/// Waits before a capture.
+priv fn hold(seconds: u32) needs { std.sys.Clock } {
+    if seconds > 0 { std.sys.Clock.sleep(std.time.seconds(seconds.to_i64())) }
+}
+
+/// Saves a picture with the format, folder and name from the settings. Returns the path.
+priv fn store(shot: image.Image, s: desk.Settings) -> str needs { std.sys.Host } fails { desk.Error } {
+    let stem = desk.expand_template(s.name_template, desk.local_stamp()?)
+    desk.save_image(shot, desk.save_folder(s), stem, s.format, s.jpeg_quality)?
+}
+
+priv fn screen(delay: Option<u32>, interactive: bool) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let s = base.load()
+    if !interactive { hold(delay ?? s.delay_seconds) }
+    after_capture(grab(interactive)?, s)?
+}
+
+/// Does what the settings say with a new picture: copy, save, and open the editor.
+priv fn after_capture(move shot: image.Image, s: desk.Settings) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+    let saved: str = ""
+    let kept = false
+    let problem: str = ""
+    if s.after_save || !(s.after_copy || s.after_edit) {
+        let got = try store(shot, s)
+        match got {
+            .Ok(path) => {
+                saved = path.clone()
+                base.say(path)
+            }
+            .Err(e) => problem = e.message()
+        }
+        kept = saved != ""
+    }
+    if s.after_copy {
+        let got = try copy_shot(shot)
+        match got {
+            .Ok(_) => kept = true
+            .Err(e) => problem = if problem == "" { e.message() } else { "$problem. ${e.message()}" }
+        }
+    }
+    // A picture that is in no file and not in the clipboard goes to the editor, so that it is not lost.
+    if s.after_edit || !kept { return edit_shot(move shot, saved, s, problem)? }
+    if problem != "" { base.warn(problem) }
+}
+
+priv fn copy_shot(shot: image.Image) needs { std.sys.Host } fails { desk.Error } {
+    desk.copy_png(desk.encode_image(shot, .Png, 100)?)?
+}
+
+priv fn text(file: str) needs { std.sys.Host } fails { desk.Error } {
+    let png = desk.encode_image(desk.load_image(file)?, .Png, 100)?
+    base.say(desk.recognize_text(png, base.load().ocr_language)?.trim())
+}
+
+priv fn qr(file: str) needs { std.sys.Host } fails { desk.Error } {
+    let codes = desk.decode_qr(desk.load_image(file)?)
+    if codes.is_empty() { fail desk.Error.Invalid { message: "no QR code found in $file" } }
+    for c in codes { base.say(c.text) }
+}
+
+priv fn hotkeys(install: bool) needs { std.sys.Host, part.Recorder } fails { desk.Error } {
+    if install { desk.install_hotkeys(program(), usable(base.load()).hotkeys())? } else { desk.uninstall_hotkeys()? }
+}
+
+priv fn plain(got: Result<(), desk.Error>) -> u8 needs { std.sys.Stdio } {
+    if got is .Err(e) { base.complain(e.message()) } else { 0 }
+}
+
+pub fn main() -> u8 {
+    let recorder = provide { std.sys.Host } { recorder_path() }
+    provide { std.sys.Host, part.Program(recorder), ui.WindowHost, paint.Glyphs } {
+        match parse(std.os.args()) {
+            .Screen { delay } => base.finish(try screen(delay, false))
+            .Area { delay } => base.finish(try area(delay, .Copy))
+            .Scroll => base.finish(try area(.None, .Scroll))
+            .Edit { file } => base.finish(try edit(file))
+            .Record { control } => base.finish(try record_command(control))
+            .Video { file } => base.finish(try ask_recorder(.Video { file: if file == "" { "" } else { base.full_path(file) } }))
+            .History => base.finish(try history())
+            .Settings => base.finish(try settings())
+            .Window => base.finish(try screen(.None, true))
+            .Text { file } => plain(try text(file))
+            .Qr { file } => plain(try qr(file))
+            .Hotkeys { install } => plain(try hotkeys(install))
+            .Help => { base.say(HELP); 0 }
+            .Version => { base.say("bloodshot $VERSION"); 0 }
+            .Bad { why } => { let _ = base.complain("$why. Try: bloodshot --help"); 2 }
+        }
+    }
+}

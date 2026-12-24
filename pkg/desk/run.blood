@@ -1,0 +1,187 @@
+/// Runs external programs. Arguments go as a list. No shell takes part.
+namespace desk
+
+pub struct Ran {
+    pub code: i64 = -1
+    pub out: Vec<u8> = []
+    pub err: str = ""
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn command(argv: Vec<str>) -> std.sys.Command fails { Error } {
+    if argv.len() == 0 { fail .Invalid { message: "empty command" } }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd
+}
+
+priv fn spawn_error(program: str, e: std.sys.IoError) -> Error {
+    match e.kind {
+        .NotFound => .Missing { program: program.clone() }
+        .TimedOut => .Failed { program: program.clone(), message: "took too long" }
+        _ => .Failed { program: program.clone(), message: e.kind.message() }
+    }
+}
+
+priv fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+}
+
+/// The last lines of a program's error output.
+priv fn tail(text: str) -> str {
+    let t = text.trim()
+    if t.len() <= 600 { return t.clone() }
+    let from = t.floor_char_boundary(t.len() - 600)
+    t[from..t.len()].clone()
+}
+
+priv fn failed(program: str, r: Ran) -> Error {
+    let message = tail(r.err)
+    if message == "" { message = "exit code ${r.code}" }
+    .Failed { program: program.clone(), message }
+}
+
+/// False if the child stopped reading. Its exit code then says why.
+priv fn send(mut child: std.sys.IoChild, input: [u8]) -> bool {
+    try {
+        child.write_all(input)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Removes a file if it can. False if it cannot.
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Runs a program to its end. A non-zero exit code is not a failure here. A timeout of 0 means none.
+pub fn run_status(argv: Vec<str>, timeout_s: u64) -> Ran needs { std.sys.Process } fails { Error } {
+    let cmd = command(argv)?
+    cmd.timeout_ns = timeout_s * SECOND_NS
+    try {
+        let got = std.sys.run_bytes(cmd, 0)?
+        let std.sys.BytesOutput { status, stdout, stderr, .. } = move got
+        Ran { code: exit_code(status), out: move stdout, err: std.bytes.to_str(stderr.view_of()) ?? "" }
+    } catch {
+        std.sys.IoError { kind, path } => fail spawn_error(argv[0], std.sys.io(kind, path))
+    }
+}
+
+/// Runs a program and fails unless it exits with code 0.
+pub fn run(argv: Vec<str>, timeout_s: u64) -> Ran needs { std.sys.Process } fails { Error } {
+    let r = run_status(argv, timeout_s)?
+    if r.code != 0 { fail failed(argv[0], r) }
+    r
+}
+
+/// Runs a program with `input` on its standard input. Its output must be text.
+pub fn run_input(argv: Vec<str>, input: [u8], timeout_s: u64) -> Ran needs { std.sys.Process } fails { Error } {
+    let cmd = command(argv)?
+    cmd.timeout_ns = timeout_s * SECOND_NS
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let _ = send(mut child, input)
+        let end = child.close()?
+        let r = Ran { code: exit_code(end.status), out: std.bytes.of_str(end.stdout), err: end.stderr.clone() }
+        if r.code != 0 { fail failed(argv[0], r) }
+        r
+    } catch {
+        std.sys.IoError { kind, path } => fail spawn_error(argv[0], std.sys.io(kind, path))
+        _ => ?
+    }
+}
+
+/// How long `run_input_watched` waits for the child between two calls of `go_on`.
+priv const WATCH_NS: u64 = 20_000_000
+priv const FEED_NS: u64 = 1_000_000
+
+/// As `run_input`, but it calls `go_on` many times in each second while the program runs.
+/// If `go_on` gives false, it kills the program and the result is `.None`.
+pub fn run_input_watched(argv: Vec<str>, input: [u8], timeout_s: u64, go_on: () -> bool) -> Option<Ran> needs { std.sys.Process } fails { Error } {
+    let cmd = command(argv)?
+    cmd.timeout_ns = timeout_s * SECOND_NS
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let sent: u64 = 0
+        let feeding = true
+        let stopped = false
+        let broken: Option<std.sys.IoError> = .None
+        loop {
+            if !go_on() {
+                stopped = true
+                break
+            }
+            // These writes never block, so the caller also stays alive if the program does not read.
+            while feeding && sent < input.len() {
+                let got = try child.write_some(input[sent..input.len()])
+                match got {
+                    .Ok(n) => sent += n
+                    .Err(e) => {
+                        if e.kind is .WouldBlock { break }
+                        // The program stopped reading. Its exit code then says why.
+                        sent = input.len()
+                    }
+                }
+            }
+            if feeding && sent >= input.len() {
+                child.close_stdin()
+                feeding = false
+            }
+            let got = try child.wait_within(if feeding { FEED_NS } else { WATCH_NS })
+            match got {
+                .Ok(status) => if status is .Some(_) { break }
+                .Err(e) => {
+                    broken = .Some(std.sys.io(e.kind, e.path.clone()))
+                    break
+                }
+            }
+        }
+        if stopped {
+            child.abort()
+            return .None
+        }
+        if broken is .Some(e) {
+            child.abort()
+            fail spawn_error(argv[0], std.sys.io(e.kind, e.path))
+        }
+        let end = child.close()?
+        let r = Ran { code: exit_code(end.status), out: std.bytes.of_str(end.stdout), err: end.stderr.clone() }
+        if r.code != 0 { fail failed(argv[0], r) }
+        .Some(r)
+    } catch {
+        std.sys.IoError { kind, path } => fail spawn_error(argv[0], std.sys.io(kind, path))
+        _ => ?
+    }
+}
+
+/// Runs a program that leaves a background child, as `wl-copy` does.
+/// Its output goes to the null device, so no pipe stays open.
+pub fn feed_daemon(argv: Vec<str>, input: [u8], timeout_s: u64) needs { std.sys.Process } fails { Error } {
+    let cmd = command(argv)?
+    cmd.timeout_ns = timeout_s * SECOND_NS
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = std.sys.Stream.Null
+    options.stderr = std.sys.Stream.Null
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let _ = send(mut child, input)
+        child.close_stdin()
+        let status = child.wait()?
+        let code = exit_code(status)
+        if code != 0 { fail .Failed { program: argv[0].clone(), message: "exit code $code" } }
+    } catch {
+        std.sys.IoError { kind, path } => fail spawn_error(argv[0], std.sys.io(kind, path))
+        _ => ?
+    }
+}

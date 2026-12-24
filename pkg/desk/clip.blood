@@ -1,0 +1,52 @@
+/// The clipboard, through `wl-copy` with `xclip` as the fallback.
+namespace desk
+
+priv const CLIP_TIMEOUT_S: u64 = 10
+
+/// The commands to try, in order, for one MIME type. An empty type means plain text.
+pub fn clip_argvs(mime: str) -> Vec<Vec<str>> {
+    if mime == "" {
+        return [["wl-copy"], ["xclip", "-selection", "clipboard"]]
+    }
+    [["wl-copy", "--type", mime.clone()], ["xclip", "-selection", "clipboard", "-t", mime.clone(), "-i"]]
+}
+
+/// Gives `bytes` to the first command that works. The error is the first one that is not `Missing`.
+pub fn copy_with(argvs: Vec<Vec<str>>, bytes: [u8]) needs { std.sys.Process } fails { Error } {
+    let first: Option<Error> = .None
+    let missing = ""
+    for argv in argvs {
+        try {
+            feed_daemon(argv, bytes, CLIP_TIMEOUT_S)?
+            return
+        } catch {
+            e => match e {
+                .Missing { program } => {
+                    if missing == "" { missing = program.clone() }
+                }
+                _ => {
+                    if first.is_none() { first = .Some(e.again()) }
+                }
+            }
+        }
+    }
+    if first is .Some(e) { fail e.again() }
+    fail .Missing { program: missing }
+}
+
+priv fn Error.again(e: Error) -> Error {
+    match e {
+        .Missing { program } => .Missing { program: program.clone() }
+        .Failed { program, message } => .Failed { program: program.clone(), message: message.clone() }
+        .File { path, message } => .File { path: path.clone(), message: message.clone() }
+        .Invalid { message } => .Invalid { message: message.clone() }
+    }
+}
+
+pub fn copy_png(png: [u8]) needs { std.sys.Process } fails { Error } {
+    copy_with(clip_argvs("image/png"), png)?
+}
+
+pub fn copy_text(text: str) needs { std.sys.Process } fails { Error } {
+    copy_with(clip_argvs(""), std.bytes.of_str(text).view_of())?
+}

@@ -1,0 +1,521 @@
+/// The D-Bus wire format: values, signatures and little-endian messages. No I/O.
+/// Bad input always gives `.BadMessage`. It never traps.
+namespace bus
+
+/// The largest message that we send or accept. The D-Bus limit is 128 MiB. Portal messages are small.
+pub const MAX_MESSAGE: u64 = 1_048_576
+/// The deepest nesting of arrays, structs and variants. D-Bus allows 64.
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_SIGNATURE: u64 = 255
+/// The fixed part of a header, with the length of the field array.
+priv const FIXED_HEADER: u64 = 16
+
+/// All failures of this package.
+@derive(Eq)
+pub enum Error {
+    /// There is no usable bus address, or no bus listens there.
+    NoBus(str)
+    /// The bus refused our login.
+    Auth(str)
+    /// A socket operation failed.
+    Io(str)
+    /// The bus closed the connection, or an earlier failure made it unusable.
+    Closed
+    /// The time limit passed.
+    Timeout
+    /// A message does not follow the D-Bus format, or has a content that we do not expect.
+    BadMessage(str)
+    /// The other program answered with a D-Bus error.
+    Remote { name: str, text: str }
+    /// The user cancelled the dialog.
+    Cancelled
+    /// The portal refused the request, or could not complete it.
+    Denied(str)
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoBus(why) => s.push("no session bus: $why"),
+            .Auth(why) => s.push("the session bus refused the login: $why"),
+            .Io(why) => s.push("session bus I/O failed: $why"),
+            .Closed => s.push("the session bus connection is closed"),
+            .Timeout => s.push("the time limit passed"),
+            .BadMessage(why) => s.push("bad D-Bus message: $why"),
+            .Remote { name, text } => s.push("$name: $text"),
+            .Cancelled => s.push("cancelled"),
+            .Denied(why) => s.push("the portal refused the request: $why"),
+        }
+    }
+}
+
+/// One D-Bus value. `List` is an array; `elem` is the signature of its items.
+/// A dictionary is a `List` of `Entry`. `Entry` holds the key and then the value.
+/// `Variant` holds exactly one value. `Fd` is only an index; this client passes no descriptors.
+@derive(Eq)
+pub enum Value {
+    Byte(u8)
+    Bool(bool)
+    I16(i16)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    I64(i64)
+    U64(u64)
+    F64(f64)
+    Str(str)
+    Path(str)
+    Sig(str)
+    Fd(u32)
+    List { elem: str, items: Vec<Value> }
+    Struct(Vec<Value>)
+    Entry(Vec<Value>)
+    Variant(Vec<Value>)
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Call, Return, Error, Signal, Other }
+
+/// One message. Empty text means that the header field is absent.
+@derive(Eq)
+pub struct Message {
+    pub kind: Kind = .Call
+    pub flags: u8 = 0
+    pub serial: u32 = 0
+    pub reply_serial: u32 = 0
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    pub error_name: str = ""
+    pub dest: str = ""
+    pub sender: str = ""
+    pub body: Vec<Value> = []
+}
+
+/// An `a{sv}` dictionary from the entries that `put_option` made.
+pub fn options(move entries: Vec<Value>) -> Value { .List { elem: "{sv}", items: move entries } }
+
+/// Adds `key: <value>` to the entries of an `a{sv}` dictionary.
+pub fn put_option(mut entries: Vec<Value>, key: str, move value: Value) {
+    let boxed: Vec<Value> = []
+    boxed.push(move value)
+    let pair: Vec<Value> = []
+    pair.push(.Str(key.clone()))
+    pair.push(.Variant(move boxed))
+    entries.push(.Entry(move pair))
+}
+
+/// The value of `key` in a dictionary with text keys, without its variant.
+pub fn Value.lookup(v: Value, key: str) -> Option<Value> {
+    let .List { items, .. } = v else { return .None }
+    for item in items {
+        if item is .Entry(kv) {
+            if kv.len() == 2 && kv[0] is .Str(name) && name == key { return .Some(kv[1].unwrap()) }
+        }
+    }
+    .None
+}
+
+/// A copy of the value inside a variant. Any other value gives a copy of itself.
+pub fn Value.unwrap(v: Value) -> Value {
+    if v is .Variant(inner) && inner.len() == 1 { inner[0].clone() } else { v.clone() }
+}
+
+/// The text of a string, an object path or a signature.
+pub fn Value.text(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Path(s) => .Some(s.clone()),
+        .Sig(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The D-Bus signature of `v`.
+pub fn Value.signature(v: Value) -> str {
+    let s: str = ""
+    push_signature(v, mut s)
+    s
+}
+
+priv fn push_signature(v: Value, mut s: str) {
+    match v {
+        .Byte(_) => s.push("y"),
+        .Bool(_) => s.push("b"),
+        .I16(_) => s.push("n"),
+        .U16(_) => s.push("q"),
+        .I32(_) => s.push("i"),
+        .U32(_) => s.push("u"),
+        .I64(_) => s.push("x"),
+        .U64(_) => s.push("t"),
+        .F64(_) => s.push("d"),
+        .Str(_) => s.push("s"),
+        .Path(_) => s.push("o"),
+        .Sig(_) => s.push("g"),
+        .Fd(_) => s.push("h"),
+        .List { elem, .. } => {
+            s.push("a")
+            s.push(elem)
+        }
+        .Struct(items) => {
+            s.push("(")
+            for x in items { push_signature(x, mut s) }
+            s.push(")")
+        }
+        .Entry(items) => {
+            s.push("{")
+            for x in items { push_signature(x, mut s) }
+            s.push("}")
+        }
+        .Variant(_) => s.push("v"),
+    }
+}
+
+priv fn is_basic(c: u8) -> bool {
+    match c {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' => true,
+        _ => false,
+    }
+}
+
+/// The index after the complete type that starts at `at`.
+priv fn type_end(sig: [u8], at: u64, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail .BadMessage("a signature has too many levels") }
+    if at >= sig.len() { fail .BadMessage("a signature is not complete") }
+    let c = sig[at]
+    if is_basic(c) || c == 'v' { return at + 1 }
+    if c == 'a' {
+        if at + 1 < sig.len() && sig[at + 1] == '{' { return entry_end(sig, at + 1, depth + 1)? }
+        return type_end(sig, at + 1, depth + 1)?
+    }
+    if c != '(' { fail .BadMessage("a signature has an unknown type") }
+    let i = type_end(sig, at + 1, depth + 1)?
+    while i < sig.len() && sig[i] != ')' { i = type_end(sig, i, depth + 1)? }
+    if i >= sig.len() { fail .BadMessage("a signature is not complete") }
+    i + 1
+}
+
+/// The index after the `{kv}` that starts at `at`.
+priv fn entry_end(sig: [u8], at: u64, depth: u64) -> u64 fails { Error } {
+    if at + 1 >= sig.len() || !is_basic(sig[at + 1]) { fail .BadMessage("a dictionary key has a bad type") }
+    let i = type_end(sig, at + 2, depth + 1)?
+    if i >= sig.len() || sig[i] != '}' { fail .BadMessage("a dictionary entry is not complete") }
+    i + 1
+}
+
+/// Refuses a signature that is too long or is not a list of complete types.
+priv fn check_signature(sig: [u8]) fails { Error } {
+    if sig.len() > MAX_SIGNATURE { fail .BadMessage("a signature is too long") }
+    let i: u64 = 0
+    while i < sig.len() { i = type_end(sig, i, 0)? }
+}
+
+/// Whether `p` follows the object path rules.
+pub fn is_path(p: str) -> bool {
+    if p == "/" { return true }
+    if p.len() < 2 || p.byte(0) != '/' { return false }
+    let last: u8 = 0
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == '/' {
+            if last == '/' { return false }
+        } else if !is_word(c) {
+            return false
+        }
+        last = c
+    }
+    last != '/'
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn alignment(c: u8) -> u64 {
+    match c {
+        'n' | 'q' => 2,
+        'b' | 'i' | 'u' | 's' | 'o' | 'a' | 'h' => 4,
+        'x' | 't' | 'd' | '(' | '{' => 8,
+        _ => 1,
+    }
+}
+
+priv fn pad_to(at: u64, align: u64) -> u64 { (align - at % align) % align }
+
+priv fn put_pad(mut out: std.bytes.Bytes, align: u64) {
+    for _i in 0..pad_to(out.len(), align) { out.push_byte(0) }
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    if s.len() > MAX_MESSAGE { fail .BadMessage("a message is too long") }
+    let raw: [u8] = s
+    if raw.find_byte(0, raw.len(), 0) < raw.len() { fail .BadMessage("a text has a zero byte") }
+    put_pad(mut out, 4)
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+/// Appends `v`, which must have the type at `sig[at]`.
+priv fn put_value(mut out: std.bytes.Bytes, sig: [u8], at: u64, v: Value, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .BadMessage("a value has too many levels") }
+    if out.len() > MAX_MESSAGE { fail .BadMessage("a message is too long") }
+    let end = if sig[at] == '{' { entry_end(sig, at, depth)? } else { type_end(sig, at, depth)? }
+    let c = sig[at]
+    put_pad(mut out, alignment(c))
+    match v {
+        .Byte(x) if c == 'y' => out.push_byte(x),
+        .Bool(x) if c == 'b' => out.push_u32_le(if x { 1 } else { 0 }),
+        .I16(x) if c == 'n' => out.push_u16_le(x.to_u16()),
+        .U16(x) if c == 'q' => out.push_u16_le(x),
+        .I32(x) if c == 'i' => out.push_u32_le(x.to_u32()),
+        .U32(x) if c == 'u' => out.push_u32_le(x),
+        .I64(x) if c == 'x' => out.push_u64_le(x.to_u64()),
+        .U64(x) if c == 't' => out.push_u64_le(x),
+        .F64(x) if c == 'd' => out.push_u64_le(std.f64.to_bits(x)),
+        .Fd(x) if c == 'h' => out.push_u32_le(x),
+        .Str(s) if c == 's' => put_text(mut out, s)?,
+        .Path(s) if c == 'o' => {
+            if !is_path(s) { fail .BadMessage("an object path is not valid") }
+            put_text(mut out, s)?
+        }
+        .Sig(s) if c == 'g' => put_signature(mut out, s)?,
+        .List { items, .. } if c == 'a' => {
+            let len_at = out.len()
+            out.push_u32_le(0)
+            put_pad(mut out, alignment(sig[at + 1]))
+            let start = out.len()
+            for x in items { put_value(mut out, sig, at + 1, x, depth + 1)? }
+            out.put_u32_le(len_at, (out.len() - start).to_u32())
+        }
+        .Struct(items) if c == '(' => put_members(mut out, sig, at + 1, end - 1, items, depth)?,
+        .Entry(items) if c == '{' => put_members(mut out, sig, at + 1, end - 1, items, depth)?,
+        .Variant(inner) if c == 'v' => {
+            if inner.len() != 1 { fail .BadMessage("a variant must hold one value") }
+            let inner_sig = inner[0].signature()
+            let raw: [u8] = inner_sig
+            // An entry cannot stand alone. `type_end` refuses it.
+            if type_end(raw, 0, 0)? != raw.len() { fail .BadMessage("a variant must hold one value") }
+            put_signature(mut out, inner_sig)?
+            put_value(mut out, raw, 0, inner[0], depth + 1)?
+        }
+        _ => fail .BadMessage("a value does not have the type of its list"),
+    }
+}
+
+priv fn put_members(mut out: std.bytes.Bytes, sig: [u8], from: u64, to: u64, items: Vec<Value>, depth: u64) fails { Error } {
+    let at = from
+    for x in items {
+        if at >= to { fail .BadMessage("a struct has too many members") }
+        put_value(mut out, sig, at, x, depth + 1)?
+        at = type_end(sig, at, 0)?
+    }
+    if at != to { fail .BadMessage("a struct has too few members") }
+}
+
+priv fn put_signature(mut out: std.bytes.Bytes, sig: str) fails { Error } {
+    check_signature(sig)?
+    out.push_byte(sig.len().to_u8())
+    out.push_str(sig)
+    out.push_byte(0)
+}
+
+/// Appends one header field: its code, its signature and its value.
+priv fn put_field(mut out: std.bytes.Bytes, code: u8, v: Value) fails { Error } {
+    put_pad(mut out, 8)
+    out.push_byte(code)
+    let sig = v.signature()
+    put_signature(mut out, sig)?
+    put_value(mut out, sig, 0, v, 0)?
+}
+
+/// The bytes of `m`. Fails for a value that D-Bus does not permit.
+pub fn encode(m: Message) -> std.bytes.Bytes fails { Error } {
+    let body = std.bytes.Bytes.new()
+    let sig: str = ""
+    for v in m.body {
+        let one = v.signature()
+        if type_end(one, 0, 0)? != one.len() { fail .BadMessage("a value has a bad type") }
+        put_value(mut body, one, 0, v, 0)?
+        sig.push(one)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('l')
+    out.push_byte(match m.kind { .Call => 1, .Return => 2, .Error => 3, .Signal => 4, .Other => fail .BadMessage("a message has an unknown kind") })
+    out.push_byte(m.flags)
+    out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    out.push_u32_le(0)
+    if m.path.len() > 0 { put_field(mut out, 1, .Path(m.path.clone()))? }
+    if m.iface.len() > 0 { put_field(mut out, 2, .Str(m.iface.clone()))? }
+    if m.member.len() > 0 { put_field(mut out, 3, .Str(m.member.clone()))? }
+    if m.error_name.len() > 0 { put_field(mut out, 4, .Str(m.error_name.clone()))? }
+    if m.reply_serial != 0 { put_field(mut out, 5, .U32(m.reply_serial))? }
+    if m.dest.len() > 0 { put_field(mut out, 6, .Str(m.dest.clone()))? }
+    if m.sender.len() > 0 { put_field(mut out, 7, .Str(m.sender.clone()))? }
+    if sig.len() > 0 { put_field(mut out, 8, .Sig(sig.clone()))? }
+    out.put_u32_le(12, (out.len() - FIXED_HEADER).to_u32())
+    put_pad(mut out, 8)
+    out.push_bytes(body)
+    if out.len() > MAX_MESSAGE { fail .BadMessage("a message is too long") }
+    out
+}
+
+// Reading. `need` turns a short read into a failure.
+
+priv fn need<T>(move got: Option<T>) -> T fails { Error } {
+    match move got { .Some(x) => x, .None => fail .BadMessage("a message is too short") }
+}
+
+priv fn skip_pad(mut r: std.bytes.Reader, align: u64) fails { Error } {
+    for _i in 0..pad_to(r.pos(), align) {
+        if need(r.u8())? != 0 { fail .BadMessage("padding is not zero") }
+    }
+}
+
+priv fn take_text(mut r: std.bytes.Reader, len: u64) -> str fails { Error } {
+    // `len` comes from a `u32`, so `len + 1` cannot overflow.
+    let whole = need(r.take(len + 1))?
+    if whole[len] != 0 { fail .BadMessage("a text has no end") }
+    let raw = whole[..len]
+    if raw.find_byte(0, raw.len(), 0) < raw.len() { fail .BadMessage("a text has a zero byte") }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .BadMessage("a text is not UTF-8") }
+}
+
+priv fn take_signature(mut r: std.bytes.Reader) -> str fails { Error } {
+    let len = need(r.u8())?.to_u64()
+    let sig = take_text(mut r, len)?
+    check_signature(sig)?
+    sig
+}
+
+priv fn take_value(mut r: std.bytes.Reader, sig: [u8], at: u64, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail .BadMessage("a value has too many levels") }
+    let c = sig[at]
+    skip_pad(mut r, alignment(c))?
+    match c {
+        'y' => .Byte(need(r.u8())?),
+        'b' => {
+            let x = need(r.u32_le())?
+            if x > 1 { fail .BadMessage("a boolean is not 0 or 1") }
+            .Bool(x == 1)
+        }
+        'n' => .I16(need(r.i16_le())?),
+        'q' => .U16(need(r.u16_le())?),
+        'i' => .I32(need(r.i32_le())?),
+        'u' => .U32(need(r.u32_le())?),
+        'x' => .I64(need(r.i64_le())?),
+        't' => .U64(need(r.u64_le())?),
+        'd' => .F64(std.f64.from_bits(need(r.u64_le())?)),
+        'h' => .Fd(need(r.u32_le())?),
+        's' => {
+            let len = need(r.u32_le())?.to_u64()
+            .Str(take_text(mut r, len)?)
+        }
+        'o' => {
+            let len = need(r.u32_le())?.to_u64()
+            let p = take_text(mut r, len)?
+            if !is_path(p) { fail .BadMessage("an object path is not valid") }
+            .Path(p)
+        }
+        'g' => .Sig(take_signature(mut r)?),
+        'v' => {
+            let inner = take_signature(mut r)?
+            let raw: [u8] = inner
+            if type_end(raw, 0, 0)? != raw.len() { fail .BadMessage("a variant must hold one value") }
+            let one: Vec<Value> = []
+            one.push(take_value(mut r, raw, 0, depth + 1)?)
+            .Variant(move one)
+        }
+        'a' => {
+            let len = need(r.u32_le())?.to_u64()
+            let is_dict = sig[at + 1] == '{'
+            let end = if is_dict { entry_end(sig, at + 1, 0)? } else { type_end(sig, at + 1, 0)? }
+            skip_pad(mut r, alignment(sig[at + 1]))?
+            if len > r.remaining() { fail .BadMessage("an array is longer than its message") }
+            let stop = r.pos() + len
+            let items: Vec<Value> = []
+            while r.pos() < stop { items.push(take_value(mut r, sig, at + 1, depth + 1)?) }
+            if r.pos() != stop { fail .BadMessage("an array has a bad length") }
+            .List { elem: std.text.from_utf8_lossy(sig[at + 1..end]), items: move items }
+        }
+        '(' => .Struct(take_members(mut r, sig, at + 1, ')', depth)?),
+        '{' => .Entry(take_members(mut r, sig, at + 1, '}', depth)?),
+        _ => fail .BadMessage("a signature has an unknown type"),
+    }
+}
+
+priv fn take_members(mut r: std.bytes.Reader, sig: [u8], from: u64, close: u8, depth: u64) -> Vec<Value> fails { Error } {
+    let items: Vec<Value> = []
+    let at = from
+    while at < sig.len() && sig[at] != close {
+        items.push(take_value(mut r, sig, at, depth + 1)?)
+        at = type_end(sig, at, 0)?
+    }
+    items
+}
+
+/// The full length of the message that starts with `head`, or `.None` when `head` is under 16 bytes.
+/// Fails for a header that we cannot read, and for a message over `MAX_MESSAGE`.
+pub fn frame_len(head: [u8]) -> Option<u64> fails { Error } {
+    if head.len() < FIXED_HEADER { return .None }
+    if head[0] != 'l' { fail .BadMessage("the byte order is not little-endian") }
+    if head[3] != 1 { fail .BadMessage("the protocol version is not 1") }
+    let body = std.bytes.load_u32_le(head, 4).to_u64()
+    let fields = std.bytes.load_u32_le(head, 12).to_u64()
+    let total = FIXED_HEADER + fields + pad_to(fields, 8) + body
+    if total > MAX_MESSAGE { fail .BadMessage("a message is too long") }
+    .Some(total)
+}
+
+priv fn text_field(v: Value) -> str fails { Error } {
+    if v is .Str(s) { s.clone() } else { fail .BadMessage("a header field has a bad type") }
+}
+
+/// Reads exactly one message.
+pub fn decode(raw: [u8]) -> Message fails { Error } {
+    let .Some(total) = frame_len(raw)? else { fail .BadMessage("a message is too short") }
+    if total != raw.len() { fail .BadMessage("a message has a bad length") }
+    let kind: Kind = match raw[1] { 0 => fail .BadMessage("a message has no kind"), 1 => .Call, 2 => .Return, 3 => .Error, 4 => .Signal, _ => .Other }
+    let m = Message { kind, flags: raw[2], serial: std.bytes.load_u32_le(raw, 8) }
+    if m.serial == 0 { fail .BadMessage("a message has no serial") }
+    let r = std.bytes.Reader.new(raw)
+    let _ = need(r.skip(12))?
+    let fields = take_value(mut r, b"a(yv)", 0, 0)?
+    let sig: str = ""
+    let .List { items, .. } = fields else { fail .BadMessage("a message has no header fields") }
+    for item in items {
+        let .Struct(pair) = item else { continue }
+        let .Byte(code) = pair[0] else { continue }
+        let v = pair[1].unwrap()
+        match code {
+            1 => if v is .Path(p) { m.path = p.clone() } else { fail .BadMessage("a header field has a bad type") },
+            2 => m.iface = text_field(v)?,
+            3 => m.member = text_field(v)?,
+            4 => m.error_name = text_field(v)?,
+            5 => if v is .U32(n) { m.reply_serial = n } else { fail .BadMessage("a header field has a bad type") },
+            6 => m.dest = text_field(v)?,
+            7 => m.sender = text_field(v)?,
+            8 => if v is .Sig(s) { sig = s.clone() } else { fail .BadMessage("a header field has a bad type") },
+            _ => {}
+        }
+    }
+    let complete = match m.kind {
+        .Call => m.path.len() > 0 && m.member.len() > 0,
+        .Return => m.reply_serial != 0,
+        .Error => m.reply_serial != 0 && m.error_name.len() > 0,
+        .Signal => m.path.len() > 0 && m.iface.len() > 0 && m.member.len() > 0,
+        .Other => true,
+    }
+    if !complete { fail .BadMessage("a header field is missing") }
+    skip_pad(mut r, 8)?
+    let s: [u8] = sig
+    let at: u64 = 0
+    while at < s.len() {
+        m.body.push(take_value(mut r, s, at, 0)?)
+        at = type_end(s, at, 0)?
+    }
+    if r.remaining() != 0 { fail .BadMessage("a message has extra bytes") }
+    m
+}

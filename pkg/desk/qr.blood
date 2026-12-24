@@ -1,0 +1,562 @@
+/// Finds and reads QR codes in an image. Axis-aligned and rotated codes work.
+/// A code with strong perspective can fail.
+namespace desk
+
+pub struct QrCode {
+    /// The payload as text. Bytes that are not UTF-8 are read as Latin-1.
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub version: u32 = 0
+    pub level: QrLevel = .L
+    /// The centre of the top-left finder pattern in image pixels.
+    pub x: u32 = 0
+    pub y: u32 = 0
+}
+
+priv struct Plane {
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub px: Vec<u8> = []
+}
+
+priv fn Plane.dark(p: Plane, x: u64, y: u64) -> bool {
+    p.px[y * p.w + x] != 0
+}
+
+/// One byte of brightness for each pixel. Transparent pixels count as white.
+priv fn luminance(img: image.Image) -> Plane {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        let r = img.pixels[i * 4].to_u32()
+        let g = img.pixels[i * 4 + 1].to_u32()
+        let b = img.pixels[i * 4 + 2].to_u32()
+        let a = img.pixels[i * 4 + 3].to_u32()
+        let y = (r * 77 + g * 151 + b * 28) >> 8
+        px.push(((y * a + 255 * (255 - a)) / 255).to_u8())
+    }
+    Plane { w, h, px }
+}
+
+/// The threshold that splits the histogram best (Otsu).
+priv fn global_threshold(gray: Plane) -> u32 {
+    let histogram: Vec<u64> = []
+    for _ in 0..256 { histogram.push(0) }
+    for v in gray.px { histogram[v.to_u64()] += 1 }
+    let total = gray.px.len()
+    let sum: u64 = 0
+    for i in 0..256 { sum += i * histogram[i] }
+    let low_count: u64 = 0
+    let low_sum: u64 = 0
+    let best: f64 = -1.0
+    let threshold: u32 = 127
+    for i: u64 in 0..256 {
+        low_count += histogram[i]
+        low_sum += i * histogram[i]
+        if low_count == 0 || low_count == total { continue }
+        let high_count = total - low_count
+        let gap = low_sum.to_f64() / low_count.to_f64() - (sum - low_sum).to_f64() / high_count.to_f64()
+        let score = low_count.to_f64() * high_count.to_f64() * gap * gap
+        if score > best {
+            best = score
+            threshold = i.to_u32()
+        }
+    }
+    threshold
+}
+
+priv fn binarize_global(gray: Plane) -> Plane {
+    let t = global_threshold(gray)
+    let px: Vec<u8> = Vec.with_capacity(gray.px.len())
+    for v in gray.px { px.push(if v.to_u32() <= t { 1 } else { 0 }) }
+    Plane { w: gray.w, h: gray.h, px }
+}
+
+priv const BLOCK: u64 = 32
+
+/// A threshold for each block, from the mean of the blocks around it.
+priv fn binarize_local(gray: Plane) -> Plane {
+    let bw = (gray.w + BLOCK - 1) / BLOCK
+    let bh = (gray.h + BLOCK - 1) / BLOCK
+    let sums: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for _ in 0..bw * bh {
+        sums.push(0)
+        counts.push(0)
+    }
+    for y in 0..gray.h {
+        for x in 0..gray.w {
+            let k = y / BLOCK * bw + x / BLOCK
+            sums[k] += gray.px[y * gray.w + x].to_u64()
+            counts[k] += 1
+        }
+    }
+    let limits: Vec<u32> = []
+    for by in 0..bh {
+        for bx in 0..bw {
+            let sum: u64 = 0
+            let count: u64 = 0
+            let y0 = if by >= 2 { by - 2 } else { 0 }
+            let x0 = if bx >= 2 { bx - 2 } else { 0 }
+            for j in y0..std.num.min(by + 3, bh) {
+                for i in x0..std.num.min(bx + 3, bw) {
+                    sum += sums[j * bw + i]
+                    count += counts[j * bw + i]
+                }
+            }
+            limits.push((sum / count).to_u32())
+        }
+    }
+    let px: Vec<u8> = Vec.with_capacity(gray.px.len())
+    for y in 0..gray.h {
+        for x in 0..gray.w {
+            let v = gray.px[y * gray.w + x].to_u32()
+            px.push(if v + 8 < limits[y / BLOCK * bw + x / BLOCK] { 1 } else { 0 })
+        }
+    }
+    Plane { w: gray.w, h: gray.h, px }
+}
+
+priv fn invert(mut p: Plane) {
+    for v in mut p.px { v = 1 - v }
+}
+
+/// A possible finder pattern.
+@derive(Copy) priv struct Finder {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub module: f64 = 0.0
+    pub hits: u32 = 1
+}
+
+/// True if five runs have the shape 1:1:3:1:1.
+priv fn finder_ratio(runs: [u64; 5]) -> bool {
+    let total: u64 = 0
+    for i in 0..5 {
+        if runs[i] == 0 { return false }
+        total += runs[i]
+    }
+    if total < 7 { return false }
+    let m = total.to_f64() / 7.0
+    let slack = m * 0.7
+    std.f64.abs(runs[0].to_f64() - m) <= slack && std.f64.abs(runs[1].to_f64() - m) <= slack && std.f64.abs(runs[2].to_f64() - 3.0 * m) <= 3.0 * slack && std.f64.abs(runs[3].to_f64() - m) <= slack && std.f64.abs(runs[4].to_f64() - m) <= slack
+}
+
+@derive(Copy) priv struct Cross {
+    pub centre: f64 = 0.0
+    pub total: u64 = 0
+}
+
+/// Walks both ways from a dark pixel along one axis and checks the finder shape.
+priv fn cross_check(bin: Plane, x: u64, y: u64, vertical: bool) -> Option<Cross> {
+    let limit = if vertical { bin.h } else { bin.w }
+    let stride: u64 = if vertical { bin.w } else { 1 }
+    let base = if vertical { x } else { y * bin.w }
+    let start = if vertical { y } else { x }
+    if bin.px[base + start * stride] == 0 { return .None }
+    let runs: [u64; 5] = [0; 5]
+    // Back: centre, light ring, dark ring.
+    let i = start + 1
+    for slot: u64 in 0..3 {
+        let want: u8 = if slot == 1 { 0 } else { 1 }
+        let k = 2 - slot
+        while i > 0 && bin.px[base + (i - 1) * stride] == want {
+            runs[k] += 1
+            i -= 1
+        }
+    }
+    let j = start + 1
+    for slot: u64 in 0..3 {
+        let want: u8 = if slot == 1 { 0 } else { 1 }
+        while j < limit && bin.px[base + j * stride] == want {
+            runs[2 + slot] += 1
+            j += 1
+        }
+    }
+    if !finder_ratio(runs) { return .None }
+    let total = runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+    let centre = (j - runs[4] - runs[3]).to_f64() - runs[2].to_f64() / 2.0
+    .Some(Cross { centre, total })
+}
+
+priv fn add_finder(mut list: Vec<Finder>, f: Finder) {
+    for i in 0..list.len() {
+        let g = list[i]
+        if std.f64.abs(g.x - f.x) <= g.module * 2.0 && std.f64.abs(g.y - f.y) <= g.module * 2.0 && std.f64.abs(g.module - f.module) <= g.module * 0.5 {
+            let n = g.hits.to_f64()
+            list[i] = Finder {
+                x: (g.x * n + f.x) / (n + 1.0),
+                y: (g.y * n + f.y) / (n + 1.0),
+                module: (g.module * n + f.module) / (n + 1.0),
+                hits: g.hits + 1,
+            }
+            return
+        }
+    }
+    // A noise image must not make the list grow without end.
+    if list.len() < 2000 { list.push(f) }
+}
+
+priv fn check_candidate(bin: Plane, runs: [u64; 5], end: u64, y: u64, mut list: Vec<Finder>) {
+    if !finder_ratio(runs) { return }
+    let guess = (end - runs[4] - runs[3]).to_f64() - runs[2].to_f64() / 2.0
+    let across = runs[0] + runs[1] + runs[2] + runs[3] + runs[4]
+    let .Some(v) = cross_check(bin, guess.to_u64(), y, true) else { return }
+    if v.total * 2 < across || across * 2 < v.total { return }
+    let .Some(h) = cross_check(bin, guess.to_u64(), v.centre.to_u64(), false) else { return }
+    add_finder(mut list, Finder { x: h.centre, y: v.centre, module: (h.total + v.total).to_f64() / 14.0 })
+}
+
+priv fn find_finders(bin: Plane) -> Vec<Finder> {
+    let list: Vec<Finder> = []
+    for y in 0..bin.h {
+        // The last five runs of this row. `runs[4]` is the newest.
+        let runs: [u64; 5] = [0; 5]
+        let length: u64 = 0
+        let colour = bin.px[y * bin.w]
+        for x in 0..=bin.w {
+            let now: u8 = if x < bin.w { bin.px[y * bin.w + x] } else { 1 - colour }
+            if now == colour {
+                length += 1
+                continue
+            }
+            for k in 0..4 { runs[k] = runs[k + 1] }
+            runs[4] = length
+            if colour == 1 { check_candidate(bin, runs, x, y, mut list) }
+            colour = now
+            length = 1
+        }
+    }
+    list
+}
+
+priv fn distance(a: Finder, b: Finder) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Three finder patterns: top-left, top-right, bottom-left. A lower score is a better shape.
+@derive(Copy) priv struct Triple {
+    pub tl: u64 = 0
+    pub tr: u64 = 0
+    pub bl: u64 = 0
+    pub score: f64 = 0.0
+}
+
+priv fn shape(list: Vec<Finder>, i: u64, j: u64, k: u64) -> Option<Triple> {
+    let a = list[i]
+    let b = list[j]
+    let c = list[k]
+    let small = std.num.min(a.module, std.num.min(b.module, c.module))
+    let large = std.num.max(a.module, std.num.max(b.module, c.module))
+    if large > small * 1.5 { return .None }
+    let ab = distance(a, b)
+    let ac = distance(a, c)
+    let bc = distance(b, c)
+    // The top-left corner is opposite the longest side.
+    let (tl, p, q, hyp): (u64, u64, u64, f64) = if bc >= ab && bc >= ac {
+        (i, j, k, bc)
+    } else if ac >= ab {
+        (j, i, k, ac)
+    } else {
+        (k, i, j, ab)
+    }
+    let corner = list[tl]
+    let first = distance(corner, list[p])
+    let second = distance(corner, list[q])
+    if first <= 0.0 || second <= 0.0 { return .None }
+    let legs = first / second
+    if legs < 0.75 || legs > 1.33 { return .None }
+    let right = std.f64.abs(hyp * hyp / (first * first + second * second) - 1.0)
+    if right > 0.25 { return .None }
+    let modules = (first + second) / 2.0 / ((a.module + b.module + c.module) / 3.0)
+    if modules < 10.0 || modules > 200.0 { return .None }
+    let ux = list[p].x - corner.x
+    let uy = list[p].y - corner.y
+    let vx = list[q].x - corner.x
+    let vy = list[q].y - corner.y
+    // Image y points down, so a positive cross product means that `p` is the top-right one.
+    let (tr, bl): (u64, u64) = if ux * vy - uy * vx > 0.0 { (p, q) } else { (q, p) }
+    .Some(Triple { tl, tr, bl, score: right + std.f64.abs(legs - 1.0) })
+}
+
+priv const MAX_FINDERS: u64 = 48
+
+priv fn find_triples(list: Vec<Finder>) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    let n = std.num.min(list.len(), MAX_FINDERS)
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                if shape(list, i, j, k) is .Some(t) { out.push(t) }
+            }
+        }
+    }
+    out.sort_by({ a, b => if a.score < b.score { Ordering.Less } else if a.score > b.score { Ordering.Greater } else { Ordering.Equal } })
+    out
+}
+
+/// A projective map from module coordinates to image pixels.
+@derive(Copy) priv struct Warp {
+    pub k: [f64; 8] = [0.0; 8]
+}
+
+priv fn Warp.map(t: Warp, u: f64, v: f64) -> (f64, f64) {
+    let d = t.k[6] * u + t.k[7] * v + 1.0
+    ((t.k[0] * u + t.k[1] * v + t.k[2]) / d, (t.k[3] * u + t.k[4] * v + t.k[5]) / d)
+}
+
+/// The map that takes each `(u, v)` to its `(x, y)`, by Gaussian elimination.
+priv fn solve_warp(u: [f64; 4], v: [f64; 4], x: [f64; 4], y: [f64; 4]) -> Option<Warp> {
+    let m: Vec<f64> = []
+    for _ in 0..72 { m.push(0.0) }
+    for i: u64 in 0..4 {
+        let a = i * 18
+        m[a] = u[i]
+        m[a + 1] = v[i]
+        m[a + 2] = 1.0
+        m[a + 6] = -u[i] * x[i]
+        m[a + 7] = -v[i] * x[i]
+        m[a + 8] = x[i]
+        let b = a + 9
+        m[b + 3] = u[i]
+        m[b + 4] = v[i]
+        m[b + 5] = 1.0
+        m[b + 6] = -u[i] * y[i]
+        m[b + 7] = -v[i] * y[i]
+        m[b + 8] = y[i]
+    }
+    for col: u64 in 0..8 {
+        let pivot = col
+        for row in col + 1..8 {
+            if std.f64.abs(m[row * 9 + col]) > std.f64.abs(m[pivot * 9 + col]) { pivot = row }
+        }
+        if std.f64.abs(m[pivot * 9 + col]) < 0.000000001 { return .None }
+        for c in 0..9 {
+            let t = m[col * 9 + c]
+            m[col * 9 + c] = m[pivot * 9 + c]
+            m[pivot * 9 + c] = t
+        }
+        for row: u64 in 0..8 {
+            if row == col { continue }
+            let f = m[row * 9 + col] / m[col * 9 + col]
+            for c in col..9 { m[row * 9 + c] = m[row * 9 + c] - f * m[col * 9 + c] }
+        }
+    }
+    let t = Warp {}
+    for i: u64 in 0..8 { t.k[i] = m[i * 9 + 8] / m[i * 9 + i] }
+    .Some(t)
+}
+
+/// 1 dark, 0 light, and light outside the image.
+priv fn pixel_at(bin: Plane, x: f64, y: f64) -> u8 {
+    if !(x >= 0.0 && y >= 0.0) { return 0 }
+    if x >= bin.w.to_f64() || y >= bin.h.to_f64() { return 0 }
+    bin.px[y.to_u64() * bin.w + x.to_u64()]
+}
+
+@derive(Copy) priv struct Spot {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// How many of the 25 modules of an alignment pattern centred at `(x, y)` have the right colour.
+priv fn alignment_score(bin: Plane, x: f64, y: f64, ux: f64, uy: f64, vx: f64, vy: f64) -> u32 {
+    let score: u32 = 0
+    for j: u64 in 0..5 {
+        let b = j.to_f64() - 2.0
+        for i: u64 in 0..5 {
+            let a = i.to_f64() - 2.0
+            let ring = i == 0 || i == 4 || j == 0 || j == 4
+            let want: u8 = if ring || (i == 2 && j == 2) { 1 } else { 0 }
+            if pixel_at(bin, x + a * ux + b * vx, y + a * uy + b * vy) == want { score += 1 }
+        }
+    }
+    score
+}
+
+/// Searches near the expected place. `(ux, uy)` and `(vx, vy)` are one module to the right and down.
+priv fn find_alignment(bin: Plane, ex: f64, ey: f64, ux: f64, uy: f64, vx: f64, vy: f64) -> Option<Spot> {
+    let module = std.f64.sqrt(ux * ux + uy * uy)
+    let radius = module * 5.0
+    let step = if module > 8.0 { module / 8.0 } else { 1.0 }
+    let best: u32 = 21
+    let best_x = 0.0
+    let best_y = 0.0
+    let best_far = 0.0
+    let found = false
+    let y = ey - radius
+    while y <= ey + radius {
+        let x = ex - radius
+        while x <= ex + radius {
+            if pixel_at(bin, x, y) == 1 {
+                let score = alignment_score(bin, x, y, ux, uy, vx, vy)
+                let far = (x - ex) * (x - ex) + (y - ey) * (y - ey)
+                if score > best || (found && score == best && far < best_far) {
+                    best = score
+                    best_x = x
+                    best_y = y
+                    best_far = far
+                    found = true
+                }
+            }
+            x = x + step
+        }
+        y = y + step
+    }
+    if !found { return .None }
+    // The centre is the middle of the best places around this one.
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    let count: f64 = 0.0
+    let oy = best_y - module
+    while oy <= best_y + module {
+        let ox = best_x - module
+        while ox <= best_x + module {
+            if pixel_at(bin, ox, oy) == 1 && alignment_score(bin, ox, oy, ux, uy, vx, vy) >= best {
+                sum_x = sum_x + ox.to_u64().to_f64() + 0.5
+                sum_y = sum_y + oy.to_u64().to_f64() + 0.5
+                count = count + 1.0
+            }
+            ox = ox + step
+        }
+        oy = oy + step
+    }
+    if count == 0.0 { return .None }
+    .Some(Spot { x: sum_x / count, y: sum_y / count })
+}
+
+priv fn sample(bin: Plane, warp: Warp, n: u64) -> Matrix {
+    let m = new_matrix(n)
+    for row in 0..n {
+        for col in 0..n {
+            let (x, y) = warp.map(col.to_f64() + 0.5, row.to_f64() + 0.5)
+            m.cells[row * n + col] = pixel_at(bin, x, y)
+        }
+    }
+    m
+}
+
+priv fn read_matrix(m: Matrix) -> Option<Decoded> {
+    if decode_matrix(m) is .Some(d) { return .Some(again(d)) }
+    // A mirrored code reads correctly after a transpose.
+    decode_matrix(transposed(m))
+}
+
+priv fn again(d: Decoded) -> Decoded {
+    Decoded { bytes: d.bytes.clone(), level: d.level }
+}
+
+priv fn read_version(bin: Plane, tl: Finder, tr: Finder, bl: Finder, version: u64) -> Option<Decoded> {
+    let n = version * 4 + 17
+    let far = n.to_f64() - 3.5
+    let span = n.to_f64() - 7.0
+    let ux = (tr.x - tl.x) / span
+    let uy = (tr.y - tl.y) / span
+    let vx = (bl.x - tl.x) / span
+    let vy = (bl.y - tl.y) / span
+    let us: [f64; 4] = [3.5, far, 3.5, far]
+    let vs: [f64; 4] = [3.5, 3.5, far, far]
+    let xs: [f64; 4] = [tl.x, tr.x, bl.x, tr.x + bl.x - tl.x]
+    let ys: [f64; 4] = [tl.y, tr.y, bl.y, tr.y + bl.y - tl.y]
+    if version >= 2 {
+        let near = n.to_f64() - 10.0
+        let ex = tl.x + near * ux + near * vx
+        let ey = tl.y + near * uy + near * vy
+        if find_alignment(bin, ex, ey, ux, uy, vx, vy) is .Some(spot) {
+            let at = n.to_f64() - 6.5
+            let au: [f64; 4] = [3.5, far, 3.5, at]
+            let av: [f64; 4] = [3.5, 3.5, far, at]
+            let ax: [f64; 4] = [tl.x, tr.x, bl.x, spot.x]
+            let ay: [f64; 4] = [tl.y, tr.y, bl.y, spot.y]
+            if solve_warp(au, av, ax, ay) is .Some(warp) {
+                if read_matrix(sample(bin, warp, n)) is .Some(d) { return .Some(again(d)) }
+            }
+        }
+    }
+    let warp = solve_warp(us, vs, xs, ys)?
+    read_matrix(sample(bin, warp, n))
+}
+
+/// Tries the versions near the size estimate, nearest first.
+priv fn read_triple(bin: Plane, list: Vec<Finder>, t: Triple) -> Option<QrCode> {
+    let tl = list[t.tl]
+    let tr = list[t.tr]
+    let bl = list[t.bl]
+    let across = distance(tl, tr)
+    let down = distance(tl, bl)
+    if across <= 0.0 { return .None }
+    // A rotated code makes the runs along a row longer than one module.
+    let dx = std.f64.abs(tr.x - tl.x)
+    let dy = std.f64.abs(tr.y - tl.y)
+    let cosine = std.num.max(dx, dy) / across
+    let module = (tl.module + tr.module + bl.module) / 3.0 * cosine
+    let size = (across + down) / 2.0 / module + 7.0
+    let guess = (size - 17.0) / 4.0
+    let nearest: u64 = if guess < 1.0 { 1 } else if guess > 40.0 { 40 } else { (guess + 0.5).to_u64() }
+    for offset: u64 in 0..9 {
+        let step = (offset + 1) / 2
+        let version = if offset % 2 == 1 { nearest + step } else if nearest > step { nearest - step } else { 0 }
+        if version < 1 || version > 40 { continue }
+        if read_version(bin, tl, tr, bl, version) is .Some(d) {
+            let text = std.bytes.to_str(d.bytes.view_of()) catch { std.Malformed { .. } => latin1(d.bytes.view_of()) }
+            return .Some(QrCode { text, bytes: d.bytes.clone(), version: version.to_u32(), level: d.level, x: tl.x.to_u32(), y: tl.y.to_u32() })
+        }
+    }
+    .None
+}
+
+priv fn latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 128 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(0xc0 | (c >> 6))
+            out.push_byte(0x80 | (c & 0x3f))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv const MAX_TRIES: u64 = 40
+
+priv fn read_plane(bin: Plane) -> Vec<QrCode> {
+    let list = find_finders(bin)
+    // A real finder pattern is hit on many rows.
+    list.sort_by({ a, b => b.hits.cmp(a.hits) })
+    let used: Vec<u64> = []
+    let out: Vec<QrCode> = []
+    let tries: u64 = 0
+    for t in find_triples(list) {
+        if tries >= MAX_TRIES { break }
+        if used.contains(t.tl) || used.contains(t.tr) || used.contains(t.bl) { continue }
+        if read_triple(bin, list, t) is .Some(code) {
+            used.push(t.tl)
+            used.push(t.tr)
+            used.push(t.bl)
+            out.push(QrCode { text: code.text.clone(), bytes: code.bytes.clone(), version: code.version, level: code.level, x: code.x, y: code.y })
+        } else {
+            tries += 1
+        }
+    }
+    out
+}
+
+/// Every QR code that can be read. An image without one gives an empty list.
+pub fn decode_qr(img: image.Image) -> Vec<QrCode> {
+    if img.w < 21 || img.h < 21 || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { return [] }
+    let gray = luminance(img)
+    let bin = binarize_global(gray)
+    let found = read_plane(bin)
+    if found.len() > 0 { return found }
+    let local = binarize_local(gray)
+    let found2 = read_plane(local)
+    if found2.len() > 0 { return found2 }
+    // Light modules on a dark page.
+    invert(mut bin)
+    read_plane(bin)
+}

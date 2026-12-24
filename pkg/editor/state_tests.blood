@@ -1,0 +1,295 @@
+/// Tests of the editor logic. They need no window.
+namespace editor
+
+/// An image of 400 by 300 pixels in a view that shows it at one point for each pixel.
+priv fn sample() -> State {
+    let s = State.new(image.Image { w: 400, h: 300, pixels: std.Vec.zeroed_u8(400 * 300 * 4) }, "a.png")
+    s.resize(1000.0, 700.0, 1.0)
+    s
+}
+
+priv fn down(mut s: State, x: f32, y: f32, shift: bool, clicks: u32) needs { paint.Glyphs } {
+    let p = s.stage.to_canvas(mark.Pt { x, y })
+    s.update(Msg.Down { x: p.x, y: p.y, shift, clicks, pan: false })
+}
+
+priv fn move_to(mut s: State, x: f32, y: f32, shift: bool) needs { paint.Glyphs } {
+    let p = s.stage.to_canvas(mark.Pt { x, y })
+    s.update(Msg.Move { x: p.x, y: p.y, shift })
+}
+
+priv fn pull(mut s: State, x0: f32, y0: f32, x1: f32, y1: f32, shift: bool) needs { paint.Glyphs } {
+    down(mut s, x0, y0, shift, 1)
+    move_to(mut s, (x0 + x1) / 2.0, (y0 + y1) / 2.0, shift)
+    move_to(mut s, x1, y1, shift)
+    s.update(Msg.Up)
+}
+
+priv fn press(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { paint.Glyphs } { s.update(Msg.Key { key, mods }) }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1.01 }
+
+test "a small image shows at full size" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        assert s.stage.percent() == 100
+        assert !s.dirty()
+        assert s.caret() is .None
+    }
+}
+
+test "draw a box, then undo and redo" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Rect })
+        pull(mut s, 50.0, 60.0, 150.0, 120.0, false)
+        assert s.scene.marks.len() == 1
+        let r = s.scene.marks[0].frame()
+        assert near(r.x, 50.0) && near(r.y, 60.0) && near(r.w, 100.0) && near(r.h, 60.0)
+        assert s.dirty()
+        s.update(Msg.Undo)
+        assert s.scene.marks.is_empty()
+        assert !s.can_undo() && s.can_redo()
+        s.update(Msg.Redo)
+        assert s.scene.marks.len() == 1
+    }
+}
+
+test "a click without a drag draws nothing" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Rect })
+        down(mut s, 50.0, 60.0, false, 1)
+        s.update(Msg.Up)
+        assert s.scene.marks.is_empty()
+        assert !s.can_undo()
+    }
+}
+
+test "Shift keeps the sides equal" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Ellipse })
+        pull(mut s, 50.0, 60.0, 150.0, 100.0, true)
+        let r = s.scene.marks[0].frame()
+        assert near(r.w, r.h)
+        s.update(Msg.Pick { tool: .Line })
+        pull(mut s, 200.0, 200.0, 300.0, 208.0, true)
+        assert near(s.scene.marks[1].a.y, s.scene.marks[1].b.y)
+    }
+}
+
+test "select, move, resize, nudge, copy and delete" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Pixelate })
+        pull(mut s, 50.0, 60.0, 150.0, 120.0, false)
+        s.update(Msg.Pick { tool: .Select })
+        s.update(Msg.Escape)
+        assert s.selected() is .None
+        down(mut s, 100.0, 90.0, false, 1)
+        s.update(Msg.Up)
+        assert s.selected() == .Some(0)
+        pull(mut s, 100.0, 90.0, 130.0, 100.0, false)
+        let r = s.scene.marks[0].frame()
+        assert near(r.x, 80.0) && near(r.y, 70.0) && near(r.w, 100.0)
+        pull(mut s, 180.0, 130.0, 220.0, 180.0, false)
+        r = s.scene.marks[0].frame()
+        assert near(r.x, 80.0) && near(r.w, 140.0) && near(r.h, 110.0)
+        // One drag is one step.
+        s.update(Msg.Undo)
+        assert near(s.scene.marks[0].frame().w, 100.0)
+        s.update(Msg.Nudge { dx: 10.0, dy: 0.0 })
+        assert near(s.scene.marks[0].frame().x, 90.0)
+        s.update(Msg.Duplicate)
+        assert s.scene.marks.len() == 2
+        assert s.selected() == .Some(1)
+        s.update(Msg.Delete)
+        assert s.scene.marks.len() == 1
+        assert s.selected() is .None
+    }
+}
+
+test "text: type, select, replace, and edit again" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Text })
+        down(mut s, 60.0, 60.0, false, 1)
+        s.update(Msg.Up)
+        s.update(Msg.Type { text: "Hello wörld" })
+        press(mut s, .Enter, ui.Mods {})
+        s.update(Msg.Type { text: "two" })
+        assert s.scene.marks[0].text == "Hello wörld\ntwo"
+        press(mut s, .Left, ui.Mods { shift: true })
+        press(mut s, .Left, ui.Mods { shift: true })
+        s.update(Msg.Type { text: "en" })
+        assert s.scene.marks[0].text == "Hello wörld\nten"
+        press(mut s, .Up, ui.Mods {})
+        press(mut s, .End, ui.Mods {})
+        press(mut s, .Backspace, ui.Mods { cmd: true })
+        press(mut s, .Backspace, ui.Mods {})
+        assert s.scene.marks[0].text == "Hello\nten"
+        assert s.caret() is .Some(_)
+        s.update(Msg.Escape)
+        assert s.typing is .None
+        s.update(Msg.Pick { tool: .Select })
+        down(mut s, 70.0, 70.0, false, 1)
+        s.update(Msg.Up)
+        down(mut s, 70.0, 70.0, false, 2)
+        s.update(Msg.Up)
+        assert s.typing is .Some(_)
+        press(mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
+        press(mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
+        assert s.clip_out == .Some("Hello\nten")
+        press(mut s, .Backspace, ui.Mods {})
+        s.update(Msg.Escape)
+        // Empty text does not stay on the picture.
+        assert s.scene.marks.is_empty()
+    }
+}
+
+test "text from an input method shows before it is final" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Text })
+        down(mut s, 60.0, 60.0, false, 1)
+        s.update(Msg.Up)
+        s.update(Msg.Compose { text: "ni", caret: 2 })
+        assert s.scene.marks[0].text == ""
+        assert drawn_marks(s).marks[0].text == "ni"
+        s.update(Msg.Type { text: "你" })
+        assert s.scene.marks[0].text == "你"
+        assert drawn_marks(s).marks[0].text == "你"
+    }
+}
+
+test "crop, reset and undo" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Crop })
+        pull(mut s, 0.0, 0.0, 100.0, 50.0, false)
+        assert s.scene.crop is .None
+        s.update(Msg.Enter)
+        let r = s.scene.visible(400, 300)
+        assert near(r.x, 100.0) && near(r.y, 50.0) && near(r.w, 300.0) && near(r.h, 250.0)
+        assert s.tool is .Select
+        s.update(Msg.Pick { tool: .Crop })
+        s.update(Msg.CropReset)
+        s.update(Msg.Enter)
+        assert near(s.scene.visible(400, 300).w, 400.0)
+        s.update(Msg.Undo)
+        assert near(s.scene.visible(400, 300).w, 300.0)
+    }
+}
+
+test "the color and the width change the selection and the next mark" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Rect })
+        pull(mut s, 50.0, 60.0, 150.0, 120.0, false)
+        s.update(Msg.Ink { rgb: 0x0a84ff })
+        assert rgb_of(s.scene.marks[0].ink) == 0x0a84ff
+        s.update(Msg.Slide { prop: .Width, value: 9.0, first: true })
+        s.update(Msg.Slide { prop: .Width, value: 12.0, first: false })
+        assert s.scene.marks[0].width == 12.0
+        s.update(Msg.Slide { prop: .Opacity, value: 50.0, first: true })
+        assert s.scene.marks[0].ink.a > 120 && s.scene.marks[0].ink.a < 135
+        s.update(Msg.Hex { text: "#00FF" })
+        assert rgb_of(s.scene.marks[0].ink) == 0x0a84ff
+        s.update(Msg.Hex { text: "#00FF80" })
+        assert rgb_of(s.scene.marks[0].ink) == 0x00ff80
+        pull(mut s, 200.0, 60.0, 260.0, 120.0, false)
+        assert rgb_of(s.scene.marks[1].ink) == 0x00ff80
+        assert s.scene.marks[1].width == 12.0
+    }
+}
+
+test "zoom keeps the pixel under the pointer" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        for _ in 0..8u32 {
+            let p = s.stage.to_canvas(mark.Pt { x: 40.0, y: 50.0 })
+            s.update(Msg.Wheel { x: p.x, y: p.y, dx: 0.0, dy: -24.0, zoom: true })
+        }
+        assert s.stage.percent() > 100
+        s.update(Msg.ZoomFit)
+        assert s.stage.percent() == 100
+    }
+}
+
+test "a job goes to the caller, and its result is a message" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Do { job: .Copy })
+        assert job_waits(s)
+        // The first turn shows the message.
+        assert s.take_job() is .None
+        assert s.take_job() == .Some(.Copy)
+        assert s.take_job() is .None
+        s.done(.Done("Copied"))
+        let .Some(t) = s.toast.clone() else { assert false; return }
+        assert t.text == "Copied" && t.tone is .Good
+    }
+}
+
+test "Escape stops an upload, and only then" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Pick { tool: .Rect })
+        s.request(.Upload)
+        assert s.take_job() is .None
+        assert s.take_job() == .Some(.Upload)
+        s.update(Msg.Escape)
+        assert s.stop && s.tool is .Rect
+        s.done(.Cancelled)
+        assert s.toast is .None
+        s.update(Msg.Escape)
+        assert s.tool is .Select
+        // Before the caller takes the job, Escape removes it.
+        s.request(.Ocr)
+        s.update(Msg.Escape)
+        assert s.take_job() is .None && s.take_job() is .None && s.toast is .None
+    }
+}
+
+test "the editor asks before it loses changes" {
+    provide { paint.Glyphs } {
+        let s = sample()
+        s.update(Msg.Close)
+        assert s.quit
+        s = sample()
+        s.update(Msg.Pick { tool: .Step })
+        down(mut s, 60.0, 60.0, false, 1)
+        s.update(Msg.Up)
+        s.update(Msg.Close)
+        assert !s.quit && s.ask is .Close
+        s.update(Msg.AskCancel)
+        assert !s.quit && s.ask is .None
+        s.update(Msg.Close)
+        s.update(Msg.AskSave)
+        let _ = s.take_job()
+        assert s.take_job() == .Some(.Save)
+        // A failed save keeps the window.
+        s.done(.Failed("The disk is full"))
+        assert !s.quit && s.dirty()
+        s.update(Msg.Close)
+        s.update(Msg.AskSave)
+        let _ = s.take_job()
+        let _ = s.take_job()
+        s.done(.Done("Saved"))
+        assert s.quit && !s.dirty()
+    }
+}
+
+test "read a color" {
+    // Without a use of `Glyphs`, the test program does not get the library path.
+    provide { paint.Glyphs } { assert paint.measure("a", 10.0).h > 0.0 }
+    assert parse_hex("#ff3b30") == .Some(0xff3b30)
+    assert parse_hex("FF3B30") == .Some(0xff3b30)
+    assert parse_hex("red") is .None
+    assert hex(ink_of(0x0a84ff, 255)).ends_with("0A84FF")
+}
+
+test "real window events reach the state" {
+    provide { ui.WindowHost, paint.Glyphs } { assert editor.probe.routes() == "all routes are correct\n" }
+}

@@ -1,0 +1,92 @@
+/// The frame around the image: color, shadow and round corners.
+namespace paint
+
+priv fn corner(v: View, b: mark.Backdrop) -> f32 {
+    let most = std.num.min(v.image_w, v.image_h).to_f32() / 2.0
+    std.f32.min(safe(b.radius) * v.scale(), most)
+}
+
+priv fn safe(x: f32) -> f32 { if x.is_finite() { std.f32.clamp(x, 0.0, 4000.0) } else { 0.0 } }
+
+/// The color or gradient with the shadow of the image, in the size of the output.
+priv fn backdrop(v: View, b: mark.Backdrop) -> Vec<u8> {
+    let w = v.w.to_u64()
+    let h = v.h.to_u64()
+    let c = Canvas { w, h, px: std.Vec.zeroed_u8(w * h * 4) }
+    let from = premultiplied(b.from)
+    if b.style == 2 {
+        gradient(mut c, from, premultiplied(b.to))
+    } else {
+        blend_run(mut c.px, 0, w * h, from, 255)
+    }
+    let shadow = safe(b.shadow)
+    if shadow > 0.0 { add_shadow(mut c, v, shadow * v.scale(), corner(v, b)) }
+    std.mem.take(mut c.px)
+}
+
+/// From the top left corner to the bottom right corner.
+priv fn gradient(mut c: Canvas, from: u32, to: u32) {
+    let a = std.simd.f32x4.from_array([(from & 255).to_f32(), ((from >> 8) & 255).to_f32(), ((from >> 16) & 255).to_f32(), (from >> 24).to_f32()])
+    let z = std.simd.f32x4.from_array([(to & 255).to_f32(), ((to >> 8) & 255).to_f32(), ((to >> 16) & 255).to_f32(), (to >> 24).to_f32()])
+    let span = z - a
+    let half = std.simd.f32x4.splat(0.5)
+    let at: u64 = 0
+    for y in 0..c.h {
+        let ty = (y.to_f32() + 0.5) / c.h.to_f32()
+        for x in 0..c.w {
+            let t = (ty + (x.to_f32() + 0.5) / c.w.to_f32()) * 0.5
+            let p = a + span * std.simd.f32x4.splat(t) + half
+            for i in 0..4u64 { c.px[at + i] = std.simd.f32x4.lane(p, i).to_u8() }
+            at += 4
+        }
+    }
+}
+
+/// `size` is how far the shadow spreads. The shadow is a little lower than the image.
+priv fn add_shadow(mut c: Canvas, v: View, size: f32, radius: f32) {
+    let s = Canvas { w: c.w, h: c.h, px: std.Vec.zeroed_u8(c.px.len()) }
+    let r = mark.Rect { x: v.left.to_f32(), y: v.top.to_f32() + size * 0.3, w: v.image_w.to_f32(), h: v.image_h.to_f32() }
+    let path = Path {}
+    add_outline(mut path, round_rect(r, radius), false)
+    fill(mut s, path, 0x7300_0000)
+    blur(mut s, mark.Rect { w: c.w.to_f32(), h: c.h.to_f32() }, size * 0.45)
+    let i: u64 = 0
+    while i < c.px.len() {
+        let p = std.bytes.load_u32_le(s.px, i)
+        if p != 0 { blend(mut c.px, i, p, 255) }
+        i += 4
+    }
+}
+
+/// Put the finished image layer on the backdrop.
+priv fn frame(base: Base, layer: Canvas) -> Canvas {
+    let v = base.view
+    let out = Canvas { w: v.w.to_u64(), h: v.h.to_u64(), px: base.under.clone() }
+    let r = corner(v, base.backdrop)
+    let bend = r.ceil().to_u64()
+    for y in 0..layer.h {
+        let edge = std.num.min(y, layer.h - 1 - y)
+        let round = if edge < bend { bend } else { 0 }
+        let from = y * layer.w * 4
+        let to = ((y + v.top.to_u64()) * out.w + v.left.to_u64()) * 4
+        for x in 0..round {
+            // The distance from the center of the corner circle.
+            let dx = r - x.to_f32() - 0.5
+            let dy = r - edge.to_f32() - 0.5
+            let d = if dx > 0.0 && dy > 0.0 { (dx * dx + dy * dy).sqrt() } else { 0.0 }
+            let cover = (std.f32.clamp(r + 0.5 - d, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+            blend(mut out.px, to + x * 4, std.bytes.load_u32_le(layer.px, from + x * 4), cover)
+            let far = layer.w - 1 - x
+            if far >= bend { blend(mut out.px, to + far * 4, std.bytes.load_u32_le(layer.px, from + far * 4), cover) }
+        }
+        let start = round
+        let end = layer.w.saturating_sub(round)
+        if start >= end { continue }
+        if base.opaque {
+            out.px.copy_from_slice(to + start * 4, layer.px, from + start * 4, (end - start) * 4)
+        } else {
+            for x in start..end { blend(mut out.px, to + x * 4, std.bytes.load_u32_le(layer.px, from + x * 4), 255) }
+        }
+    }
+    out
+}

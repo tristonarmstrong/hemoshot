@@ -1,0 +1,571 @@
+/// The history window: a grid of captures, a search, and the actions on one file.
+namespace shelf
+
+pub struct HistoryOptions {
+    /// The folders of the screenshots and recordings.
+    pub folders: Vec<str> = []
+    /// The shortcut that the empty window shows.
+    pub area_shortcut: str = "<Control><Shift>4"
+    /// Seconds east of UTC, for the dates.
+    pub utc_offset_s: i64 = 0
+}
+
+/// The options for the folders and shortcuts of `s`.
+pub fn history_options(s: desk.Settings) -> HistoryOptions needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // Without `date`, the dates show in UTC.
+    let got = try desk.run(["date", "+%z"], 10)
+    let offset = if got is .Ok(r) { parse_offset(std.bytes.to_str(r.out.view_of()) ?? "") } else { 0 }
+    HistoryOptions {
+        folders: [desk.save_folder(s), desk.record_folder(s)]
+        area_shortcut: s.hotkey_area.clone()
+        utc_offset_s: offset
+    }
+}
+
+pub enum HistoryMsg {
+    Tab { filter: Filter }
+    Search { text: str }
+    Key { step: Move }
+    Click { item: u64, clicks: u32 }
+    Hover { item: Option<u64> }
+    Wheel { dy: f32 }
+    Act { action: Action }
+    /// The answer to the question about the trash.
+    Answer { yes: bool }
+    Switch
+    Escape
+    FocusGrid
+    FocusSearch
+    Rescan
+    Expire { seq: u64 }
+    Nothing
+}
+
+/// What the history window shows.
+pub struct History {
+    pub entries: Vec<desk.Entry> = []
+    /// Indices of `entries` that the tab and search show.
+    pub shown: Vec<u64> = []
+    pub filter: Filter = .All
+    pub query: str = ""
+    /// A position in `shown`.
+    pub sel: Option<u64> = .None
+    pub scroll: f32 = 0.0
+    pub w: f32 = 1040.0
+    pub h: f32 = 700.0
+    pub hover: Option<u64> = .None
+    pub asking: bool = false
+    pub yes: bool = false
+    pub pending: Option<Pick> = .None
+    /// An upload or a text search runs. Other actions wait for its end.
+    pub busy: bool = false
+    /// The user wants it to stop.
+    pub stop: bool = false
+    pub toast: str = ""
+    pub failed: bool = false
+    priv thumbs: Map<str, Thumb>
+    priv seq: u64 = 0
+    priv until_ns: u64 = 0
+    priv rescan: bool = false
+    priv shortcut: str = ""
+    priv offset_s: i64 = 0
+}
+
+pub const WINDOW_MIN_W: f32 = 720.0
+pub const WINDOW_MIN_H: f32 = 520.0
+priv const HEAD_H: f32 = 56.0
+priv const FOOT_H: f32 = 60.0
+
+fn History.layout(s: History) -> Grid {
+    grid(s.w, s.h - HEAD_H - FOOT_H - 2.0)
+}
+
+/// The selected file.
+pub fn History.selected(s: History) -> Option<u64> {
+    let .Some(i) = s.sel else { return .None }
+    if i >= s.shown.len() { return .None }
+    .Some(s.shown[i])
+}
+
+fn History.select(mut s: History, i: Option<u64>) {
+    s.sel = i
+    let g = s.layout()
+    if i is .Some(at) { s.scroll = g.reveal(at, s.scroll, s.shown.len()) }
+}
+
+/// Applies the tab and the search again. It keeps the selected file when it still shows.
+fn History.refilter(mut s: History) {
+    let keep: str = if s.selected() is .Some(e) { s.entries[e].path.clone() } else { "" }
+    let before = s.sel
+    s.shown = filtered(s.entries, s.filter, s.query)
+    let found: Option<u64> = .None
+    for i in 0..s.shown.len() {
+        if s.entries[s.shown[i]].path == keep { found = .Some(i) }
+    }
+    if found is .None && s.shown.len() > 0 {
+        found = .Some(std.num.min(before ?? 0, s.shown.len() - 1))
+    }
+    s.hover = .None
+    s.sel = found
+    s.scroll = s.layout().clamp_scroll(s.scroll, s.shown.len())
+    if found is .Some(i) { s.scroll = s.layout().reveal(i, s.scroll, s.shown.len()) }
+}
+
+fn History.scan(mut s: History, folders: Vec<str>) needs { std.sys.Fs } {
+    let list = desk.history(folders)
+    newest_first(mut list)
+    s.entries = move list
+    s.refilter()
+}
+
+fn History.say(mut s: History, text: str, failed: bool) {
+    s.toast = text.clone()
+    s.failed = failed
+    s.seq += 1
+    s.until_ns = 0
+}
+
+priv fn grid_id() -> ui.Id { ui.key("root").child("main").child("middle").child("grid") }
+priv fn panel_id() -> ui.Id { ui.key("root").child("confirm").child("mid").child("panel") }
+
+priv fn ask(mut s: History, action: Action, mut c: ui.Cmds<HistoryMsg>) {
+    if s.busy || s.pending is .Some(_) { return }
+    let .Some(e) = s.selected() else { return }
+    let kind = s.entries[e].kind
+    if action == .CopyText && kind == .Video { return }
+    if action == .Trash {
+        s.asking = true
+        s.yes = false
+        c.focus(panel_id())
+        return
+    }
+    s.pending = .Some(Pick { action, path: s.entries[e].path.clone(), kind })
+    if action == .Upload { s.say("Uploading…", false) }
+    if action == .CopyText { s.say("Reading the text…", false) }
+    c.focus(grid_id())
+}
+
+pub fn update_history(mut s: History, move msg: HistoryMsg, mut c: ui.Cmds<HistoryMsg>) {
+    match move msg {
+        .Tab { filter } => {
+            s.filter = filter
+            s.scroll = 0.0
+            s.sel = .None
+            s.refilter()
+            c.focus(grid_id())
+        }
+        .Search { text } => {
+            s.query = text.clone()
+            s.scroll = 0.0
+            s.sel = .None
+            s.refilter()
+        }
+        .Key { step } => s.select(moved(s.sel, step, s.layout(), s.shown.len()))
+        .Click { item, clicks } => {
+            s.sel = .Some(item)
+            s.scroll = s.layout().reveal(item, s.scroll, s.shown.len())
+            if clicks >= 2 { ask(mut s, .Open, mut c) }
+        }
+        .Hover { item } => s.hover = item
+        .Wheel { dy } => {
+            s.scroll = s.layout().clamp_scroll(s.scroll + dy, s.shown.len())
+            s.hover = .None
+        }
+        .Act { action } => ask(mut s, action, mut c)
+        .Answer { yes } => {
+            s.asking = false
+            if yes && s.selected() is .Some(e) {
+                s.pending = .Some(Pick { action: .Trash, path: s.entries[e].path.clone(), kind: s.entries[e].kind })
+            }
+            c.focus(grid_id())
+        }
+        .Switch => s.yes = !s.yes
+        .Escape => {
+            if s.busy {
+                s.stop = true
+            } else if s.pending is .Some(p) && p.action is .Upload | .CopyText {
+                s.pending = .None
+                s.toast = ""
+            } else if s.asking {
+                s.asking = false
+                c.focus(grid_id())
+            } else if s.query != "" {
+                s.query = ""
+                s.refilter()
+                c.focus(grid_id())
+            } else {
+                c.quit()
+            }
+        }
+        .FocusGrid => c.focus(grid_id())
+        .FocusSearch => c.focus(ui.key("root").child("main").child("head").child("search").child("field"))
+        .Rescan => s.rescan = true
+        .Expire { seq } => {
+            if seq == s.seq { s.toast = "" }
+        }
+        .Nothing => {}
+    }
+}
+
+// Drawing.
+
+priv fn tab_button(mut v: ui.View<HistoryMsg>, s: History, key: str, f: Filter, w: f32) {
+    button(mut v, key, f.label(), w, if s.filter == f { .Chosen } else { .Ghost }, .Tab { filter: f })
+}
+
+priv fn head(mut v: ui.View<HistoryMsg>, s: History) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), ..fill(PANEL) })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), gap: 4.0, align: .Center, style: pad }) { mut v =>
+        tab_button(mut v, s, "all", .All, 56.0)
+        tab_button(mut v, s, "shots", .Screenshots, 108.0)
+        tab_button(mut v, s, "videos", .Recordings, 100.0)
+        tab_button(mut v, s, "projects", .Projects, 84.0)
+        v.spacer("space", .Fill, .Fixed(1.0))
+        v.stack("search", ui.Box { w: .Fixed(232.0), h: .Fixed(32.0) }) { mut v =>
+            let st = v.style(ui.Style {
+                bg: .Some(rgb(GROUND))
+                // The label of the field shows while it is empty.
+                color: .Some(rgb(if s.query == "" { FAINT } else { INK }))
+                border_w: 1.0
+                border: .Some(rgb(EDGE))
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 6.0)
+                focus_for: v.scope_id().child("field")
+            })
+            v.field("field", "Search by name", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: st }) { move text => HistoryMsg.Search { text } }
+            v.on_key(.Down, ui.Mods {}, .FocusGrid)
+            v.on_key(.Enter, ui.Mods {}, .FocusGrid)
+        }
+    }
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, ink: ui.Color, width: f32, points: [(f32, f32)]) {
+    let st = ui.canvas.StrokeStyle { ink, width, caps: 3 }
+    for i in 1..points.len() {
+        c.line(ui.canvas.Pt.new(points[i - 1].0, points[i - 1].1), ui.canvas.Pt.new(points[i].0, points[i].1), st)
+    }
+}
+
+/// A picture frame with a crack, for a file that cannot be read.
+priv fn broken_mark(mut v: ui.View<HistoryMsg>, video: bool) {
+    let ink = rgb(0x63636d)
+    v.canvas_static("mark", ui.Size { w: 40.0, h: 32.0 }) { mut c =>
+        stroke(mut c, ink, 2.0, [(2.0, 2.0), (38.0, 2.0), (38.0, 30.0), (2.0, 30.0), (2.0, 2.0)])
+        if video {
+            stroke(mut c, ink, 2.0, [(15.0, 9.0), (28.0, 16.0), (15.0, 23.0), (15.0, 9.0)])
+        } else {
+            stroke(mut c, ink, 2.0, [(22.0, 2.0), (17.0, 12.0), (23.0, 18.0), (18.0, 30.0)])
+        }
+    }
+}
+
+priv fn badge_text(e_path: str, kind: desk.EntryKind) -> str {
+    if kind == .Project { return "PROJECT" }
+    if kind != .Video { return "" }
+    let p = lower(e_path)
+    if p.ends_with(".gif") { "GIF" } else if p.ends_with(".webm") { "WEBM" } else if p.ends_with(".mkv") { "MKV" } else { "MP4" }
+}
+
+priv fn picture_box(mut v: ui.View<HistoryMsg>, s: History, e: u64, w: f32, h: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x0e0e10)), radius: 6.0, clip_children: true })
+    v.stack("pic", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ground }) { mut v =>
+        let kind = s.entries[e].kind
+        let thumb = s.thumbs.lookup(s.entries[e].path.clone())
+        match thumb {
+            .Some(t) => {
+                if t.broken || t.id.raw == 0 {
+                    v.col("c", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                        broken_mark(mut v, kind == .Video)
+                        label(mut v, "why", if kind == .Video { "No preview" } else { "Cannot read this file" }, words(FAINT, 11.0, ui.FACE_REGULAR))
+                    }
+                } else {
+                    let (dw, dh) = fit(t.w.to_f32(), t.h.to_f32(), w, h)
+                    let pad = ui.Insets { left: ((w - dw) / 2.0).floor(), top: ((h - dh) / 2.0).floor() }
+                    v.stack("at", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                        v.image("img", ui.Size { w: dw, h: dh }, t.id)
+                    }
+                }
+            }
+            .None => {}
+        }
+        let badge = badge_text(s.entries[e].path, kind)
+        if badge != "" {
+            v.col("badge-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+                let chip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.72)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })
+                v.row("chip", ui.Box { w: .Hug, h: .Hug, style: chip }) { mut v =>
+                    label(mut v, "t", badge, words(INK, 10.0, ui.FACE_BOLD))
+                }
+            }
+        }
+    }
+}
+
+/// The name, cut in the middle when it is wider than the cell.
+priv fn fitted_name(mut v: ui.View<HistoryMsg>, name: str, w: f32) -> str {
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let wide = v.measure_text(name, font)
+    if wide <= w { return name.clone() }
+    let keep = (name.len().to_f32() * w / wide).floor().to_u64()
+    middle_cut(name, if keep > 2 { keep - 2 } else { keep })
+}
+
+priv fn cell(mut v: ui.View<HistoryMsg>, s: History, g: Grid, at: u64) {
+    let e = s.shown[at]
+    let chosen = s.sel == .Some(at)
+    let hot = s.hover == .Some(at)
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if chosen { 0x33191b } else if hot { RAISED } else { PANEL }))
+        border_w: if chosen { 2.0 } else { 1.0 }
+        border: .Some(rgb(if chosen { ACCENT } else if hot { EDGE } else { LINE }))
+        radius: 10.0
+    })
+    v.col_at("cell", at, ui.Box { w: .Fixed(g.cell_w), h: .Fixed(g.cell_h), style: st, pad: ui.Insets.all(6.0), gap: 0.0 }) { mut v =>
+        let inner = g.cell_w - 12.0
+        picture_box(mut v, s, e, inner, g.thumb_h)
+        gap(mut v, "g", 8.0)
+        let name = fitted_name(mut v, display_name(s.entries[e].path), inner - 8.0)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0) }) }) { mut v =>
+            let w = inner - 8.0
+            line(mut v, "name", name, w, 20.0, words(INK, 13.0, ui.FACE_MEDIUM))
+            line(mut v, "date", date_text(s.entries[e].modified_ns, s.offset_s), w, 16.0, words(FAINT, 11.0, ui.FACE_REGULAR))
+            line(mut v, "meta", meta_text(s, e), w, 16.0, words(FAINT, 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// `3840 × 2160 · 1.2 MB`. The dimensions come with the thumbnail.
+priv fn meta_text(s: History, e: u64) -> str {
+    let size = size_text(s.entries[e].size)
+    // The size of a project file says nothing about the picture.
+    let size = if s.entries[e].kind == .Project { "" } else { size }
+    if s.thumbs.lookup(s.entries[e].path.clone()) is .Some(t) && t.w > 0 {
+        let dims = "${t.w} × ${t.h}"
+        return if size == "" { dims } else { "$dims  ·  $size" }
+    }
+    size
+}
+
+priv fn camera_mark(mut v: ui.View<HistoryMsg>) {
+    let ink = rgb(0x6a6a74)
+    v.canvas_static("camera", ui.Size { w: 72.0, h: 56.0 }) { mut c =>
+        let red = rgb(ACCENT)
+        stroke(mut c, ink, 3.0, [(4.0, 18.0), (4.0, 4.0), (20.0, 4.0)])
+        stroke(mut c, ink, 3.0, [(52.0, 4.0), (68.0, 4.0), (68.0, 18.0)])
+        stroke(mut c, ink, 3.0, [(68.0, 38.0), (68.0, 52.0), (52.0, 52.0)])
+        stroke(mut c, ink, 3.0, [(20.0, 52.0), (4.0, 52.0), (4.0, 38.0)])
+        stroke(mut c, red, 3.0, [(28.0, 28.0), (44.0, 28.0)])
+        stroke(mut c, red, 3.0, [(36.0, 20.0), (36.0, 36.0)])
+    }
+}
+
+priv fn empty(mut v: ui.View<HistoryMsg>, s: History) {
+    let (title, detail) = if s.entries.len() == 0 {
+        let how = if s.shortcut == "" { "Run “bloodshot area” to take a screenshot." } else { "Press ${accel_words(s.shortcut)} to take a screenshot." }
+        ("No captures yet", how)
+    } else if s.query != "" {
+        ("Nothing matches", "No name has “${middle_cut(s.query, 40)}”. Press Esc to clear the search.")
+    } else {
+        ("No ${lower(s.filter.label())} yet", "They show here after you make one.")
+    }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        camera_mark(mut v)
+        gap(mut v, "g", 4.0)
+        label(mut v, "title", title, words(INK, 17.0, ui.FACE_SEMIBOLD))
+        label(mut v, "detail", detail, words(FAINT, 13.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn cells(mut v: ui.View<HistoryMsg>, s: History, g: Grid) {
+    let n = s.shown.len()
+    let (first, end) = g.visible_rows(s.scroll, n)
+    let at = ui.ListAt {
+        first, end, anchor: first
+        top: g.row_top(first) - s.scroll
+        sticky: .None
+        count: g.rows(n)
+    }
+    v.list("rows", ui.Box { w: .Fill, h: .Fixed(g.view_h) }, at) { mut v =>
+        for row in first..end {
+            v.row_ix(row, ui.Box { w: .Fill, h: .Fixed(g.row_h), gap: GAP, pad: ui.Insets { left: PAD } }) { mut v =>
+                for col in 0..g.cols {
+                    let i = row * g.cols + col
+                    if i < n { cell(mut v, s, g, i) }
+                }
+            }
+        }
+    }
+}
+
+priv fn scroll_bar(mut v: ui.View<HistoryMsg>, s: History, g: Grid) {
+    let n = s.shown.len()
+    let most = g.max_scroll(n)
+    if most <= 0.0 { return }
+    let tall = std.num.max(g.view_h * g.view_h / g.content_h(n), 32.0)
+    let top = (g.view_h - tall - 4.0) * s.scroll / most + 2.0
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.w - 9.0, top } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(0x4a4a54)), radius: 2.5 })
+        v.rect("knob", ui.Box { w: .Fixed(5.0), h: .Fixed(tall), style: st })
+    }
+}
+
+priv fn grid_key(e: ui.InputEvent, s_asking: bool, key: ui.KeyIn) -> ui.Reply<HistoryMsg> {
+    if s_asking { return .Pass }
+    let m = e.mods
+    if m.cmd {
+        return match key {
+            .Char { ch } => match ch {
+                99 => .Send(.Act { action: .Copy })
+                102 => .Send(.FocusSearch)
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    }
+    if m.opt || m.ctrl || m.shift { return .Pass }
+    match key {
+        .Left => .Send(.Key { step: .Left })
+        .Right => .Send(.Key { step: .Right })
+        .Up => .Send(.Key { step: .Up })
+        .Down => .Send(.Key { step: .Down })
+        .Home => .Send(.Key { step: .Home })
+        .End => .Send(.Key { step: .End })
+        .PageUp => .Send(.Key { step: .PageUp })
+        .PageDown => .Send(.Key { step: .PageDown })
+        .Enter => .Send(.Act { action: .Open })
+        .Delete => .Send(.Act { action: .Trash })
+        _ => .Pass
+    }
+}
+
+priv fn body(mut v: ui.View<HistoryMsg>, s: History) {
+    let g = s.layout()
+    v.stack("grid", ui.Box { w: .Fill, h: .Fixed(g.view_h) }) { mut v =>
+        if s.shown.len() == 0 { empty(mut v, s) }
+        else {
+            cells(mut v, s, g)
+            scroll_bar(mut v, s, g)
+        }
+    }
+    let n = s.shown.len()
+    let scroll = s.scroll
+    let hover = s.hover
+    let asking = s.asking
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button, clicks } => {
+                if !(button is .Left) { return .Take }
+                match g.item_at(e.x, e.y, scroll, n) {
+                    .Some(item) => .Send(.Click { item, clicks })
+                    .None => .Take
+                }
+            }
+            .Up { .. } => .Take
+            .Move => {
+                let at = g.item_at(e.x, e.y, scroll, n)
+                if at == hover { .Pass } else { .Send(.Hover { item: at }) }
+            }
+            .Leave => if hover is .None { .Pass } else { .Send(.Hover { item: .None }) }
+            .Wheel { dy, .. } => .Send(.Wheel { dy })
+            .Key { key, .. } => grid_key(e, asking, key)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn action_button(mut v: ui.View<HistoryMsg>, s: History, key: str, text: str, w: f32, action: Action, on: bool) {
+    let tone: Tone = if !on { .Off } else if action == .Open { .Primary } else { .Plain }
+    button(mut v, key, text, w, tone, .Act { action })
+}
+
+priv fn foot(mut v: ui.View<HistoryMsg>, s: History) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), ..fill(PANEL) })
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), gap: 8.0, align: .Center, style: pad }) { mut v =>
+        let n = s.shown.len()
+        let picked = s.selected()
+        if s.w >= 980.0 {
+            let info: str = if picked is .Some(e) {
+                "${middle_cut(display_name(s.entries[e].path), 44)}"
+            } else { "" }
+            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                if info != "" { line(mut v, "name", info, 340.0, 18.0, words(SOFT, 12.5, ui.FACE_MEDIUM)) }
+                let count = if n == 1 { "1 item" } else { "$n items" }
+                line(mut v, "count", count, 340.0, 16.0, words(FAINT, 11.0, ui.FACE_REGULAR))
+            }
+        } else {
+            v.spacer("space", .Fill, .Fixed(1.0))
+        }
+        let on = picked is .Some(_)
+        let still = if picked is .Some(e) { s.entries[e].kind != .Video } else { false }
+        action_button(mut v, s, "open", "Open", 80.0, .Open, on)
+        action_button(mut v, s, "copy", "Copy", 72.0, .Copy, on)
+        action_button(mut v, s, "folder", "Show in folder", 120.0, .Reveal, on)
+        action_button(mut v, s, "ocr", "Copy text", 92.0, .CopyText, still)
+        action_button(mut v, s, "upload", "Upload", 80.0, .Upload, on)
+        action_button(mut v, s, "trash", "Delete", 76.0, .Trash, on)
+    }
+}
+
+priv fn question(mut v: ui.View<HistoryMsg>, s: History) {
+    let .Some(e) = s.selected() else { return }
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.62)) })
+    let yes = s.yes
+    v.col("confirm", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: shade }) { mut v =>
+        v.row("mid", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(rgb(PANEL))
+                border_w: 1.0
+                border: .Some(rgb(EDGE))
+                radius: 12.0
+                pad: ui.Insets.all(20.0)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.45
+            })
+            v.col("panel", ui.Box { w: .Fixed(400.0), h: .Hug, gap: 8.0, style: st }) { mut v =>
+                label(mut v, "title", "Move to the trash?", words(INK, 16.0, ui.FACE_SEMIBOLD))
+                label(mut v, "name", middle_cut(base_name(s.entries[e].path), 48), words(SOFT, 13.0, ui.FACE_REGULAR))
+                label(mut v, "note", "You can get it back from the trash.", words(FAINT, 12.0, ui.FACE_REGULAR))
+                gap(mut v, "g", 8.0)
+                v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.spacer("l", .Fill, .Fixed(1.0))
+                    button(mut v, "no", "Cancel", 96.0, if yes { .Plain } else { .Marked }, .Answer { yes: false })
+                    button(mut v, "yes", "Move to trash", 128.0, if yes { .Primary } else { .Plain }, .Answer { yes: true })
+                }
+                label(mut v, "keys", "Enter chooses. Tab switches. Esc cancels.", words(FAINT, 11.0, ui.FACE_REGULAR))
+            }
+            v.on_input() { move e => match e.kind {
+                .Key { key, .. } => match key {
+                    .Enter => .Send(.Answer { yes })
+                    .Escape => .Send(.Answer { yes: false })
+                    .Tab | .Left | .Right => .Send(.Switch)
+                    _ => .Take
+                }
+                .Down { .. } | .Up { .. } => .Take
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+pub fn draw_history(s: History, mut v: ui.View<HistoryMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, ..fill(GROUND) }) }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            head(mut v, s)
+            rule(mut v, "r1")
+            v.col("middle", ui.Box { w: .Fill, h: .Hug }) { mut v => body(mut v, s) }
+            rule(mut v, "r2")
+            foot(mut v, s)
+        }
+        if s.asking { question(mut v, s) }
+        toast_box(mut v, s.toast, s.failed, FOOT_H + 12.0)
+    }
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Char { ch: 49 }, cmd, .Tab { filter: .All })
+    v.key(.Char { ch: 50 }, cmd, .Tab { filter: .Screenshots })
+    v.key(.Char { ch: 51 }, cmd, .Tab { filter: .Recordings })
+    v.key(.Char { ch: 52 }, cmd, .Tab { filter: .Projects })
+    v.key(.Char { ch: 102 }, cmd, .FocusSearch)
+}

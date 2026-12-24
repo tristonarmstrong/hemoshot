@@ -1,0 +1,132 @@
+/// One scene with every mark, for a look at the result and for the timing.
+namespace paint
+
+/// A light window with text lines on a colored wall, drawn without any file.
+priv fn sample(w: u32, h: u32) -> image.Image {
+    let c = Canvas { w: w.to_u64(), h: h.to_u64(), px: std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    gradient(mut c, premultiplied(ink(38, 70, 130)), premultiplied(ink(120, 60, 130)))
+    let s = w.to_f32() / 1600.0
+    box(mut c, 120.0 * s, 90.0 * s, 1360.0 * s, 820.0 * s, 12.0 * s, ink(247, 248, 250))
+    box(mut c, 120.0 * s, 90.0 * s, 260.0 * s, 820.0 * s, 0.0, ink(30, 34, 44))
+    let row: u32 = 0
+    while row < 24 {
+        let y = (150.0 + row.to_f32() * 31.0) * s
+        let len = (420 + (row * 7919) % 560).to_f32() * s
+        box(mut c, 430.0 * s, y, len, 12.0 * s, 0.0, if row % 6 == 0 { ink(20, 24, 32) } else { ink(150, 156, 168) })
+        box(mut c, 150.0 * s, y, (90 + (row * 37) % 90).to_f32() * s, 10.0 * s, 0.0, ink(110, 118, 138))
+        row += 1
+    }
+    image.Image { w, h, pixels: move c.px }
+}
+
+priv fn ink(r: u8, g: u8, b: u8) -> mark.Ink { mark.Ink { r, g, b } }
+
+priv fn box(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, color: mark.Ink) {
+    let path = Path {}
+    add_outline(mut path, round_rect(mark.Rect { x, y, w, h }, radius), false)
+    fill(mut c, path, premultiplied(color))
+}
+
+priv fn every_mark() -> mark.Scene needs { Glyphs } {
+    let red = mark.Ink {}
+    let blue = ink(10, 132, 255)
+    let yellow = ink(255, 214, 10)
+    let green = ink(48, 209, 88)
+    let wave = [pt(980.0 + i.to_f32() * 9.0, 690.0 + (i.to_f32() * 0.35).sin() * 36.0) for i in 0..46u32]
+    let s = mark.Scene { w: 1600, h: 1000 }
+    s.marks = [
+        mark.Mark { kind: .Focus, a: pt(400.0, 120.0), b: pt(1450.0, 880.0) },
+        mark.Mark { kind: .Pixelate, a: pt(425.0, 330.0), b: pt(900.0, 382.0) },
+        mark.Mark { kind: .Blur, a: pt(425.0, 420.0), b: pt(900.0, 500.0) },
+        mark.Mark { kind: .Highlight, pts: [pt(440.0, 156.0), pt(700.0, 156.0), pt(830.0, 156.0), pt(600.0, 160.0)], ink: yellow, width: 5.0 },
+        mark.Mark { kind: .Rect, a: pt(1010.0, 160.0), b: pt(1210.0, 270.0), ink: red },
+        mark.Mark { kind: .Rect, a: pt(1240.0, 160.0), b: pt(1420.0, 270.0), ink: blue, filled: true },
+        mark.Mark { kind: .Ellipse, a: pt(1010.0, 300.0), b: pt(1210.0, 410.0), ink: green, width: 6.0 },
+        mark.Mark { kind: .Ellipse, a: pt(1240.0, 300.0), b: pt(1420.0, 410.0), ink: mark.Ink { r: 175, g: 82, b: 222, a: 150 }, filled: true },
+        mark.Mark { kind: .Line, a: pt(1010.0, 440.0), b: pt(1420.0, 460.0), ink: blue, width: 5.0 },
+        mark.Mark { kind: .Arrow, a: pt(700.0, 650.0), b: pt(960.0, 480.0), ink: red, width: 6.0 },
+        mark.Mark { kind: .Arrow, a: pt(1010.0, 500.0), b: pt(1200.0, 500.0), ink: blue, width: 3.0 },
+        mark.Mark { kind: .Arrow, a: pt(1380.0, 620.0), b: pt(1240.0, 500.0), ink: green, width: 12.0 },
+        mark.Mark { kind: .Pen, pts: wave, ink: red, width: 5.0 },
+        mark.Mark { kind: .Text, a: pt(440.0, 700.0), text: "Look at this é ß Ж 漢字\nsecond line (gypq)", ink: red, size: 34.0 },
+        mark.Mark { kind: .Text, a: pt(450.0, 810.0), text: "Label with a box", ink: yellow, size: 28.0, filled: true },
+        mark.Mark { kind: .Step, a: pt(1040.0, 800.0), step: 1, ink: red },
+        mark.Mark { kind: .Step, a: pt(1110.0, 800.0), step: 12, ink: yellow },
+        mark.Mark { kind: .Step, a: pt(1180.0, 800.0), step: 128, ink: blue },
+    ]
+    for m in mut s.marks { if m.kind is .Text { fit_text(mut m) } }
+    s.backdrop = mark.Backdrop { style: 2, from: ink(255, 149, 0), to: ink(255, 45, 85), pad: 90.0, radius: 24.0, shadow: 60.0 }
+    s
+}
+
+test "the demo picture shows every mark" {
+    provide { Glyphs, std.sys.Host } {
+        let src = sample(1600, 1000)
+        let s = every_mark()
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/paint_demo.png", image.png_encode(render(src, s, 0, 0)?)?)?
+        std.sys.Fs.write("build/paint_demo_small.png", image.png_encode(render(src, s, 800, 0)?)?)?
+        s.crop = .Some(mark.Rect { x: 400.0, y: 600.0, w: 900.0, h: 260.0 })
+        let small = render(src, s, 0, 0)?
+        std.sys.Fs.write("build/paint_demo_crop.png", image.png_encode(small)?)?
+        assert small.w == 1080 && small.h == 440
+    }
+}
+
+/// Run with: tools/b test pkg/paint/ -k timing --release --show-output
+test "timing of a preview and an export" {
+    provide { Glyphs, std.sys.SystemStdio } {
+        let t0 = std.perf.now_ns()
+        assert has_font()
+        report("font load", t0)
+        let src = sample(3840, 2400)
+        let s = every_mark()
+        for m in mut s.marks {
+            m.a = pt(m.a.x * 2.4, m.a.y * 2.4)
+            m.b = pt(m.b.x * 2.4, m.b.y * 2.4)
+            for p in mut m.pts { p = pt(p.x * 2.4, p.y * 2.4) }
+            m.width = m.width * 2.4
+            m.size = m.size * 2.4
+        }
+        let plain = s.clone()
+        plain.backdrop = mark.Backdrop {}
+        let t1 = std.perf.now_ns()
+        let base = prepare(src, plain, 1600, 1000)?
+        report("prepare 3840x2400 to ${base.view.w}x${base.view.h}", t1)
+        let all: u64 = 0
+        for _ in 0..20u32 {
+            let t = std.perf.now_ns()
+            let out = draw(base, plain)
+            all += std.perf.now_ns() - t
+            assert out.w == 1600
+        }
+        std.sys.Stdio.eprintln("draw all marks, average of 20: ${all / 20000} us")
+        let empty = mark.Scene { w: 3840, h: 2400 }
+        let t2 = std.perf.now_ns()
+        let _ = draw(base, empty).w
+        report("draw no marks", t2)
+        for i in 0..plain.marks.len() {
+            let one = mark.Scene { w: 3840, h: 2400, marks: [plain.marks[i].clone()] }
+            let t = std.perf.now_ns()
+            let _ = draw(base, one).w
+            report("draw only mark $i", t)
+        }
+        let t3 = std.perf.now_ns()
+        let framed = prepare(src, s, 1600, 1000)?
+        report("prepare with backdrop", t3)
+        let t4 = std.perf.now_ns()
+        let _ = draw(framed, s).w
+        report("draw with backdrop", t4)
+        let t5 = std.perf.now_ns()
+        let _ = render(src, s, 0, 0)?.w
+        report("export 3840x2400 with backdrop", t5)
+        let big = mark.Mark { kind: .Blur, b: pt(3840.0, 2400.0) }
+        let t6 = std.perf.now_ns()
+        let _ = draw(base, mark.Scene { marks: [big] }).w
+        report("draw blur of the full image", t6)
+    }
+}
+
+priv fn report(what: str, since: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$what: ${(std.perf.now_ns() - since) / 1000} us")
+}

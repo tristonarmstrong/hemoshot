@@ -1,0 +1,144 @@
+/// The icons, as lines in a box of 20 by 20 points.
+namespace editor
+
+@derive(Copy, Eq) priv enum Icon {
+    Tool(Tool)
+    Undo, Redo, Backdrop, More, Plus, Minus, Close, Check, Copy, Save, Trash, Picture
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Lines through all points.
+priv fn path(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, pts: [ui.canvas.Pt]) {
+    for i in 1..pts.len() { c.line(pts[i - 1], pts[i], st) }
+}
+
+priv fn round_box(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    c.line(pt(x + r, y), pt(x + w - r, y), st)
+    c.line(pt(x + r, y + h), pt(x + w - r, y + h), st)
+    c.line(pt(x, y + r), pt(x, y + h - r), st)
+    c.line(pt(x + w, y + r), pt(x + w, y + h - r), st)
+    c.quad_bezier(pt(x, y + r), pt(x, y), pt(x + r, y), st)
+    c.quad_bezier(pt(x + w - r, y), pt(x + w, y), pt(x + w, y + r), st)
+    c.quad_bezier(pt(x + w, y + h - r), pt(x + w, y + h), pt(x + w - r, y + h), st)
+    c.quad_bezier(pt(x + r, y + h), pt(x, y + h), pt(x, y + h - r), st)
+}
+
+/// A circle from four curves.
+priv fn circle(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, r: f32) {
+    let k = r * 0.5523
+    c.cubic_bezier(pt(x, y - r), pt(x + k, y - r), pt(x + r, y - k), pt(x + r, y), st)
+    c.cubic_bezier(pt(x + r, y), pt(x + r, y + k), pt(x + k, y + r), pt(x, y + r), st)
+    c.cubic_bezier(pt(x, y + r), pt(x - k, y + r), pt(x - r, y + k), pt(x - r, y), st)
+    c.cubic_bezier(pt(x - r, y), pt(x - r, y - k), pt(x - k, y - r), pt(x, y - r), st)
+}
+
+priv fn draw_icon(mut c: ui.canvas.Ctx, i: Icon, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+    match i {
+        .Tool(t) => draw_tool(mut c, t, st)
+        .Undo => {
+            path(mut c, st, [pt(7.2, 4.3), pt(3.8, 7.7), pt(7.2, 11.1)])
+            c.line(pt(3.8, 7.7), pt(12.2, 7.7), st)
+            c.cubic_bezier(pt(12.2, 7.7), pt(17.4, 7.7), pt(17.4, 15.5), pt(12.2, 15.5), st)
+            c.line(pt(12.2, 15.5), pt(8.0, 15.5), st)
+        }
+        .Redo => {
+            path(mut c, st, [pt(12.8, 4.3), pt(16.2, 7.7), pt(12.8, 11.1)])
+            c.line(pt(16.2, 7.7), pt(7.8, 7.7), st)
+            c.cubic_bezier(pt(7.8, 7.7), pt(2.6, 7.7), pt(2.6, 15.5), pt(7.8, 15.5), st)
+            c.line(pt(7.8, 15.5), pt(12.0, 15.5), st)
+        }
+        .Backdrop => {
+            round_box(mut c, st, 2.8, 3.8, 14.4, 12.4, 2.6)
+            round_box(mut c, st, 6.4, 7.2, 7.2, 5.6, 1.0)
+        }
+        .More => for x in [4.5f32, 10.0, 15.5] { c.line(pt(x, 10.0), pt(x + 0.05, 10.0), ui.canvas.StrokeStyle { width: 2.6, ..st }) }
+        .Plus => {
+            c.line(pt(5.0, 10.0), pt(15.0, 10.0), st)
+            c.line(pt(10.0, 5.0), pt(10.0, 15.0), st)
+        }
+        .Minus => c.line(pt(5.0, 10.0), pt(15.0, 10.0), st)
+        .Close => {
+            c.line(pt(5.5, 5.5), pt(14.5, 14.5), st)
+            c.line(pt(14.5, 5.5), pt(5.5, 14.5), st)
+        }
+        .Check => path(mut c, st, [pt(4.5, 10.5), pt(8.4, 14.3), pt(15.5, 6.2)])
+        .Copy => {
+            round_box(mut c, st, 7.0, 7.0, 9.6, 9.6, 2.0)
+            path(mut c, st, [pt(4.6, 13.0), pt(3.4, 11.8), pt(3.4, 4.6), pt(4.6, 3.4), pt(11.8, 3.4), pt(13.0, 4.6)])
+        }
+        .Save => {
+            c.line(pt(10.0, 3.4), pt(10.0, 12.2), st)
+            path(mut c, st, [pt(6.4, 8.8), pt(10.0, 12.4), pt(13.6, 8.8)])
+            path(mut c, st, [pt(3.6, 13.0), pt(3.6, 16.4), pt(16.4, 16.4), pt(16.4, 13.0)])
+        }
+        .Trash => {
+            c.line(pt(3.8, 5.6), pt(16.2, 5.6), st)
+            path(mut c, st, [pt(7.6, 5.4), pt(8.0, 3.4), pt(12.0, 3.4), pt(12.4, 5.4)])
+            path(mut c, st, [pt(5.2, 5.8), pt(6.0, 16.6), pt(14.0, 16.6), pt(14.8, 5.8)])
+        }
+        .Picture => {
+            round_box(mut c, st, 2.4, 3.6, 15.2, 12.8, 2.4)
+            circle(mut c, st, 7.0, 7.9, 1.4)
+            path(mut c, st, [pt(3.0, 14.6), pt(7.4, 11.0), pt(10.0, 13.0), pt(13.4, 9.4), pt(17.2, 13.2)])
+        }
+    }
+}
+
+priv fn draw_tool(mut c: ui.canvas.Ctx, t: Tool, st: ui.canvas.StrokeStyle) {
+    match t {
+        .Select => path(mut c, st, [pt(5.0, 3.0), pt(5.0, 15.6), pt(8.4, 12.6), pt(10.6, 17.2), pt(12.8, 16.2), pt(10.7, 11.8), pt(15.2, 11.4), pt(5.0, 3.0)])
+        .Crop => {
+            path(mut c, st, [pt(5.8, 2.2), pt(5.8, 14.2), pt(17.8, 14.2)])
+            path(mut c, st, [pt(2.2, 5.8), pt(14.2, 5.8), pt(14.2, 17.8)])
+        }
+        .Arrow => {
+            c.line(pt(4.0, 16.0), pt(15.6, 4.4), st)
+            path(mut c, st, [pt(8.6, 4.0), pt(16.0, 4.0), pt(16.0, 11.4)])
+        }
+        .Line => c.line(pt(4.0, 16.0), pt(16.0, 4.0), st)
+        .Rect => round_box(mut c, st, 3.0, 4.4, 14.0, 11.2, 1.8)
+        .Ellipse => circle(mut c, st, 10.0, 10.0, 7.0)
+        .Pen => {
+            path(mut c, st, [pt(3.6, 16.4), pt(4.6, 12.4), pt(13.2, 3.8), pt(16.2, 6.8), pt(7.6, 15.4), pt(3.6, 16.4)])
+            c.line(pt(11.2, 5.8), pt(14.2, 8.8), st)
+        }
+        .Highlight => {
+            path(mut c, st, [pt(7.4, 9.0), pt(13.0, 3.2), pt(16.8, 7.0), pt(11.0, 12.6), pt(7.4, 9.0)])
+            path(mut c, st, [pt(7.2, 9.2), pt(6.0, 12.2), pt(7.8, 14.0), pt(10.8, 12.8)])
+            c.line(pt(3.2, 17.2), pt(13.0, 17.2), ui.canvas.StrokeStyle { width: 2.2, ..st })
+        }
+        .Text => {
+            path(mut c, st, [pt(4.0, 6.4), pt(4.0, 4.2), pt(16.0, 4.2), pt(16.0, 6.4)])
+            c.line(pt(10.0, 4.2), pt(10.0, 16.0), st)
+            c.line(pt(7.8, 16.0), pt(12.2, 16.0), st)
+        }
+        .Step => {
+            circle(mut c, st, 10.0, 10.0, 7.2)
+            path(mut c, st, [pt(8.4, 8.0), pt(10.4, 6.6), pt(10.4, 13.4)])
+        }
+        .Pixelate => {
+            // Squares with different strengths.
+            let shade: [f32; 9] = [1.0, 0.35, 0.7, 0.45, 0.9, 0.25, 0.75, 0.4, 1.0]
+            for i in 0..9u64 {
+                let x = 3.0 + (i % 3).to_f32() * 4.8
+                let y = 5.2 + (i / 3).to_f32() * 4.8
+                c.line(pt(x, y), pt(x + 4.0, y), ui.canvas.StrokeStyle { width: 4.0, ink: st.ink.scale_alpha(shade[i]) })
+            }
+        }
+        .Blur => {
+            c.cubic_bezier(pt(10.0, 2.8), pt(8.2, 5.8), pt(4.6, 8.6), pt(4.6, 12.0), st)
+            c.cubic_bezier(pt(10.0, 2.8), pt(11.8, 5.8), pt(15.4, 8.6), pt(15.4, 12.0), st)
+            c.cubic_bezier(pt(4.6, 12.0), pt(4.6, 19.2), pt(15.4, 19.2), pt(15.4, 12.0), st)
+            c.cubic_bezier(pt(7.6, 12.4), pt(7.7, 13.8), pt(8.6, 14.6), pt(9.8, 14.7), st)
+        }
+        .Focus => {
+            path(mut c, st, [pt(3.2, 7.0), pt(3.2, 3.2), pt(7.0, 3.2)])
+            path(mut c, st, [pt(13.0, 3.2), pt(16.8, 3.2), pt(16.8, 7.0)])
+            path(mut c, st, [pt(16.8, 13.0), pt(16.8, 16.8), pt(13.0, 16.8)])
+            path(mut c, st, [pt(7.0, 16.8), pt(3.2, 16.8), pt(3.2, 13.0)])
+            circle(mut c, st, 10.0, 10.0, 2.6)
+        }
+    }
+}

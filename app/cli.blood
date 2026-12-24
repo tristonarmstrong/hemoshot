@@ -1,0 +1,86 @@
+/// Reads the command line into one `Command`.
+namespace bloodshot
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+bloodshot: screenshots, annotation, and screen recording
+
+  bloodshot screen [--delay N]    capture all monitors
+  bloodshot area [--delay N]      select an area
+  bloodshot scroll                select an area, scroll it, and get one tall picture
+  bloodshot window                select a window in the desktop dialog
+  bloodshot edit [FILE]           open the image editor
+  bloodshot record [stop|pause|discard]
+  bloodshot video [FILE]          open the video editor
+  bloodshot text FILE             print the text in an image
+  bloodshot qr FILE               print the QR codes in an image
+  bloodshot history               open the history window
+  bloodshot settings              open the settings window
+  bloodshot hotkeys install|remove
+  bloodshot --version
+"""
+
+@derive(Eq) pub enum Command {
+    Screen { delay: Option<u32> }
+    Area { delay: Option<u32> }
+    Scroll
+    Window
+    Edit { file: str }
+    Record { control: str }
+    Video { file: str }
+    Text { file: str }
+    Qr { file: str }
+    History
+    Settings
+    Hotkeys { install: bool }
+    Help
+    Version
+    Bad { why: str }
+}
+
+priv fn delay_of(args: [str]) -> Option<u32> fails { NotFound } {
+    if args.len() < 2 { return .None }
+    if args.len() != 3 || args[1] != "--delay" { fail NotFound {} }
+    let n = std.num.parse_u64(args[2]) catch { _ => fail NotFound {} }
+    if n > 60 { fail NotFound {} }
+    .Some(n.to_u32())
+}
+
+/// Parses the arguments after the program name. A wrong command gives `.Bad` with a message.
+pub fn parse(args: [str]) -> Command {
+    if args.len() == 0 { return .Help }
+    let file = if args.len() > 1 { args[1].clone() } else { "" }
+    let max: u64 = match args[0] {
+        "screen" | "area" => 3
+        "scroll" | "window" | "history" | "settings" => 1
+        _ => 2
+    }
+    if args.len() > max { return .Bad { why: "too many arguments for ${args[0]}" } }
+    match args[0] {
+        "screen" | "area" => {
+            let delay = delay_of(args) catch { _ => return .Bad { why: "use --delay with a number from 0 to 60" } }
+            if args[0] == "screen" { .Screen { delay } } else { .Area { delay } }
+        }
+        "scroll" => .Scroll
+        "window" => .Window
+        "edit" => .Edit { file }
+        "record" => match file {
+            "" | "stop" | "pause" | "discard" => .Record { control: file }
+            _ => .Bad { why: "record accepts stop, pause or discard" }
+        }
+        "video" => .Video { file }
+        "text" => if file == "" { .Bad { why: "text needs a file" } } else { .Text { file } }
+        "qr" => if file == "" { .Bad { why: "qr needs a file" } } else { .Qr { file } }
+        "history" => .History
+        "settings" => .Settings
+        "hotkeys" => match file {
+            "install" => .Hotkeys { install: true }
+            "remove" => .Hotkeys { install: false }
+            _ => .Bad { why: "hotkeys needs install or remove" }
+        }
+        "help" | "--help" | "-h" => .Help
+        "--version" => .Version
+        _ => .Bad { why: "unknown command: ${args[0]}" }
+    }
+}

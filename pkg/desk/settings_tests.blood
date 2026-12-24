@@ -1,0 +1,80 @@
+namespace desk
+
+test "XDG folders" {
+    assert config_root(.None, "/home/u") == "/home/u/.config"
+    assert config_root(.Some(""), "/home/u") == "/home/u/.config"
+    assert config_root(.Some("/x/cfg"), "/home/u") == "/x/cfg"
+    let text = "# comment\nXDG_PICTURES_DIR=\"$$HOME/Bilder\"\nXDG_VIDEOS_DIR=\"$$HOME/\"\n"
+    assert user_dir(text, "XDG_PICTURES_DIR", "/home/u") == .Some("/home/u/Bilder")
+    assert user_dir(text, "XDG_VIDEOS_DIR", "/home/u").is_none()
+    assert user_dir("", "XDG_PICTURES_DIR", "/home/u").is_none()
+}
+
+test "settings: missing, save, load, mode, broken" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+        let path = "$dir/bloodshot/settings.json"
+
+        let none = load_settings(path)
+        assert none.error.is_none()
+        assert none.settings == Settings {}
+
+        let s = Settings { format: .Webp, upload_token: "secret", delay_seconds: 3, record_mic: true }
+        save_settings(path, s)?
+        let back = load_settings(path)
+        assert back.error.is_none()
+        assert back.settings == s
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.list("$dir/bloodshot")?.len() == 1
+        // A second save replaces the good file.
+        save_settings(path, Settings {})?
+        assert load_settings(path).settings == Settings {}
+
+        // Missing fields take the defaults and values out of range come back in range.
+        std.sys.write_text(path, "{\"jpeg_quality\": 500, \"future_field\": 1}")?
+        let partial = load_settings(path)
+        assert partial.error.is_none()
+        assert partial.settings.jpeg_quality == 100
+        assert partial.settings.record_fps == 30
+
+        std.sys.write_text(path, "{ not json")?
+        let broken = load_settings(path)
+        assert broken.error.is_some()
+        assert broken.settings == Settings {}
+        let refused = try { save_settings(path, s)?; "" } catch { e => e.message() }
+        assert refused != ""
+        assert std.sys.Fs.read_text(path)? == "{ not json"
+        let backup = replace_broken_settings(path, s)?
+        assert std.sys.Fs.read_text(backup)? == "{ not json"
+        assert load_settings(path).settings == s
+    }
+}
+
+test "settings keep the shortcuts" {
+    assert Settings {}.hotkeys() == Hotkeys {}
+    let s = Settings { hotkey_area: "<Super>s", hotkey_record: "" }
+    let back: Settings = std.json.decode<Settings>(std.json.encode(s))?
+    assert back.hotkeys() == Hotkeys { area: "<Super>s", record: "" }
+}
+
+test "names from a template" {
+    let at = Stamp { year: 2026, month: 3, day: 7, hour: 9, minute: 5, second: 1 }
+    assert expand_template("bloodshot-{date}-{time}", at) == "bloodshot-2026-03-07-09-05-01"
+    assert expand_template("{year}{month}{day}_{hour}{minute}{second}", at) == "20260307_090501"
+    assert safe_name("../../etc/passwd") == "etc-passwd"
+    assert safe_name("-rf a:b?\n") == "rf a-b--"
+    assert safe_name("...") == "bloodshot"
+    assert safe_name("") == "bloodshot"
+    let long = ""
+    for _ in 0..200 { long.push("é") }
+    assert safe_name(long).len() <= 180
+    assert parse_stamp("2026-03-07-09-05-01\n")? == at
+}
+
+test "the local time comes from date" {
+    provide { std.sys.Host } {
+        assert local_stamp()?.year >= 2026
+    }
+}

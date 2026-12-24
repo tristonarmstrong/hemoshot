@@ -1,0 +1,148 @@
+/// The actions of the two windows, and the standard way to do them.
+namespace shelf
+
+@derive(Copy, Eq) pub enum Action { Open, Copy, Reveal, CopyText, Upload, Trash }
+
+/// A thing that the user asked for, on one file.
+pub struct Pick {
+    pub action: Action = .Open
+    pub path: str = ""
+    pub kind: desk.EntryKind = .Image
+}
+
+/// The command that moves a file to the trash. There is no permanent delete.
+pub fn trash_argv(path: str) -> Vec<str> {
+    ["gio", "trash", "--", path.clone()]
+}
+
+/// The command that shows the folder of a file.
+pub fn reveal_argv(path: str) -> Vec<str> {
+    ["gio", "open", std.path.parent(path) ?? "."]
+}
+
+/// A `file://` address with the special bytes escaped.
+pub fn file_uri(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? "file://"
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// The picture that stands for a file. A project gives the saved image beside it, or its original.
+pub fn picture_path(path: str, kind: desk.EntryKind) -> str needs { std.sys.Fs } {
+    if kind != .Project { return path.clone() }
+    if path.ends_with(PROJECT_SUFFIX) {
+        let stem = path[0..path.len() - PROJECT_SUFFIX.len()].clone()
+        let endings: [str; 4] = ["png", "jpg", "jpeg", "webp"]
+        for ext in endings {
+            if exists("$stem.$ext") { return "$stem.$ext" }
+        }
+    }
+    let project = try desk.load_project(path)
+    if project is .Ok(p) { p.image.clone() } else { path.clone() }
+}
+
+priv fn copy_file(p: Pick) -> str needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    if p.kind == .Video {
+        desk.copy_with(desk.clip_argvs("text/uri-list"), std.bytes.of_str("${file_uri(p.path)}\r\n").view_of())?
+        return "Copied the file"
+    }
+    let img = desk.load_image(picture_path(p.path, p.kind))?
+    desk.copy_png(desk.encode_image(img, .Png, 100)?.view_of())?
+    "Copied the image"
+}
+
+priv fn do_pick(p: Pick, s: desk.Settings, go_on: () -> bool) -> Report needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    match p.action {
+        .Open => Report.error("This window cannot open files")
+        .Copy => Report.done(copy_file(p)?)
+        .Reveal => {
+            let _ = desk.run(reveal_argv(p.path), 20)?
+            Report {}
+        }
+        .CopyText => {
+            let img = desk.load_image(picture_path(p.path, p.kind))?
+            let png = desk.encode_image(img, .Png, 100)?
+            let got = desk.recognize_text_watched(png.view_of(), s.ocr_language, go_on)?
+            let .Some(text) = got else { return Report {} }
+            if text == "" { return Report.error("No text in this image") }
+            desk.copy_text(text)?
+            Report.done("Copied the text")
+        }
+        .Upload => {
+            let target = if p.kind == .Project { picture_path(p.path, p.kind) } else { p.path.clone() }
+            let got = desk.upload_file_watched(s.upload_url, s.upload_token, target, go_on)?
+            let .Some(url) = got else { return Report {} }
+            desk.copy_text(url)?
+            Report.done("Uploaded. Copied $url")
+        }
+        .Trash => {
+            let _ = desk.run(trash_argv(p.path), 30)?
+            Report { text: "Moved to the trash", rescan: true }
+        }
+    }
+}
+
+/// Does every action but `Open`, which needs the editor or a player.
+/// An upload and a text search call `go_on` while they run. If it gives false, they stop with an empty report.
+pub fn perform(p: Pick, s: desk.Settings, go_on: () -> bool) -> Report needs { std.sys.Fs, std.sys.Process } {
+    try {
+        do_pick(p, s, go_on)?
+    } catch {
+        e => Report.error(e.message())
+    }
+}
+
+/// A change in the settings window.
+@derive(Eq) pub enum Change {
+    Save { settings: desk.Settings }
+    /// The file is broken and the user wants a new one. The old one stays as a copy.
+    ReplaceBroken { settings: desk.Settings }
+    InstallShortcuts { settings: desk.Settings }
+    RemoveShortcuts
+}
+
+priv fn do_change(c: Change, path: str, program: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    match c {
+        .Save { settings } => {
+            desk.save_settings(path, settings)?
+            Report {}
+        }
+        .ReplaceBroken { settings } => {
+            let backup = desk.replace_broken_settings(path, settings)?
+            Report.done("Saved. The old file is ${base_name(backup)}")
+        }
+        .InstallShortcuts { settings } => {
+            desk.install_hotkeys(program, settings.hotkeys())?
+            Report.done("Shortcuts installed")
+        }
+        .RemoveShortcuts => {
+            desk.uninstall_hotkeys()?
+            Report.done("Shortcuts removed")
+        }
+    }
+}
+
+/// Saves the file at `path`, or installs the shortcuts for the binary `program`.
+pub fn apply(c: Change, path: str, program: str) -> Report needs { std.sys.Fs, std.sys.Process } {
+    try {
+        do_change(c, path, program)?
+    } catch {
+        e => Report.error(e.message())
+    }
+}

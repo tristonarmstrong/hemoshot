@@ -1,0 +1,210 @@
+namespace pick
+
+priv fn at(x: f32, y: f32) -> mark.Pt { mark.Pt { x, y } }
+
+/// A window of 1000 x 800 points on a picture of 2000 x 1600 pixels.
+priv fn fresh() -> Model {
+    let m = Model {}
+    let win = Size { w: 1000.0, h: 800.0 }
+    m.remap(fitted(Area { w: 2000, h: 1600 }, win.w, win.h), win)
+    m
+}
+
+priv fn swipe(mut m: Model, a: mark.Pt, b: mark.Pt) {
+    m.step(.Move { at: a })
+    m.step(.Down { at: a, clicks: 1 })
+    m.step(.Move { at: at((a.x + b.x) / 2.0, (a.y + b.y) / 2.0) })
+    m.step(.Move { at: b })
+    m.step(.Up { at: b })
+}
+
+/// A selection of the pixels 200,200 to 800,600.
+priv fn chosen() -> Model {
+    let m = fresh()
+    swipe(mut m, at(100.0, 100.0), at(399.5, 299.5))
+    m
+}
+
+priv const BASE: Area = Area { x: 200, y: 200, w: 600, h: 400 }
+
+test "a drag selects in each direction" {
+    let a = at(100.0, 100.0)
+    let b = at(399.5, 299.5)
+    for (from, to) in [(a, b), (b, a), (at(399.5, 100.0), at(100.0, 299.5)), (at(100.0, 299.5), at(399.5, 100.0))] {
+        let m = fresh()
+        swipe(mut m, from, to)
+        assert m.area == .Some(BASE) && m.phase is .Ready && m.result is .Open
+    }
+}
+
+test "a drag from corner to corner takes all pixels, also outside the window" {
+    let whole = Option.Some(Area { w: 2000, h: 1600 })
+    let m = fresh()
+    swipe(mut m, at(0.0, 0.0), at(999.0, 799.0))
+    assert m.area == whole
+    let n = fresh()
+    swipe(mut n, at(999.9, 799.9), at(-40.0, -40.0))
+    assert n.area == whole
+}
+
+test "a click without movement selects nothing" {
+    for quick in [false, true] {
+        let m = fresh()
+        m.quick = quick
+        m.step(.Down { at: at(50.0, 50.0), clicks: 1 })
+        m.step(.Move { at: at(51.0, 51.0) })
+        m.step(.Up { at: at(51.0, 51.0) })
+        assert m.area is .None && m.phase is .Idle && m.result is .Open
+    }
+}
+
+test "quick mode confirms at the release" {
+    let m = fresh()
+    m.quick = true
+    m.accept = .Edit
+    swipe(mut m, at(100.0, 100.0), at(399.5, 299.5))
+    assert m.result == .Taken { action: .Edit, area: BASE }
+}
+
+test "quick mode does not confirm a drag that the window lost" {
+    let m = fresh()
+    m.quick = true
+    m.step(.Down { at: at(100.0, 100.0), clicks: 1 })
+    m.step(.Move { at: at(300.0, 300.0) })
+    m.step(.Drop)
+    assert m.result is .Open && m.phase is .Ready && m.area is .Some(_)
+}
+
+test "a drag inside moves the selection and stops at the border" {
+    let m = chosen()
+    swipe(mut m, at(200.0, 200.0), at(210.0, 190.0))
+    assert m.area == .Some(Area { x: 220, y: 180, w: 600, h: 400 })
+    swipe(mut m, at(200.0, 200.0), at(-900.0, -900.0))
+    assert m.area == .Some(Area { x: 0, y: 0, w: 600, h: 400 })
+}
+
+test "a grip resizes, and can cross" {
+    let m = chosen()
+    swipe(mut m, at(400.0, 300.0), at(450.0, 350.0))
+    assert m.area == .Some(Area { x: 200, y: 200, w: 700, h: 500 })
+    swipe(mut m, at(450.0, 200.0), at(50.0, 200.0))
+    assert m.area == .Some(Area { x: 100, y: 200, w: 100, h: 500 })
+}
+
+test "a drag outside starts again, but a click outside does not" {
+    let m = chosen()
+    m.step(.Down { at: at(700.0, 100.0), clicks: 1 })
+    m.step(.Up { at: at(700.0, 100.0) })
+    assert m.area == .Some(BASE) && m.phase is .Ready
+    swipe(mut m, at(700.0, 100.0), at(749.5, 149.5))
+    assert m.area == .Some(Area { x: 1400, y: 200, w: 100, h: 100 })
+}
+
+test "arrow keys move the selection inside the picture" {
+    let m = chosen()
+    m.step(.Nudge { dx: 1, dy: 0 })
+    m.step(.Nudge { dx: 0, dy: -10 })
+    assert m.area == .Some(Area { x: 201, y: 190, w: 600, h: 400 })
+    for _i in 0..200u64 { m.step(.Nudge { dx: 10, dy: 10 }) }
+    assert m.area == .Some(Area { x: 1400, y: 1200, w: 600, h: 400 })
+    let empty = fresh()
+    empty.step(.Nudge { dx: 1, dy: 0 })
+    assert empty.area is .None
+}
+
+test "Enter, a double click and the action keys confirm" {
+    let m = chosen()
+    m.step(.Accept)
+    assert m.result == .Taken { action: .Copy, area: BASE }
+    let d = chosen()
+    d.accept = .Save
+    d.step(.Down { at: at(200.0, 200.0), clicks: 1 })
+    d.step(.Up { at: at(200.0, 200.0) })
+    d.step(.Down { at: at(200.0, 200.0), clicks: 2 })
+    assert d.result == .Taken { action: .Save, area: BASE }
+    for action in [Action.Copy, .Save, .Edit, .Text, .Record, .Scroll] {
+        let k = chosen()
+        k.step(.Do { action })
+        assert k.result == .Taken { action, area: BASE }
+        let empty = fresh()
+        empty.step(.Do { action })
+        empty.step(.Accept)
+        assert empty.result is .Open
+    }
+}
+
+test "Escape cancels, and the right button clears first" {
+    let m = chosen()
+    m.step(.Escape)
+    assert m.result is .Cancelled
+    let r = chosen()
+    r.step(.Clear { at: at(5.0, 5.0) })
+    assert r.area is .None && r.phase is .Idle && r.result is .Open
+    r.step(.Clear { at: at(5.0, 5.0) })
+    assert r.result is .Cancelled
+}
+
+test "the right button stops a drag" {
+    let m = fresh()
+    m.step(.Down { at: at(100.0, 100.0), clicks: 1 })
+    m.step(.Move { at: at(300.0, 300.0) })
+    m.step(.Clear { at: at(300.0, 300.0) })
+    m.step(.Move { at: at(400.0, 400.0) })
+    m.step(.Up { at: at(400.0, 400.0) })
+    assert m.area is .None && m.phase is .Idle && m.result is .Open
+}
+
+test "each button of the bar does its action" {
+    for recorder in [true, false] {
+        for i in 0..buttons(recorder) {
+            let m = chosen()
+            m.recorder = recorder
+            let .Some(bar) = m.bar() else { assert false; return }
+            let r = button_rect(bar, i, recorder)
+            let p = at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+            m.step(.Down { at: p, clicks: 1 })
+            assert m.result is .Open && m.hot == .Some(i)
+            m.step(.Up { at: p })
+            match button(i, recorder).action {
+                .Some(action) => { assert m.result == .Taken { action, area: BASE } && (recorder || action != .Record) }
+                .None => { assert m.result is .Cancelled && i == buttons(recorder) - 1 }
+            }
+        }
+    }
+}
+
+test "without the recorder, the Record key does nothing" {
+    let m = chosen()
+    m.recorder = false
+    m.step(.Do { action: .Record })
+    assert m.result is .Open
+}
+
+test "a press on the bar that ends elsewhere does nothing" {
+    let m = chosen()
+    let .Some(bar) = m.bar() else { assert false; return }
+    m.step(.Down { at: at(bar.x + 20.0, bar.y + 20.0), clicks: 1 })
+    m.step(.Up { at: at(900.0, 20.0) })
+    assert m.result is .Open && m.area == .Some(BASE) && m.phase is .Ready
+}
+
+test "the magnifier and the bar show at the right time" {
+    let m = fresh()
+    assert m.lens() is .None && m.bar() is .None
+    m.step(.Move { at: at(20.0, 20.0) })
+    assert m.lens() is .Some(_)
+    m.step(.Down { at: at(20.0, 20.0), clicks: 1 })
+    m.step(.Move { at: at(90.0, 90.0) })
+    assert m.lens() is .Some(_) && m.bar() is .None && m.label() is .Some(_)
+    m.step(.Up { at: at(90.0, 90.0) })
+    assert m.lens() is .None && m.bar() is .Some(_)
+}
+
+test "a new window size keeps a selection that still fits" {
+    let m = chosen()
+    let win = Size { w: 500.0, h: 400.0 }
+    m.remap(fitted(Area { w: 2000, h: 1600 }, win.w, win.h), win)
+    assert m.area == .Some(BASE) && m.phase is .Ready
+    m.remap(fitted(Area { x: 1000, w: 1000, h: 800 }, win.w, win.h), win)
+    assert m.area is .None && m.phase is .Idle
+}

@@ -1,0 +1,114 @@
+/// The files of one recording: one for each segment, and one at the end.
+namespace reel
+
+struct Files {
+    folder: str
+    stem: str
+    ext: str
+    parts: Vec<str> = []
+    /// The recorded time until now.
+    done_ms: u64 = 0
+}
+
+fn Files.plan(folder: str, stem: str, ext: str) -> Files needs { std.sys.Fs } {
+    let part = "part1.$ext"
+    let taken: Vec<str> = [ext.clone(), part]
+    Files { folder: folder.clone(), stem: desk.free_stem(folder, desk.safe_name(stem), taken.view_of()), ext: ext.clone() }
+}
+
+/// A path for the next segment.
+fn Files.next_part(mut f: Files) -> str needs { std.sys.Fs } {
+    let path = desk.free_path(f.folder, "${f.stem}.part${f.parts.len() + 1}", f.ext)
+    f.parts.push(path.clone())
+    path
+}
+
+fn Files.drop_all(f: Files) needs { std.sys.Fs } {
+    for p in f.parts { drop_part(p) }
+}
+
+priv fn drop_part(path: str) needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+    let _ = remove_quiet("$path.log")
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Whether the file has video. When `ffprobe` is not installed, each file with content counts.
+priv fn has_video(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if size_of(path) == 0 { return false }
+    try {
+        desk.probe_video(path)?.duration_ms > 0
+    } catch {
+        desk.Error.Missing { .. } => true
+        desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => false
+    }
+}
+
+/// A WebM file without a normal end has no duration. A copy of its streams gets one.
+/// False when the file has no video that `ffmpeg` can read.
+priv fn mend(f: Files, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let fixed = desk.free_path(f.folder, "${f.stem}.mended", f.ext)
+    let made = try desk.concat_videos([path.clone()], "$fixed.txt", fixed)
+    if made.is_ok() && has_video(fixed) && move_file(fixed, path) { return true }
+    let _ = remove_quiet(fixed)
+    false
+}
+
+/// A file with only the headers is smaller than this.
+priv const HEADERS: u64 = 8192
+
+/// Makes the final file from the segments. `why` tells a problem of the last segment.
+/// It fails only when no segment has video. It keeps each segment that has data but that it cannot read,
+/// and tells its path.
+fn Files.finish(f: Files, why: str) -> Finished needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let good: Vec<str> = []
+    let odd: str = ""
+    for p in f.parts {
+        if has_video(p) || (size_of(p) > 0 && mend(f, p)) {
+            good.push(p.clone())
+            let _ = remove_quiet("$p.log")
+        } else if size_of(p) > HEADERS {
+            let _ = remove_quiet("$p.log")
+            odd = "A part of the recording is damaged. It is still here: $p"
+        } else { drop_part(p) }
+    }
+    if good.len() == 0 {
+        if odd != "" { fail .Failed(odd) }
+        fail .Failed(if why == "" { "The recording has no video." } else { why.clone() })
+    }
+    let note = if why == "" { "" } else { "The recording stopped early. $why" }
+    if odd != "" { note = if note == "" { odd.clone() } else { "$note $odd" } }
+    let last = desk.free_path(f.folder, f.stem, f.ext)
+    let whole = desk.free_path(f.folder, "${f.stem}.joined", f.ext)
+    let joined = try desk.concat_videos(good, "$whole.txt", whole)
+    if joined.is_ok() && has_video(whole) && move_file(whole, last) {
+        for p in good { drop_part(p) }
+        return Finished { path: last, warning: note }
+    }
+    let _ = remove_quiet(whole)
+    if good.len() == 1 && move_file(good[0], last) { return Finished { path: last, warning: note } }
+    if note != "" { note.push(" ") }
+    note.push("The parts are separate files, because they could not be joined.")
+    Finished { path: good[0].clone(), warning: note }
+}
+
+priv fn move_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A sentence for the user.
+priv fn desk_words(e: desk.Error) -> str {
+    match e {
+        .Failed { program, message } => {
+            let line = short_reason(message)
+            if line == "" { "$program failed." } else { line }
+        }
+        _ => e.message()
+    }
+}

@@ -1,0 +1,206 @@
+/// The outlines of the shapes, in canvas pixels. `k` is canvas pixels for each source pixel.
+namespace paint
+
+priv fn pt(x: f32, y: f32) -> mark.Pt { mark.Pt { x, y } }
+
+/// How many segments a circle needs for an error below 0.02 pixels.
+priv fn arc_steps(r: f32) -> u64 {
+    std.f32.clamp((std.f32.max(r, 1.0) * 10.0).sqrt() * 5.0, 12.0, 720.0).to_u64()
+}
+
+/// Points on an arc from `from` through `sweep` radians, both ends included.
+priv fn add_arc(mut out: Vec<mark.Pt>, c: mark.Pt, rx: f32, ry: f32, from: f32, sweep: f32) {
+    let share = sweep.abs() / std.f32.TAU
+    let n = std.num.max((arc_steps(std.f32.max(rx, ry)).to_f32() * share).ceil().to_u64(), 2)
+    for i in 0..=n {
+        let t = from + sweep * i.to_f32() / n.to_f32()
+        out.push(pt(c.x + rx * t.cos(), c.y + ry * t.sin()))
+    }
+}
+
+priv fn round_rect(r: mark.Rect, radius: f32) -> Vec<mark.Pt> {
+    let q = std.f32.max(std.f32.min(radius, std.f32.min(r.w, r.h) / 2.0), 0.0)
+    if q < 0.05 { return [pt(r.x, r.y), pt(r.right(), r.y), pt(r.right(), r.bottom()), pt(r.x, r.bottom())] }
+    let out: Vec<mark.Pt> = []
+    let turn = std.f32.HALF_PI
+    add_arc(mut out, pt(r.x + q, r.y + q), q, q, turn * 2.0, turn)
+    add_arc(mut out, pt(r.right() - q, r.y + q), q, q, turn * 3.0, turn)
+    add_arc(mut out, pt(r.right() - q, r.bottom() - q), q, q, 0.0, turn)
+    add_arc(mut out, pt(r.x + q, r.bottom() - q), q, q, turn, turn)
+    out
+}
+
+/// Replace each corner with a small curve.
+priv fn soften(pts: Vec<mark.Pt>, radius: f32) -> Vec<mark.Pt> {
+    let n = pts.len()
+    let out: Vec<mark.Pt> = []
+    for i in 0..n {
+        let p = pts[i]
+        let a = toward(p, pts[(i + n - 1) % n], radius)
+        let b = toward(p, pts[(i + 1) % n], radius)
+        for s in 0..=6u32 {
+            let t = s.to_f32() / 6.0
+            let u = 1.0 - t
+            out.push(pt(a.x * u * u + p.x * 2.0 * u * t + b.x * t * t, a.y * u * u + p.y * 2.0 * u * t + b.y * t * t))
+        }
+    }
+    out
+}
+
+/// The point `radius` away from `p` in the direction of `q`, at most half of the distance.
+priv fn toward(p: mark.Pt, q: mark.Pt, radius: f32) -> mark.Pt {
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 0.0001 { return p }
+    let t = std.f32.min(radius / len, 0.5)
+    pt(p.x + dx * t, p.y + dy * t)
+}
+
+/// An arrow that grows from a thin tail to a head with swept barbs. The tip is at `b`.
+priv fn arrow(a: mark.Pt, b: mark.Pt, width: f32, head: f32) -> Path {
+    let path = Path {}
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 0.01 || width <= 0.0 { return path }
+    let long = head * 1.95
+    // A short arrow keeps its shape and becomes smaller.
+    let f = std.f32.min(len * 0.65 / long, 1.0)
+    let barb = long * f
+    let half = head * f
+    let neck = width * 0.72 * f
+    let tail = width * 0.36 * f
+    let ux = dx / len
+    let uy = dy / len
+    // `s` is the distance back from the tip, `o` the offset to the side.
+    let spots: Vec<(f32, f32)> = [(len, -tail), (barb * 0.8, -neck), (barb, -half), (0.0, 0.0), (barb, half), (barb * 0.8, neck), (len, tail)]
+    let pts = [pt(b.x - ux * s.0 - uy * s.1, b.y - uy * s.0 + ux * s.1) for s in spots]
+    add_outline(mut path, soften(pts, width * 0.3 * f), false)
+    path
+}
+
+priv fn line(a: mark.Pt, b: mark.Pt, width: f32) -> Path {
+    let path = Path {}
+    let r = width / 2.0
+    if r <= 0.0 { return path }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = (dx * dx + dy * dy).sqrt()
+    let pts: Vec<mark.Pt> = []
+    if len < 0.01 {
+        add_arc(mut pts, a, r, r, 0.0, std.f32.TAU)
+    } else {
+        let turn = dy.atan2(dx)
+        add_arc(mut pts, b, r, r, turn - std.f32.HALF_PI, std.f32.PI)
+        add_arc(mut pts, a, r, r, turn + std.f32.HALF_PI, std.f32.PI)
+    }
+    add_outline(mut path, pts, false)
+    path
+}
+
+/// A rectangle outline with the line centered on `r`, or a filled rectangle that covers exactly `r`.
+priv fn rect_shape(r: mark.Rect, width: f32, filled: bool, k: f32) -> Path {
+    let path = Path {}
+    if filled {
+        if r.w > 0.0 && r.h > 0.0 { add_outline(mut path, round_rect(r, 3.0 * k), false) }
+        return path
+    }
+    if width <= 0.0 { return path }
+    let half = width / 2.0
+    let round = width + 2.0 * k
+    add_outline(mut path, round_rect(r.grow(half), round + half), false)
+    if r.w > width && r.h > width { add_outline(mut path, round_rect(r.grow(-half), round - half), true) }
+    path
+}
+
+priv fn ellipse_shape(r: mark.Rect, width: f32, filled: bool) -> Path {
+    let path = Path {}
+    let c = pt(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    let rx = r.w / 2.0
+    let ry = r.h / 2.0
+    if filled {
+        if rx > 0.0 && ry > 0.0 { add_outline(mut path, offset_ellipse(c, rx, ry, 0.0), false) }
+        return path
+    }
+    if width <= 0.0 { return path }
+    let half = width / 2.0
+    add_outline(mut path, offset_ellipse(c, rx, ry, half), false)
+    if rx > half && ry > half {
+        // An inner parallel curve crosses itself in tight ends, so those use a smaller ellipse.
+        let tight = std.f32.min(rx * rx / ry, ry * ry / rx)
+        add_outline(mut path, if half < tight { offset_ellipse(c, rx, ry, -half) } else { offset_ellipse(c, rx - half, ry - half, 0.0) }, true)
+    }
+    path
+}
+
+/// Points at distance `d` from an ellipse, along its normal.
+priv fn offset_ellipse(c: mark.Pt, rx: f32, ry: f32, d: f32) -> Vec<mark.Pt> {
+    let n = arc_steps(std.f32.max(rx, ry) + std.f32.max(d, 0.0))
+    let out = Vec.with_capacity<mark.Pt>(n)
+    for i in 0..n {
+        let t = std.f32.TAU * i.to_f32() / n.to_f32()
+        let x = t.cos()
+        let y = t.sin()
+        // A flat ellipse has no usable normal on its long side, so the direction gets a small minimum.
+        let nx = x * std.f32.max(ry, 0.001)
+        let ny = y * std.f32.max(rx, 0.001)
+        let len = std.f32.max((nx * nx + ny * ny).sqrt(), 0.000001)
+        out.push(pt(c.x + rx * x + d * nx / len, c.y + ry * y + d * ny / len))
+    }
+    out
+}
+
+/// A smooth curve through the middle of each pair of points, as short straight pieces.
+priv fn smooth(pts: Vec<mark.Pt>) -> Vec<mark.Pt> {
+    let out: Vec<mark.Pt> = []
+    let n = pts.len()
+    if n == 0 { return out }
+    push_far(mut out, pts[0])
+    if n > 2 {
+        let from = pts[0]
+        for i in 1..n - 1 {
+            let c = pts[i]
+            let to = if i + 2 == n { pts[n - 1] } else { pt((c.x + pts[i + 1].x) / 2.0, (c.y + pts[i + 1].y) / 2.0) }
+            let span = mark.segment_distance(from, c, c) + mark.segment_distance(to, c, c)
+            let steps = std.f32.clamp((span / 3.0).ceil(), 1.0, 24.0).to_u32()
+            for s in 1..=steps {
+                let t = s.to_f32() / steps.to_f32()
+                let u = 1.0 - t
+                push_far(mut out, pt(from.x * u * u + c.x * 2.0 * u * t + to.x * t * t, from.y * u * u + c.y * 2.0 * u * t + to.y * t * t))
+            }
+            from = to
+        }
+    }
+    out.push(pts[n - 1])
+    out
+}
+
+/// Add a point, unless it is almost the same as the last one.
+priv fn push_far(mut out: Vec<mark.Pt>, p: mark.Pt) {
+    if !out.is_empty() {
+        let q = out[out.len() - 1]
+        if (p.x - q.x).abs() < 0.4 && (p.y - q.y).abs() < 0.4 { return }
+    }
+    out.push(p)
+}
+
+priv fn stroke_mask(c: Canvas, pts: Vec<mark.Pt>, width: f32) -> Mask {
+    let r = width / 2.0
+    let path = smooth(pts)
+    let box = mark.Rect {}
+    if !path.is_empty() {
+        let lo = path[0]
+        let hi = lo
+        for p in path {
+            lo = pt(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y))
+            hi = pt(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y))
+        }
+        box = mark.Rect.between(lo, hi).grow(r + 1.0)
+    }
+    let m = mask_around(c, box)
+    if r <= 0.0 || path.is_empty() || m.a.is_empty() { return m }
+    if path.len() == 1 { add_capsule(mut m, path[0], path[0], r) }
+    for i in 1..path.len() { add_capsule(mut m, path[i - 1], path[i], r) }
+    m
+}

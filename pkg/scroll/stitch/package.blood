@@ -1,0 +1,6 @@
+/// Joins the frames of a scrolled page into one tall picture. It has no UI, so its tests need no library.
+Package {
+    name: "scroll.stitch"
+    caps: []
+    deps: [Dep { name: "image" }]
+}

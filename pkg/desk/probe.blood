@@ -1,0 +1,81 @@
+/// Video metadata from `ffprobe`.
+namespace desk
+
+pub struct VideoInfo {
+    pub duration_ms: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f64 = 0.0
+    pub video_codec: str = ""
+    /// Empty when there is no sound.
+    pub audio_codec: str = ""
+    pub size: u64 = 0
+}
+
+pub fn VideoInfo.has_audio(v: VideoInfo) -> bool { v.audio_codec != "" }
+
+/// A path for ffmpeg. The prefix stops it from reading a protocol name in the file name.
+priv fn media_path(path: str) -> str { "file:$path" }
+
+pub fn probe_argv(input: str) -> Vec<str> {
+    ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-i", media_path(input)]
+}
+
+@derive(std.Json) priv struct ProbeStream {
+    pub codec_type: str = ""
+    pub codec_name: str = ""
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub avg_frame_rate: str = ""
+}
+
+@derive(std.Json) priv struct ProbeFormat {
+    pub duration: str = ""
+    pub size: str = ""
+}
+
+@derive(std.Json) priv struct ProbeReply {
+    pub streams: Vec<ProbeStream> = []
+    pub format: ProbeFormat = ProbeFormat {}
+}
+
+priv fn number(text: str) -> f64 {
+    std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+}
+
+priv fn ratio(text: str) -> f64 {
+    let parts = text.split("/")
+    if parts.len() != 2 { return number(text) }
+    let d = number(parts[1])
+    if d == 0.0 { 0.0 } else { number(parts[0]) / d }
+}
+
+/// Reads the JSON of `probe_argv`.
+pub fn parse_probe(text: str) -> VideoInfo fails { Error } {
+    let reply: ProbeReply = try {
+        std.json.decode<ProbeReply>(text)?
+    } catch {
+        std.json.Bad { .. } => fail .Failed { program: "ffprobe", message: "unexpected output" }
+    }
+    let info = VideoInfo {}
+    let ms = number(reply.format.duration) * 1000.0
+    if ms > 0.0 { info.duration_ms = (ms + 0.5).to_u64() }
+    let size = number(reply.format.size)
+    if size > 0.0 { info.size = size.to_u64() }
+    for s in reply.streams {
+        if s.codec_type == "video" && info.video_codec == "" {
+            info.video_codec = s.codec_name.clone()
+            info.width = s.width
+            info.height = s.height
+            info.fps = ratio(s.avg_frame_rate)
+        }
+        if s.codec_type == "audio" && info.audio_codec == "" { info.audio_codec = s.codec_name.clone() }
+    }
+    if info.video_codec == "" { fail .Failed { program: "ffprobe", message: "the file has no video" } }
+    info
+}
+
+pub fn probe_video(input: str) -> VideoInfo needs { std.sys.Process } fails { Error } {
+    let r = run(probe_argv(input), 60)?
+    parse_probe(std.bytes.to_str(r.out.view_of()) ?? "")?
+}

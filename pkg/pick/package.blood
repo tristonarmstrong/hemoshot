@@ -1,0 +1,11 @@
+/// The area selection window: a frozen picture of the desktop, and a rectangle that the user drags on it.
+Package {
+    name: "pick"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "image" }
+        Dep { name: "mark" }
+    ]
+}

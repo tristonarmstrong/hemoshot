@@ -1,0 +1,9 @@
+/// A small D-Bus session client and wrappers for the desktop portals. No C code.
+Package {
+    name: "bus"
+    caps: [.Net, .Env, .Clock, .Stdio]
+    batches: [
+        Batch { name: "bus", include: ["pkg/bus/*.blood"], exclude: ["pkg/bus/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/bus/*_tests.blood"] }
+    ]
+}

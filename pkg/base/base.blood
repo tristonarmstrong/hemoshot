@@ -1,0 +1,66 @@
+/// Messages, settings and the exit status of a command.
+namespace base
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+pub fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodshot: $text")
+    1
+}
+
+/// Settings from disk. A broken file gives the defaults and one warning.
+pub fn load() -> desk.Settings needs { std.sys.Host } {
+    let got = desk.load_settings(desk.settings_path())
+    if got.error is .Some(why) { let _ = complain("$why; using the default settings") }
+    got.settings
+}
+
+/// Why a command stopped. A cancel is not an error.
+@derive(Eq) pub enum Stop {
+    Cancelled
+    Why(str)
+    /// Another program of bloodshot already told the user the reason.
+    Told
+}
+
+/// Prints the reason and gives the exit status.
+pub fn finish(got: Result<(), Stop>) -> u8 needs { std.sys.Host } {
+    match got {
+        .Ok(_) | .Err(.Cancelled) => 0
+        .Err(.Told) => 1
+        .Err(.Why(why)) => {
+            warn(why)
+            1
+        }
+    }
+}
+
+/// True when the user can read our error output. A program that a shortcut starts has no terminal.
+priv fn has_terminal() -> bool needs { std.sys.Fs } {
+    let out = std.sys.Fs.read_link("/proc/self/fd/2") catch { std.sys.IoError { .. } => return false }
+    out.starts_with("/dev/pts/") || out.starts_with("/dev/tty")
+}
+
+/// Tells a problem: on the error output, and in a notification when there is no terminal.
+pub fn warn(text: str) needs { std.sys.Host } {
+    let _ = complain(text)
+    if has_terminal() { return }
+    let sent = try bus.notify(bus.Note { title: "bloodshot", body: text.clone() })
+    if sent.is_err() { let _ = complain("cannot show a notification") }
+}
+
+/// The full path of a file that the user named.
+pub fn full_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    let here = std.sys.Fs.read_link("/proc/self/cwd") catch { std.sys.IoError { .. } => return path.clone() }
+    std.path.normalize(std.path.join(here, path))
+}
+
+/// A file for what a program remembers between two runs. It is not a setting that the user edits.
+pub fn state_path(name: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if root == "" { root = std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/state") }
+    std.path.join(root, "bloodshot/$name")
+}

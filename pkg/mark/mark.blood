@@ -1,0 +1,41 @@
+/// The annotation model. All coordinates are pixels of the source image.
+namespace mark
+
+@derive(Copy, Eq, std.Json) pub struct Pt { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, Eq, std.Json) pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+@derive(Copy, Eq, std.Json) pub struct Ink { pub r: u8 = 255, pub g: u8 = 59, pub b: u8 = 48, pub a: u8 = 255 }
+
+@derive(Copy, Eq, std.Json) pub enum Kind { Arrow, Line, Rect, Ellipse, Pen, Highlight, Text, Step, Pixelate, Blur, Focus }
+
+/// One annotation. `a` and `b` are the drag corners or line ends; `pts` is for Pen and Highlight.
+@derive(Eq, std.Json) pub struct Mark {
+    pub id: u64 = 0
+    pub kind: Kind = .Rect
+    pub a: Pt = Pt {}
+    pub b: Pt = Pt {}
+    pub pts: Vec<Pt> = []
+    pub text: str = ""
+    pub ink: Ink = Ink {}
+    pub filled: bool = false
+    pub width: f32 = 4.0
+    pub size: f32 = 28.0
+    pub step: u32 = 1
+}
+
+/// The frame around the image. `style` 0 is none, 1 is solid (`from`), 2 is a gradient (`from` to `to`).
+@derive(Copy, Eq, std.Json) pub struct Backdrop {
+    pub style: u8 = 0
+    pub from: Ink = Ink {}
+    pub to: Ink = Ink {}
+    pub pad: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub shadow: f32 = 0.0
+}
+
+@derive(Eq, std.Json) pub struct Scene {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub marks: Vec<Mark> = []
+    pub crop: Option<Rect> = .None
+    pub backdrop: Backdrop = Backdrop {}
+}

@@ -1,0 +1,95 @@
+namespace desk
+
+priv fn checker(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let v: u8 = if (x + y) % 2 == 0 { 255 } else { 0 }
+            pixels.push(v)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+test "images are saved in each format and never replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = "${tmp.path()}/shots"
+        defer tmp.close_quiet()
+        let img = checker(9, 7)
+
+        let a = save_image(img, dir, "shot", .Png, 90)?
+        let b = save_image(img, dir, "shot", .Jpeg, 90)?
+        let c = save_image(img, dir, "shot", .Webp, 90)?
+        let d = save_image(img, dir, "shot", .Png, 90)?
+        assert a == "$dir/shot.png"
+        // `shot.jpg` would share the project file of `shot.png`.
+        assert b == "$dir/shot-1.jpg"
+        assert c == "$dir/shot-2.webp"
+        assert d == "$dir/shot-3.png"
+        assert load_image(a)?.pixels == img.pixels
+        assert load_image(c)?.pixels == img.pixels
+        let j = load_image(b)?
+        assert j.w == 9 && j.h == 7
+        assert free_path(dir, "shot", "png") == "$dir/shot-1.png"
+
+        let refused = try { write_new(a, b"x")?; "" } catch { e => e.message() }
+        assert refused != ""
+        assert load_image(a)?.pixels == img.pixels
+    }
+}
+
+test "projects and history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+
+        assert project_path("/a/b.png") == "/a/b.bloodshot.json"
+        assert project_path("/a.d/.hidden") == "/a.d/.hidden.bloodshot.json"
+        assert project_path("/a/b.bloodshot.json") == "/a/b.bloodshot.json"
+
+        std.sys.write_text("$dir/old.png", "1")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+        std.sys.write_text("$dir/clip.MP4", "22")?
+        std.sys.write_text("$dir/notes.txt", "x")?
+        std.sys.write_text("$dir/.hidden.png", "x")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+        let p = save_project("$dir/old.png", "/orig/old.png", "{\"w\":1}")?
+        assert p == "$dir/old.bloodshot.json"
+        let back = load_project("$dir/old.png")?
+        assert back.image == "/orig/old.png"
+        assert back.scene == "{\"w\":1}"
+
+        let list = history([dir.clone(), dir.clone(), "$dir/missing"])
+        assert list.len() == 3
+        assert list[0].kind == .Project
+        assert list[1].path == "$dir/clip.MP4" && list[1].kind == .Video && list[1].size == 2
+        assert list[2].path == "$dir/old.png" && list[2].kind == .Image
+        assert list[0].modified_ns > list[2].modified_ns
+
+        // A broken project is kept.
+        std.sys.write_text(p, "broken")?
+        let refused = try { save_project("$dir/old.png", "/o", "{}")?; "" } catch { e => e.message() }
+        assert refused != ""
+        assert std.sys.Fs.read_text(p)? == "broken"
+    }
+}
+
+test "replace_image writes the format of the extension" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let img = image.Image { w: 1, h: 1, pixels: [10, 20, 30, 255] }
+        let path = std.path.join(dir, "a.webp")
+        replace_image(img, path, 90)?
+        replace_image(img, path, 90)?
+        assert load_image(path)?.pixels == img.pixels
+        let bad = try replace_image(img, std.path.join(dir, "a.txt"), 90)
+        assert bad.is_err()
+    }
+}

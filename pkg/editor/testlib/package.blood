@@ -1,0 +1,10 @@
+/// Only for tests: it tells the test program to look for `libwgpu_native.so` in `build/lib`.
+/// The path is relative to the project folder, so the app must not use it.
+Package {
+    name: "editor.testlib"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodshot_testlib"]
+        linux: Link { c_sources: ["path.c"], c_flags: ["-std=c23"], ld_flags: ["-Wl,-rpath,build/lib"] }
+    } }
+}

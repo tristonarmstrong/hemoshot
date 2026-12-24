@@ -1,0 +1,211 @@
+/// Shortcut capture: from a key press to GNOME accelerator text, and back to words.
+namespace shelf
+
+/// What a key press means while the field records a shortcut.
+@derive(Eq) pub enum Capture {
+    /// Escape: keep the old shortcut.
+    Cancel
+    /// Backspace: no shortcut.
+    Clear
+    /// The key cannot be a shortcut. The text says why.
+    Reject { why: str }
+    Accept { accel: str }
+}
+
+priv const SHIFTED: str = "!@#$$%^&*()_+{}|:\"~<>?"
+priv const PLAIN: str = "1234567890-=[]\\;'`,./"
+
+/// The GDK name of the key that types `ch`, on a US keyboard.
+priv fn char_name(ch: u32) -> Option<str> {
+    let c = ch
+    for i in 0..SHIFTED.len() {
+        if SHIFTED.byte(i).to_u32() == c { c = PLAIN.byte(i).to_u32() }
+    }
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(c.to_u8())
+        return .Some(out.to_str() ?? "")
+    }
+    let names: [str; 11] = ["minus", "equal", "bracketleft", "bracketright", "backslash", "semicolon", "apostrophe", "grave", "comma", "period", "slash"]
+    let marks: str = "-=[]\\;'`,./"
+    for i in 0..marks.len() {
+        if marks.byte(i).to_u32() == c { return .Some(names[i].clone()) }
+    }
+    .None
+}
+
+priv fn key_name(key: ui.KeyIn) -> Option<str> {
+    match key {
+        .F { n } => .Some("F$n")
+        .Char { ch } => char_name(ch)
+        .Space => .Some("space")
+        .Enter => .Some("Return")
+        .Tab => .Some("Tab")
+        .Delete => .Some("Delete")
+        .Home => .Some("Home")
+        .End => .Some("End")
+        .PageUp => .Some("Page_Up")
+        .PageDown => .Some("Page_Down")
+        .Left => .Some("Left")
+        .Right => .Some("Right")
+        .Up => .Some("Up")
+        .Down => .Some("Down")
+        _ => .None
+    }
+}
+
+/// The host maps Ctrl to `cmd` and the Super key to `ctrl`.
+pub fn capture(key: ui.KeyIn, mods: ui.Mods) -> Capture {
+    let any = mods.cmd || mods.ctrl || mods.opt
+    if !any && !mods.shift {
+        if key == .Escape { return .Cancel }
+        if key == .Backspace { return .Clear }
+    }
+    let .Some(name) = key_name(key) else { return .Reject { why: "This key cannot be a shortcut." } }
+    let function = if key is .F { .. } { true } else { false }
+    if !any && !function { return .Reject { why: "Add Ctrl, Alt or Super." } }
+    let out: str = ""
+    if mods.cmd { out.push("<Control>") }
+    if mods.shift { out.push("<Shift>") }
+    if mods.opt { out.push("<Alt>") }
+    if mods.ctrl { out.push("<Super>") }
+    out.push(name)
+    .Accept { accel: out }
+}
+
+priv struct Accel {
+    ctrl: bool = false
+    shift: bool = false
+    alt: bool = false
+    super_key: bool = false
+    key: str = ""
+}
+
+priv fn split_accel(text: str) -> Accel {
+    let a = Accel {}
+    let rest = text.trim().clone()
+    while rest.starts_with("<") {
+        let close = rest.find(">") catch { NotFound {} => break }
+        let word = lower(rest[1..close].clone())
+        if word == "control" || word == "ctrl" || word == "primary" { a.ctrl = true }
+        else if word == "shift" { a.shift = true }
+        else if word == "alt" { a.alt = true }
+        else if word == "super" { a.super_key = true }
+        rest = rest[close + 1..rest.len()].clone()
+    }
+    a.key = rest.clone()
+    a
+}
+
+priv fn same(a: str, b: str) -> bool {
+    let x = split_accel(a)
+    let y = split_accel(b)
+    x.ctrl == y.ctrl && x.shift == y.shift && x.alt == y.alt && x.super_key == y.super_key && lower(x.key) == lower(y.key)
+}
+
+/// `<Control><Shift>4` gives `Ctrl + Shift + 4`.
+pub fn accel_words(text: str) -> str {
+    if text.trim() == "" { return "Not set" }
+    let a = split_accel(text)
+    let parts: Vec<str> = []
+    if a.ctrl { parts.push("Ctrl") }
+    if a.shift { parts.push("Shift") }
+    if a.alt { parts.push("Alt") }
+    if a.super_key { parts.push("Super") }
+    let key = if a.key.len() == 1 { upper(a.key) } else { a.key.replace("_", " ") }
+    parts.push(key)
+    std.text.join(parts, " + ")
+}
+
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Shortcuts that GNOME uses before any custom one.
+priv fn taken_by_desktop(text: str) -> Option<str> {
+    let known: Vec<(str, str)> = [
+        ("<Control><Alt>t", "open a terminal"),
+        ("<Alt>Tab", "switch windows"),
+        ("<Super>Tab", "switch applications"),
+        ("<Alt>F4", "close a window"),
+        ("<Alt>F2", "run a command"),
+        ("<Super>l", "lock the screen"),
+        ("<Super>a", "show all applications"),
+        ("<Super>v", "show the message list"),
+        ("<Control>c", "copy"),
+        ("<Control>v", "paste"),
+        ("<Control>x", "cut"),
+        ("<Control>z", "undo"),
+    ]
+    for (accel, what) in known {
+        if same(text, accel) { return .Some(what.clone()) }
+    }
+    .None
+}
+
+pub const SHORTCUT_NAMES: [str; 3] = ["Select an area", "Capture the screen", "Record the screen"]
+
+/// What is wrong with shortcut `i` of `all`, or an empty text.
+pub fn conflict(all: [str; 3], i: u64) -> str {
+    let text = all[i].clone()
+    if text == "" { return "" }
+    for j in 0..3u64 {
+        if j != i && all[j] != "" && same(text, all[j]) { return "Same as \"${SHORTCUT_NAMES[j]}\"." }
+    }
+    if taken_by_desktop(text) is .Some(what) { return "The desktop can use this to $what." }
+    ""
+}
+
+/// The token as dots. A long token shows at most 32.
+pub fn dots(token: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for _ in token.chars() {
+        if n >= 32 { break }
+        out.push("•")
+        n += 1
+    }
+    out
+}
+
+/// The text without its last character.
+pub fn drop_last(s: str) -> str {
+    if s.len() == 0 { return "" }
+    s[0..s.floor_char_boundary(s.len() - 1)].clone()
+}
+
+/// True if the upload would send the token without encryption.
+pub fn is_plain_http(url: str) -> bool {
+    lower(url.trim()).starts_with("http://")
+}
+
+/// An example of a saved file name.
+pub fn name_example(template: str, at: desk.Stamp, format: desk.ImageFormat) -> str {
+    "${desk.safe_name(desk.expand_template(template, at))}.${format.extension()}"
+}
+
+/// Adds or removes one language of a tesseract list such as `eng+deu`. One language always stays.
+pub fn toggle_language(list: str, lang: str) -> str {
+    let out: Vec<str> = []
+    let found = false
+    for part in list.split("+") {
+        if part == "" { continue }
+        if part == lang { found = true } else { out.push(part.clone()) }
+    }
+    if !found { out.push(lang.clone()) }
+    if out.len() == 0 { return lang.clone() }
+    std.text.join(out, "+")
+}
+
+pub fn has_language(list: str, lang: str) -> bool {
+    for part in list.split("+") {
+        if part == lang { return true }
+    }
+    false
+}

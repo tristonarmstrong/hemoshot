@@ -1,0 +1,158 @@
+/// The loop of the recorder window. It connects the window, the engine and the signals.
+namespace reel
+
+/// The number of nanoseconds that a hidden or idle window sleeps in one turn.
+priv const REST_MS: u64 = 60
+
+priv fn open_job(s: RecorderState, o: RecordOptions) -> Job needs { bus.Sys } fails { bus.Error } {
+    let c = s.choices
+    c.window = s.source() == .Window
+    let plan = Plan { choices: c, area: s.area, token: s.token.clone(), folder: o.folder.clone(), stem: o.stem.clone(), control: control_dir() ?? "" }
+    Job { conn: bus.connect()?, plan: move plan }
+}
+
+/// Tells how to stop, because the bar goes away. Returns the number of the notification, or 0.
+priv fn announce(o: RecordOptions, seconds: u32) -> u32 needs { bus.Sys } {
+    let title = if seconds == 0 { "The recording runs" } else { "The recording starts in $seconds seconds" }
+    (try bus.notify(bus.Note { title, body: o.stop_hint.clone() })).ok() ?? 0
+}
+
+/// Removes the notification, so that it is not in the video.
+priv fn withdraw(id: u32) needs { bus.Sys } {
+    if id == 0 { return }
+    let made = try bus.connect()
+    let .Ok(conn) = move made else { return }
+    let on = bus.Object { dest: "org.freedesktop.Notifications", path: "/org/freedesktop/Notifications", iface: "org.freedesktop.Notifications" }
+    let done = try conn.call(on, "CloseNotification", [.U32(id)], 1000)
+    // A notification that is gone already is no problem.
+    let _ = done.is_ok()
+    bus.close(move conn)
+}
+
+/// Opens the recorder. It returns when the recording is on the disk, or when the user cancels.
+/// Run it on the main thread. When the user cancels or discards, the path in the result is empty.
+///
+/// A signal such as SIGTERM stops and saves the recording.
+pub fn record(o: RecordOptions) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    drive_recorder(mut r, o, Rig {}, false) { _r, _s => {} }?
+}
+
+/// The loop behind `record`. `watch` runs after each turn, so that a test can press buttons and save pictures.
+@inline
+fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, headless: bool, watch: |mut ui.app.Runner<Win, Msg>, RecorderState| -> ()) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+    if o.folder == "" { fail .Failed("there is no folder for the recording") }
+    let s = RecorderState { choices: o.choices, area: o.area, token: o.restore_token.clone(), controlled: control_dir().is_some() }
+    if o.start_now { s.update(.Start) }
+    // Open the watcher first. The threads of the worker must not get these signals.
+    let watcher = try std.sys.Signals.open([.Int, .Term, .Hup])
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let orders = std.sync.Channel.unbounded<Order>()
+    let news = std.sync.Channel.unbounded<News>()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(if headless { 5 } else { REST_MS })
+    let failed = false
+    scope {
+        let worker = fork { serve(jobs, rig, orders, news) }
+        let note: u32 = 0
+        let shown: u64 = 0
+        while r.next(mut s,
+            { s, mut sh => declare_windows(s, mut sh) },
+            { id, s, mut v => draw_recorder(id, s, mut v) },
+            { mut s, move m, mut _c => s.update(m) }) {
+            if r.has_open_error(.Setup) || r.has_open_error(.Bar) {
+                failed = s.phase == .Setup
+                break
+            }
+            let old = s.phase
+            loop {
+                let got = news.try_recv()
+                match move got {
+                    .Ok(n) => s.hear(n)
+                    .Err(_) => break
+                }
+            }
+            if old == .Asking && s.phase == .Counting && s.will_hide() { note = announce(o, s.choices.countdown) }
+            s.tick(std.sys.Clock.now())
+            if s.phase == .Hiding && s.choices.countdown > 0 {
+                withdraw(note)
+                note = 0
+            }
+            if watcher is .Ok(w) && caught(w) { s.cancel() }
+            if s.start {
+                s.start = false
+                let job = try open_job(s, o)
+                match move job {
+                    .Ok(j) => send_job(jobs, move j)
+                    .Err(e) => s.hear(.Failed { why: portal_words(e), token: s.token.clone() })
+                }
+            }
+            send_orders(mut s, orders)
+            // The engine waits for the desktop's dialog. This ends the wait, and the desktop closes the dialog.
+            if s.phase == .Leaving { std.tasks.scope_token().cancel() }
+            // Draw again only when the clock shows another number.
+            let now = face(s)
+            if now != shown || s.phase != old {
+                shown = now
+                r.invalidate_all()
+            }
+            watch(mut r, s)
+            if s.phase == .Over { break }
+        }
+        // The window is gone, but the engine can still have a recording. It stops and saves.
+        orders.close()
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+        let _ = failed
+    }
+    let rest = std.sync.Channel.into_vec(move news)
+    for n in rest { s.hear(n) }
+    orders.release()
+    drop_jobs(move jobs)
+    match move watcher {
+        .Ok(w) => { let _ = (try w.close()).is_ok() }
+        .Err(_) => {}
+    }
+    if failed { fail .NoWindow }
+    Recorded { path: s.path.clone(), restore_token: s.token.clone(), choices: s.choices, warning: s.warning.clone() }
+}
+
+priv fn send_orders(mut s: RecorderState, orders: std.sync.Channel<Order>) {
+    for o in s.orders { let _ = orders.try_send(o) }
+    s.orders.clear()
+}
+
+/// The number on the bar.
+priv fn face(s: RecorderState) -> u64 {
+    if s.phase == .Counting { s.count() } else { s.elapsed_ms() / 1000 }
+}
+
+priv fn caught(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(w)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn declare_windows(s: RecorderState, mut sh: ui.app.Shell<Win, Msg>) {
+    let before = s.phase == .Setup || s.phase == .Asking || s.phase == .Leaving
+    if before {
+        sh.window_with(.Setup, "Record", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: SETUP_W, h: SETUP_H }
+                min: .Some(ui.app.Size { w: SETUP_W, h: SETUP_H })
+                close: .Ask
+                visible: s.phase != .Leaving
+            }
+            capacity: 512
+        })
+    } else {
+        sh.window_with(.Bar, "Recording", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: BAR_W, h: BAR_H }
+                min: .Some(ui.app.Size { w: BAR_W, h: BAR_H })
+                close: .Ask
+                visible: !s.hidden
+            }
+        })
+    }
+    sh.on_close(Msg.Cancel)
+}

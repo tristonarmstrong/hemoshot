@@ -1,0 +1,7 @@
+/// Settings, files and external programs. No UI.
+Package {
+    name: "desk"
+    deps: [Dep { name: "image" }]
+    caps: [.Fs, .Env, .Process]
+    test_caps: [.Clock]
+}

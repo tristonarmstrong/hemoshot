@@ -1,0 +1,772 @@
+/// The window content. It only reads the state.
+namespace editor
+
+priv const ACCENT: u32 = 0xff3b30
+priv const GROUND: u32 = 0x101012
+priv const CHROME: u32 = 0x1b1b1e
+priv const RAISED: u32 = 0x26262a
+priv const INK: u32 = 0xf0f0f3
+priv const SOFT: u32 = 0xb4b4bc
+priv const FAINT: u32 = 0x85858f
+
+priv fn rgb(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+
+priv fn paint_box(c: u32, a: f32) -> ui.Style { ui.Style { bg: .Some(rgb(c, a)), pad: ui.Insets.zero() } }
+
+priv fn words(c: u32, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(rgb(c, 1.0)), font: ui.Font { size_pt, scale: size_pt / 13.0, face, explicit_face: true } }
+}
+
+priv fn write(mut v: ui.View<Msg>, key: str, text: str, look: ui.Style) {
+    v.text(key, text, v.style(look))
+}
+
+/// A box at a fixed place. It does not go over the top or left edge, because padding cannot be negative.
+priv fn put(mut v: ui.View<Msg>, key: str, r: mark.Rect, style: ui.Style) { panel(mut v, key, r, style) { _v => {} } }
+
+/// A box at a fixed place, with a column in it.
+@inline
+priv fn panel(mut v: ui.View<Msg>, key: str, r: mark.Rect, style: ui.Style, body: |mut ui.View<Msg>| -> ()) {
+    let x = std.f32.max(r.x, 0.0)
+    let y = std.f32.max(r.y, 0.0)
+    let w = r.x + r.w - x
+    let h = r.y + r.h - y
+    if w <= 0.0 || h <= 0.0 { return }
+    let st = v.style(style)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v => body(mut v) }
+    }
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, i: Icon, c: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 20.0, h: 20.0 }) { mut g => draw_icon(mut g, i, c) }
+}
+
+/// How a button looks.
+@derive(Copy, Eq) priv enum Kind { Quiet, On, Plain, Main }
+
+/// A button of a fixed size. `body` draws its content in the center.
+priv fn button(mut v: ui.View<Msg>, key: str, name: str, w: f32, h: f32, kind: Kind, on: bool, move msg: Msg, body: |mut ui.View<Msg>, ui.Color| -> ()) {
+    let (rest, hover, press) = match kind {
+        .Quiet => (rgb(0x303035, 0.0), rgb(0x303035, 1.0), rgb(0x3a3a40, 1.0))
+        .On => (rgb(0x4a211f, 1.0), rgb(0x5a2724, 1.0), rgb(0x66302c, 1.0))
+        .Plain => (rgb(0x37373c, 1.0), rgb(0x434349, 1.0), rgb(0x4c4c53, 1.0))
+        .Main => (rgb(ACCENT, 1.0), rgb(0xff5147, 1.0), rgb(0xdb2f25, 1.0))
+    }
+    // The colors are opaque, so the joints of the icon lines do not show.
+    let ink = if !on { rgb(if kind is .Main { 0xa58a89 } else { 0x5c5c64 }, 1.0) } else if kind is .On { rgb(0xff7a72, 1.0) } else if kind is .Main { rgb(0xffffff, 1.0) } else { rgb(if kind is .Quiet { 0xd4d4da } else { INK }, 1.0) }
+    let still = match kind { .Main => rgb(0x5a2724, 1.0), .Plain => rgb(0x28282c, 1.0), _ => rest }
+    let hit = v.style(ui.Style {
+        bg: .Some(if on { rest } else { still })
+        hover_bg: .Some(if on { hover } else { still })
+        pressed_bg: .Some(if on { press } else { still })
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0)
+    })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if on { v.button_box("hit", name, .Fill, .Fill, hit, move msg) } else { v.rect("hit", ui.Box { w: .Fill, h: .Fill, style: hit }) }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            v.decorative()
+            body(mut v, ink)
+        }
+    }
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, key: str, name: str, i: Icon, kind: Kind, on: bool, move msg: Msg) {
+    button(mut v, key, name, 36.0, 36.0, kind, on, move msg) { mut v, c => icon(mut v, "icon", i, c) }
+}
+
+priv fn word_button(mut v: ui.View<Msg>, key: str, name: str, i: Option<Icon>, w: f32, kind: Kind, on: bool, move msg: Msg) {
+    button(mut v, key, name, w, 32.0, kind, on, move msg) { mut v, c =>
+        if i is .Some(it) { icon(mut v, "icon", it, c) }
+        let st = v.style(ui.Style { color: .Some(c), ..words(INK, 13.0, ui.FACE_MEDIUM) })
+        v.text("name", name, st)
+    }
+}
+
+priv fn bar_style() -> ui.Style { paint_box(CHROME, 1.0) }
+
+/// The id of the canvas. It keeps the keyboard focus.
+priv fn canvas_id() -> ui.Id { base_id().child("body").child("canvas") }
+
+/// The id of the part below all menus.
+priv fn base_id() -> ui.Id { ui.key("all").child("root") }
+
+/// Draws the editor. `State` must have the size of the window.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    // One parent for all layers, so each layer can fill the window.
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(paint_box(GROUND, 1.0)) }) { mut v =>
+            top_bar(s, mut v)
+            props_bar(s, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                rail(s, mut v)
+                canvas(s, mut v)
+                if s.panel { backdrop_panel(s, mut v) }
+            }
+            foot(s, mut v)
+        }
+        layers(s, mut v)
+    }
+    keys(s, mut v)
+}
+
+priv fn top_bar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(bar_style())
+    let any = s.has_image()
+    v.row("top", ui.Box { w: .Fill, h: .Fixed(TOP_H), align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 12.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        icon_button(mut v, "undo", "Undo", .Undo, .Quiet, s.can_undo(), Msg.Undo)
+        icon_button(mut v, "redo", "Redo", .Redo, .Quiet, s.can_redo(), Msg.Redo)
+        v.spacer("s1", .Fixed(8.0), .Fixed(1.0))
+        v.row("names", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            write(mut v, "title", s.title, words(INK, 13.0, ui.FACE_SEMIBOLD))
+            if s.dirty() { write(mut v, "state", if s.unsaved { "Not saved" } else { "Edited" }, words(FAINT, 12.0, ui.FACE_REGULAR)) }
+        }
+        word_button(mut v, "backdrop", "Backdrop", .Some(.Backdrop), 112.0, if s.panel { .On } else { .Quiet }, any, Msg.Panel)
+        icon_button(mut v, "more", "More", .More, if s.menu is .More { .Plain } else { .Quiet }, true, Msg.Open { menu: .More })
+        v.spacer("s2", .Fixed(4.0), .Fixed(1.0))
+        word_button(mut v, "copy", "Copy", .Some(.Copy), 84.0, .Plain, any, Msg.Do { job: .Copy })
+        v.spacer("s3", .Fixed(4.0), .Fixed(1.0))
+        word_button(mut v, "save", "Save", .Some(.Save), 84.0, .Main, any, Msg.Do { job: .Save })
+    }
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(bar_style())
+    // Thirteen tools must fit in the smallest window.
+    let tall = s.window_size().y >= 720.0
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, align: .Center, gap: if tall { 4.0 } else { 0.0 }, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 }, style: st }) { mut v =>
+        for t in TOOLS {
+            let on = s.has_image()
+            let kind: Kind = if t == s.tool && on { .On } else { .Quiet }
+            button(mut v, t.name(), t.name(), 36.0, if tall { 36.0 } else { 34.0 }, kind, on, Msg.Pick { tool: t }) { mut v, c => icon(mut v, "icon", .Tool(t), c) }
+        }
+    }
+}
+
+/// The color of a circle for a choice of colors.
+priv fn swatch(mut v: ui.View<Msg>, key: str, name: str, c: u32, picked: bool, d: f32, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(d + 6.0), h: .Fixed(d + 6.0) }) { mut v =>
+        let hit = v.style(ui.Style {
+            bg: .Some(rgb(0xffffff, 0.0))
+            hover_bg: .Some(rgb(0xffffff, 0.1))
+            pressed_bg: .Some(rgb(0xffffff, 0.16))
+            border_w: if picked { 1.5 } else { 0.0 }
+            border: .Some(rgb(0xffffff, 0.9))
+            corners: .Circle
+            pad: ui.Insets.zero()
+            font: ui.Font.sized(0.0, 0)
+        })
+        v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        let dot = v.style(ui.Style { corners: .Circle, border_w: 1.0, border: .Some(rgb(0xffffff, 0.16)), ..paint_box(c, 1.0) })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.rect("dot", ui.Box { w: .Fixed(d), h: .Fixed(d), style: dot })
+        }
+    }
+}
+
+priv fn prop_name(p: Prop) -> str {
+    match p { .Opacity => "Opacity", .Width => "Width", .Size => "Size", .Pad => "Padding", .Radius => "Corners", .Shadow => "Shadow" }
+}
+
+priv fn prop_text(s: State, p: Prop) -> str {
+    let n = s.value(p).to_u32()
+    if p is .Opacity { "$n%" } else { "$n" }
+}
+
+priv const KNOB: f32 = 14.0
+
+/// The line and the knob of a slider.
+priv fn track(s: State, mut v: ui.View<Msg>, p: Prop, w: f32) {
+    let (lo, hi) = s.range(p)
+    let now = s.value(p)
+    let t = std.f32.clamp((now - lo) / std.f32.max(hi - lo, 1.0), 0.0, 1.0)
+    v.stack("track", ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0), ..paint_box(0xffffff, 0.0) })
+        v.button_box("hit", prop_name(p), .Fill, .Fill, hit, Msg.Slide { prop: p, value: now, first: true })
+        v.on_drag() { e =>
+            if e.kind is .Cancel { .None } else {
+                let r = std.f32.clamp((e.x - e.rect.x - KNOB / 2.0) / (e.rect.w - KNOB), 0.0, 1.0)
+                .Some(Msg.Slide { prop: p, value: lo + r * (hi - lo), first: e.kind is .Start })
+            }
+        }
+        v.stack("show", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            let x = (w - KNOB) * t
+            put(mut v, "all", mark.Rect { x: 0.0, y: 10.5, w, h: 3.0 }, ui.Style { radius: 1.5, ..paint_box(0x45454b, 1.0) })
+            put(mut v, "part", mark.Rect { x: 0.0, y: 10.5, w: x + KNOB / 2.0, h: 3.0 }, ui.Style { radius: 1.5, ..paint_box(ACCENT, 1.0) })
+            put(mut v, "knob", mark.Rect { x, y: 5.0, w: KNOB, h: KNOB }, ui.Style { corners: .Circle, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.4, ..paint_box(0xf4f4f6, 1.0) })
+        }
+    }
+}
+
+priv fn slider(s: State, mut v: ui.View<Msg>, p: Prop, w: f32) {
+    v.row(prop_name(p), ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        write(mut v, "name", prop_name(p), words(SOFT, 12.0, ui.FACE_REGULAR))
+        track(s, mut v, p, w)
+        let st = v.style(words(INK, 12.0, ui.FACE_REGULAR))
+        v.text_box("value", prop_text(s, p), .Fixed(34.0), .Hug, st)
+    }
+}
+
+/// The left end of the custom color button in the window.
+priv const COLOR_X: f32 = 316.0
+
+priv fn props_bar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(bar_style())
+    v.row("props", ui.Box { w: .Fill, h: .Fixed(PROPS_H), align: .Center, gap: 16.0, pad: ui.Insets { left: 16.0, right: 12.0, top: 0.0, bottom: 4.0 }, style: st }) { mut v =>
+        if !s.has_image() { return }
+        if s.tool is .Crop {
+            crop_props(s, mut v)
+            return
+        }
+        let .Some(k) = s.kind() else {
+            write(mut v, "none", "Select a mark to change it, or pick a tool to draw.", words(FAINT, 12.0, ui.FACE_REGULAR))
+            return
+        }
+        let u = uses(k)
+        let look = s.current()
+        let name = v.style(words(INK, 12.0, ui.FACE_SEMIBOLD))
+        v.text_box("kind", tool_of(k).name(), .Fixed(84.0), .Hug, name)
+        if u.ink {
+            v.row("colors", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                let now = rgb_of(look.ink)
+                let known = false
+                for c in PALETTE {
+                    known = known || c == now
+                    swatch(mut v, "c$c", hex(ink_of(c, 255)), c, c == now, 16.0, Msg.Ink { rgb: c })
+                }
+                v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+                button(mut v, "own", "Other color", 32.0, 26.0, if s.menu is .Color { .Plain } else { .Quiet }, true, Msg.Open { menu: .Color }) { mut v, _c =>
+                    wheel(mut v, now, !known)
+                }
+            }
+        }
+        if u.width { slider(s, mut v, .Width, 88.0) }
+        if u.size { slider(s, mut v, .Size, 88.0) }
+        if u.ink { slider(s, mut v, .Opacity, 72.0) }
+        if u.filled {
+            let label = if k is .Text { "Box" } else { "Fill" }
+            word_button(mut v, "fill", label, if look.filled { .Some(.Check) } else { .None }, if look.filled { 72.0 } else { 52.0 }, if look.filled { .On } else { .Plain }, true, Msg.Fill)
+        }
+        if k is .Focus { write(mut v, "note", "The rest of the picture becomes darker.", words(FAINT, 12.0, ui.FACE_REGULAR)) }
+        if s.selected() is .Some(_) && s.typing is .None {
+            v.space()
+            v.row("ends", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                icon_button(mut v, "copy", "Duplicate", .Copy, .Quiet, true, Msg.Duplicate)
+                icon_button(mut v, "delete", "Delete", .Trash, .Quiet, true, Msg.Delete)
+            }
+        }
+    }
+}
+
+/// The button for other colors: a small set of colors, or the color in use.
+priv fn wheel(mut v: ui.View<Msg>, now: u32, own: bool) {
+    let ring = v.style(ui.Style {
+        corners: .Circle
+        clip_children: true
+        border_w: if own { 1.5 } else { 0.0 }
+        border: .Some(rgb(0xffffff, 0.9))
+        ..paint_box(if own { now } else { 0x000000 }, 1.0)
+    })
+    v.col("wheel", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: ring }) { mut v =>
+        if own { return }
+        for y in 0..2u64 {
+            v.row("r$y", ui.Box { w: .Fixed(18.0), h: .Fixed(9.0) }) { mut v =>
+                for x in 0..2u64 {
+                    let parts: [u32; 4] = [0xff453a, 0xffd60a, 0x0a84ff, 0x34c759]
+                    let st = v.style(paint_box(parts[y * 2 + x], 1.0))
+                    v.rect("p$x", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: st })
+                }
+            }
+        }
+    }
+}
+
+priv fn tool_of(k: mark.Kind) -> Tool {
+    for t in TOOLS { if t.kind() == .Some(k) { return t } }
+    .Select
+}
+
+priv fn crop_props(s: State, mut v: ui.View<Msg>) {
+    let r = mark.normalize_crop(s.crop, s.image.w, s.image.h)
+    write(mut v, "name", "Crop", words(INK, 12.0, ui.FACE_SEMIBOLD))
+    write(mut v, "size", "${r.w.to_u32()} x ${r.h.to_u32()} px", words(SOFT, 12.0, ui.FACE_REGULAR))
+    v.space()
+    v.row("ends", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        word_button(mut v, "reset", "Reset", .None, 64.0, .Quiet, s.crop_is_part(), Msg.CropReset)
+        word_button(mut v, "cancel", "Cancel", .None, 72.0, .Plain, true, Msg.Pick { tool: .Select })
+        word_button(mut v, "apply", "Apply crop", .None, 96.0, .Main, true, Msg.Enter)
+    }
+}
+
+priv fn foot(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(bar_style())
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(FOOT_H), align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, right: 12.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        if !s.has_image() { return }
+        let hint = if s.typing is .Some(_) { "Type the text. Escape ends." } else { s.tool.hint() }
+        write(mut v, "hint", hint, words(FAINT, 12.0, ui.FACE_REGULAR))
+        v.space()
+        let r = s.scene.visible(s.image.w, s.image.h)
+        let pad = if s.scene.backdrop.style == 0 { 0 } else { s.scene.backdrop.pad.round().to_u32() * 2 }
+        write(mut v, "size", "${r.w.to_u32() + pad} x ${r.h.to_u32() + pad}", words(FAINT, 12.0, ui.FACE_REGULAR))
+        v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+        small(mut v, "out", "Zoom out", 24.0, .Minus, Msg.ZoomStep { up: false })
+        button(mut v, "zoom", "Zoom to fit", 52.0, 22.0, .Quiet, true, Msg.ZoomFit) { mut v, _c =>
+            write(mut v, "n", "${s.stage.percent()}%", words(SOFT, 12.0, ui.FACE_MEDIUM))
+        }
+        small(mut v, "in", "Zoom in", 24.0, .Plus, Msg.ZoomStep { up: true })
+    }
+}
+
+priv fn small(mut v: ui.View<Msg>, key: str, name: str, w: f32, i: Icon, move msg: Msg) {
+    button(mut v, key, name, w, 22.0, .Quiet, true, move msg) { mut v, _c => icon(mut v, "icon", i, rgb(SOFT, 1.0)) }
+}
+
+// ---- The canvas
+
+priv fn canvas(s: State, mut v: ui.View<Msg>) {
+    v.stack("canvas", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, ..paint_box(GROUND, 1.0) }) }) { mut v =>
+        if !s.has_image() {
+            welcome(mut v)
+        } else {
+            let at = s.shot_at
+            if s.shot.raw != 0 {
+                v.stack("picture", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(at.x, 0.0), top: std.f32.max(at.y, 0.0) } }) { mut v =>
+                    v.image("shot", ui.Size { w: at.w, h: at.h }, s.shot)
+                }
+            }
+            if s.tool is .Crop { crop_layer(s, mut v) } else { selection(s, mut v) }
+        }
+    }
+    let typing = s.typing is .Some(_)
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button: b, clicks } => if b is .Right { .Take } else {
+                .Send(Msg.Down { x: e.x, y: e.y, shift: e.mods.shift, clicks, pan: b is .Middle })
+            }
+            .Move => .Send(Msg.Move { x: e.x, y: e.y, shift: e.mods.shift })
+            .Up { .. } | .Cancel => .Send(Msg.Up)
+            .Leave => .Send(Msg.Leave)
+            .Wheel { dx, dy, .. } => {
+                let side = e.mods.shift && dx == 0.0
+                .Send(Msg.Wheel { x: e.x, y: e.y, dx: if side { dy } else { dx }, dy: if side { 0.0 } else { dy }, zoom: e.mods.cmd })
+            }
+            .Key { key, .. } => if typing && for_text(key, e.mods) { .Send(Msg.Key { key, mods: e.mods }) } else { .Pass }
+            .Text { text } => if typing { .Send(Msg.Type { text }) } else { .Pass }
+            .Composing { text, caret } => if typing { .Send(Msg.Compose { text, caret }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// True if the text on the canvas uses the key. Other shortcuts, such as Ctrl+S, still work.
+priv fn for_text(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => mods.cmd && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v')
+        .F { .. } | .Hotkey { .. } | .PageUp | .PageDown => false
+        _ => true
+    }
+}
+
+/// The view without a picture.
+priv fn welcome(mut v: ui.View<Msg>) {
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        let tile = v.style(ui.Style { radius: 16.0, ..paint_box(RAISED, 1.0) })
+        v.row("tile", ui.Box { w: .Fixed(64.0), h: .Fixed(64.0), align: .Center, justify: .Center, style: tile }) { mut v => icon(mut v, "icon", .Picture, rgb(0xff7a72, 1.0)) }
+        v.spacer("s1", .Fixed(1.0), .Fixed(8.0))
+        write(mut v, "head", "No picture is open", words(INK, 17.0, ui.FACE_SEMIBOLD))
+        write(mut v, "line", "Open a picture or a project to add marks to it.", words(FAINT, 13.0, ui.FACE_REGULAR))
+        v.spacer("s2", .Fixed(1.0), .Fixed(12.0))
+        v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            word_button(mut v, "picture", "Open picture", .None, 120.0, .Main, true, Msg.Do { job: .OpenImage })
+            word_button(mut v, "project", "Open project", .None, 120.0, .Plain, true, Msg.Do { job: .OpenProject })
+        }
+    }
+}
+
+/// A line around a box. Each side stops at the edge of the canvas.
+priv fn outline(mut v: ui.View<Msg>, key: str, r: mark.Rect, t: f32, c: u32, a: f32) {
+    let st = paint_box(c, a)
+    put(mut v, "$key-n", mark.Rect { x: r.x, y: r.y, w: r.w, h: t }, st)
+    put(mut v, "$key-s", mark.Rect { x: r.x, y: r.y + r.h - t, w: r.w, h: t }, st)
+    put(mut v, "$key-w", mark.Rect { x: r.x, y: r.y + t, w: t, h: r.h - t * 2.0 }, st)
+    put(mut v, "$key-e", mark.Rect { x: r.x + r.w - t, y: r.y + t, w: t, h: r.h - t * 2.0 }, st)
+}
+
+priv fn knobs(s: State, mut v: ui.View<Msg>, all: Vec<mark.Grip>) {
+    let d: f32 = 11.0
+    let st = ui.Style { corners: .Circle, border_w: 2.0, border: .Some(rgb(ACCENT, 1.0)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35, ..paint_box(0xffffff, 1.0) }
+    for i in 0..all.len() {
+        let c = s.stage.to_canvas(all[i].at)
+        if c.x < 0.0 || c.y < 0.0 || c.x > s.stage.w || c.y > s.stage.h { continue }
+        let x = std.f32.clamp(c.x - d / 2.0, 0.0, s.stage.w - d)
+        let y = std.f32.clamp(c.y - d / 2.0, 0.0, s.stage.h - d)
+        put(mut v, "knob$i", mark.Rect { x, y, w: d, h: d }, st)
+    }
+}
+
+priv fn selection(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.selected() else { return }
+    let m = s.scene.marks[i]
+    if s.typing is .Some(_) {
+        outline(mut v, "text", s.stage.rect(m.bounds()).grow(6.0), 1.0, 0xffffff, 0.55)
+        if s.mark_caret is .Some(c) {
+            for n in 0..c.spans.len() {
+                let r = c.spans[n]
+                if c.draft {
+                    put(mut v, "under$n", mark.Rect { x: r.x, y: r.y + r.h - 2.0, w: r.w, h: 1.5 }, paint_box(ACCENT, 1.0))
+                } else {
+                    put(mut v, "span$n", r, paint_box(0x0a84ff, 0.4))
+                }
+            }
+            if s.blink {
+                // White on black stays visible on each picture.
+                put(mut v, "caret-back", mark.Rect { x: c.at.x - 1.5, y: c.at.y - 0.5, w: 3.5, h: c.at.h + 1.0 }, paint_box(0x000000, 0.55))
+                put(mut v, "caret", mark.Rect { x: c.at.x - 0.75, y: c.at.y, w: 2.0, h: c.at.h }, paint_box(0xffffff, 1.0))
+            }
+        }
+        return
+    }
+    if !(m.kind is .Arrow | .Line) {
+        let r = s.stage.rect(m.frame())
+        outline(mut v, "dark", r.grow(1.0), 1.0, 0x000000, 0.35)
+        outline(mut v, "line", r, 1.0, 0xffffff, 0.9)
+    }
+    knobs(s, mut v, s.grips())
+}
+
+priv fn crop_layer(s: State, mut v: ui.View<Msg>) {
+    let r = s.stage.rect(s.crop)
+    let all = s.stage.rect(mark.Rect { w: s.image.w.to_f32(), h: s.image.h.to_f32() })
+    let dark = paint_box(0x000000, 0.6)
+    put(mut v, "dim-n", mark.Rect { x: all.x, y: all.y, w: all.w, h: r.y - all.y }, dark)
+    put(mut v, "dim-s", mark.Rect { x: all.x, y: r.bottom(), w: all.w, h: all.bottom() - r.bottom() }, dark)
+    put(mut v, "dim-w", mark.Rect { x: all.x, y: r.y, w: r.x - all.x, h: r.h }, dark)
+    put(mut v, "dim-e", mark.Rect { x: r.right(), y: r.y, w: all.right() - r.right(), h: r.h }, dark)
+    for n in 1..3u64 {
+        let t = n.to_f32() / 3.0
+        put(mut v, "third-x$n", mark.Rect { x: r.x + r.w * t, y: r.y, w: 1.0, h: r.h }, paint_box(0xffffff, 0.22))
+        put(mut v, "third-y$n", mark.Rect { x: r.x, y: r.y + r.h * t, w: r.w, h: 1.0 }, paint_box(0xffffff, 0.22))
+    }
+    outline(mut v, "edge", r, 1.5, 0xffffff, 0.95)
+    knobs(s, mut v, spaced(s.crop.grips(), s.crop, s.stage.z))
+}
+
+// ---- The backdrop panel
+
+priv fn backdrop_panel(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(bar_style())
+    let b = s.scene.backdrop
+    v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, gap: 12.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 8.0, bottom: 12.0 }, style: st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
+            write(mut v, "name", "Backdrop", words(INK, 13.0, ui.FACE_SEMIBOLD))
+            v.space()
+            button(mut v, "none", "No backdrop", 56.0, 26.0, if b.style == 0 { .On } else { .Plain }, true, Msg.Wall { style: 0, wall: Wall { from: 0, to: 0 } }) { mut v, c =>
+                let look = v.style(ui.Style { color: .Some(c), ..words(INK, 12.0, ui.FACE_MEDIUM) })
+                v.text("t", "Off", look)
+            }
+        }
+        write(mut v, "g", "Gradient", words(FAINT, 12.0, ui.FACE_REGULAR))
+        v.col("walls", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            for y in 0..2u64 {
+                v.row("w$y", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    for x in 0..4u64 {
+                        let w = GRADIENTS[y * 4 + x]
+                        let on = b.style == 2 && b.from == ink_of(w.from, 255) && b.to == ink_of(w.to, 255)
+                        wall_tile(mut v, "t$x", w, on)
+                    }
+                }
+            }
+        }
+        write(mut v, "c", "Solid", words(FAINT, 12.0, ui.FACE_REGULAR))
+        v.row("solids", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+            for c in SOLIDS {
+                swatch(mut v, "c$c", hex(ink_of(c, 255)), c, b.style == 1 && rgb_of(b.from) == c, 18.0, Msg.Wall { style: 1, wall: Wall { from: c, to: c } })
+            }
+        }
+        v.col("sizes", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style { opacity: if b.style == 0 { 0.35 } else { 1.0 } }) }) { mut v =>
+            for p in [Prop.Pad, .Radius, .Shadow] {
+                v.row("$p", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                    let name = v.style(words(SOFT, 12.0, ui.FACE_REGULAR))
+                    v.text_box("name", prop_name(p), .Fixed(52.0), .Hug, name)
+                    track(s, mut v, p, 116.0)
+                    let n = v.style(words(INK, 12.0, ui.FACE_REGULAR))
+                    v.text_box("value", prop_text(s, p), .Fixed(32.0), .Hug, n)
+                }
+            }
+        }
+    }
+}
+
+priv fn wall_tile(mut v: ui.View<Msg>, key: str, w: Wall, on: bool) {
+    v.stack(key, ui.Box { w: .Fixed(48.0), h: .Fixed(36.0) }) { mut v =>
+        let hit = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: rgb(w.from, 1.0), to: rgb(w.to, 1.0) })
+            radius: 8.0
+            pad: ui.Insets.zero()
+            font: ui.Font.sized(0.0, 0)
+        })
+        v.button_box("hit", hex(ink_of(w.from, 255)), .Fill, .Fill, hit, Msg.Wall { style: 2, wall: w })
+        if on {
+            let ring = v.style(ui.Style { radius: 8.0, border_w: 2.0, border: .Some(rgb(0xffffff, 1.0)) })
+            v.rect("ring", ui.Box { w: .Fill, h: .Fill, style: ring })
+            v.decorative()
+        }
+    }
+}
+
+// ---- Things over the window
+
+priv fn float_style() -> ui.Style {
+    ui.Style {
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(rgb(0x3f3f45, 1.0))
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+        ..paint_box(RAISED, 1.0)
+    }
+}
+
+priv fn layers(s: State, mut v: ui.View<Msg>) {
+    if s.toast is .Some(t) { toast(s, mut v, t) }
+    if !(s.ask is .None) {
+        question(s, mut v)
+        return
+    }
+    match s.menu {
+        .None => tips(s, mut v)
+        .More => more_menu(s, mut v)
+        .Color => color_menu(s, mut v)
+    }
+}
+
+@inline
+priv fn over(mut v: ui.View<Msg>, key: str, blocks: bool, dim: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: blocks, ..paint_box(0x000000, 0.0) }) }) { mut v =>
+        if dim > 0.0 {
+            v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: v.style(paint_box(0x000000, dim)) })
+        }
+        body(mut v)
+    }
+}
+
+priv fn toast(s: State, mut v: ui.View<Msg>, t: Toast) {
+    over(mut v, "toast", false, 0.0) { mut v =>
+        // The message is in the middle of the canvas, not of the window.
+        let right = if s.panel { PANEL_W } else { 0.0 }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: RAIL_W, right, top: 0.0, bottom: FOOT_H + 20.0 } }) { mut v =>
+            let st = v.style(ui.Style { fade_enter: true, ..float_style() })
+            v.row("box", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 16.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+                match t.tone {
+                    .Good => icon(mut v, "icon", .Check, rgb(0x34c759, 1.0))
+                    .Bad => icon(mut v, "icon", .Close, rgb(0xff6259, 1.0))
+                    .Busy => icon(mut v, "icon", .More, rgb(SOFT, 1.0))
+                }
+                write(mut v, "text", t.text, words(INK, 13.0, ui.FACE_MEDIUM))
+            }
+        }
+    }
+}
+
+priv fn question(s: State, mut v: ui.View<Msg>) {
+    let size = s.window_size()
+    let w: f32 = 380.0
+    let h: f32 = 144.0
+    over(mut v, "ask", true, 0.5) { mut v =>
+        panel(mut v, "box", mark.Rect { x: ((size.x - w) / 2.0).round(), y: ((size.y - h) / 2.2).round(), w, h }, ui.Style { pad: ui.Insets.all(20.0), ..float_style() }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, Msg.Escape)
+            v.key(.Enter, ui.Mods {}, Msg.AskSave)
+            write(mut v, "head", "Save your changes?", words(INK, 16.0, ui.FACE_SEMIBOLD))
+            v.spacer("s1", .Fill, .Fixed(8.0))
+            write(mut v, "line", "If you discard them, you lose the marks on this picture.", words(SOFT, 12.5, ui.FACE_REGULAR))
+            v.spacer("s2", .Fill, .Fill)
+            v.row("ways", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                word_button(mut v, "discard", "Discard", .None, 80.0, .Quiet, true, Msg.AskDiscard)
+                v.space()
+                word_button(mut v, "cancel", "Cancel", .None, 80.0, .Plain, true, Msg.AskCancel)
+                word_button(mut v, "save", "Save", .None, 80.0, .Main, true, Msg.AskSave)
+            }
+        }
+    }
+}
+
+/// A menu with a part below it that closes it.
+@inline
+priv fn menu(mut v: ui.View<Msg>, r: mark.Rect, pad: f32, body: |mut ui.View<Msg>| -> ()) {
+    over(mut v, "menu", true, 0.0) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: v.style(paint_box(0x000000, 0.0)) })
+        v.on_click(Msg.Open { menu: .None })
+        v.decorative()
+        panel(mut v, "box", r, ui.Style { pad: ui.Insets.all(pad), ..float_style() }) { mut v =>
+            v.key(.Escape, ui.Mods {}, Msg.Escape)
+            v.key(.Enter, ui.Mods {}, Msg.Open { menu: .None })
+            body(mut v)
+        }
+    }
+}
+
+priv struct Item { job: Job, name: str, keys: str = "" }
+
+priv fn more_menu(s: State, mut v: ui.View<Msg>) {
+    let items = [
+        Item { job: .OpenImage, name: "Open picture...", keys: "Ctrl+O" },
+        Item { job: .OpenProject, name: "Open project..." },
+        Item { job: .SaveAs, name: "Save as...", keys: "Ctrl+Shift+S" },
+        Item { job: .SaveProject, name: "Save project..." },
+        Item { job: .Ocr, name: "Copy the text in the picture" },
+        Item { job: .Qr, name: "Read the QR code" },
+        Item { job: .Upload, name: "Upload" },
+    ]
+    let w: f32 = 268.0
+    menu(mut v, mark.Rect { x: s.window_size().x - w - 12.0, y: TOP_H - 4.0, w, h: 7.0 * 32.0 + 2.0 * 9.0 + 14.0 }, 6.0) { mut v =>
+        for i in 0..items.len() {
+            let it = items[i]
+            if i == 2 || i == 4 {
+                v.col("rule$i", ui.Box { w: .Fill, h: .Fixed(9.0), justify: .Center }) { mut v =>
+                    let st = v.style(paint_box(0x3a3a40, 1.0))
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
+                }
+            }
+            let on = s.has_image() || it.job is .OpenImage | .OpenProject
+            button(mut v, "item$i", it.name, w - 14.0, 32.0, .Quiet, on, Msg.Do { job: it.job }) { mut v, _c =>
+                v.spacer("a", .Fixed(4.0), .Fixed(1.0))
+                write(mut v, "name", it.name, words(INK, 13.0, ui.FACE_REGULAR))
+                v.space()
+                write(mut v, "keys", it.keys, words(FAINT, 12.0, ui.FACE_REGULAR))
+                v.spacer("b", .Fixed(4.0), .Fixed(1.0))
+            }
+        }
+    }
+}
+
+priv const MORE_COLORS: [u32; 24] = [
+    0xff6961, 0xffb340, 0xffe45c, 0x7ee08a, 0x64d2ff, 0xda8fff,
+    0xff3b30, 0xff9500, 0xffd60a, 0x34c759, 0x0a84ff, 0xaf52de,
+    0xb3261e, 0xb86200, 0xa88a00, 0x1f8a3b, 0x0050b3, 0x6f2da8,
+    0xffffff, 0xd1d1d6, 0x8e8e93, 0x48484a, 0x1c1c1e, 0x000000,
+]
+
+priv fn color_menu(s: State, mut v: ui.View<Msg>) {
+    let now = rgb_of(s.current().ink)
+    menu(mut v, mark.Rect { x: COLOR_X - 90.0, y: TOP_H + PROPS_H - 4.0, w: 204.0, h: 180.0 }, 12.0) { mut v =>
+        for y in 0..4u64 {
+            v.row("r$y", ui.Box { w: .Fill, h: .Fixed(28.0), justify: .SpaceBetween }) { mut v =>
+                for x in 0..6u64 {
+                    let c = MORE_COLORS[y * 6 + x]
+                    swatch(mut v, "c$x", hex(ink_of(c, 255)), c, c == now, 18.0, Msg.Ink { rgb: c })
+                }
+            }
+        }
+        v.spacer("s1", .Fill, .Fixed(8.0))
+        v.row("own", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+            let chip = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(rgb(0xffffff, 0.16)), ..paint_box(now, 1.0) })
+            v.rect("chip", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: chip })
+            write(mut v, "sign", "#", words(FAINT, 13.0, ui.FACE_REGULAR))
+            let good = parse_hex(s.hex_text) is .Some(_)
+            let field = v.style(ui.Style {
+                radius: 6.0
+                border_w: 1.0
+                border: .Some(if good { rgb(0xffffff, 0.16) } else { rgb(ACCENT, 1.0) })
+                font: ui.Font { size_pt: 13.0, scale: 1.0, face: ui.FACE_MONO, explicit_face: true }
+                color: .Some(rgb(INK, 1.0))
+                bg: .Some(rgb(0x000000, 0.3))
+                pad: ui.Insets.xy(8.0, 4.0)
+            })
+            v.field("hex", "Hex color", s.hex_text, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field }) { move t => Msg.Hex { text: t } }
+        }
+    }
+}
+
+/// The name and the key of the button under the pointer.
+priv fn tips(s: State, mut v: ui.View<Msg>) {
+    if !s.has_image() || !(s.toast is .None) { return }
+    let root = base_id()
+    let tall = s.window_size().y >= 720.0
+    let step: f32 = if tall { 40.0 } else { 34.0 }
+    for i in 0..TOOLS.len() {
+        let t = TOOLS[i]
+        if v.is_hovered(root.child("body").child("rail").child(t.name()).child("hit")) {
+            let y = TOP_H + PROPS_H + 4.0 + step * i.to_f32() + (if tall { 4.0 } else { 3.0 })
+            tip(mut v, RAIL_W + 4.0, y, false, t.name(), std.text.from_scalar(t.letter()))
+            return
+        }
+    }
+    let w = s.window_size().x
+    let top = root.child("top")
+    let below = TOP_H - 2.0
+    if v.is_hovered(top.child("undo").child("hit")) { tip(mut v, 8.0, below, false, "Undo", "Ctrl+Z") }
+    else if v.is_hovered(top.child("redo").child("hit")) { tip(mut v, 48.0, below, false, "Redo", "Ctrl+Shift+Z") }
+    else if v.is_hovered(top.child("copy").child("hit")) { tip(mut v, w - 104.0, below, true, "Copy the picture", "Ctrl+C") }
+    else if v.is_hovered(top.child("save").child("hit")) { tip(mut v, w - 12.0, below, true, "Save the picture", "Ctrl+S") }
+    else if v.is_hovered(root.child("props").child("ends").child("copy").child("hit")) { tip(mut v, w - 12.0, below + PROPS_H, true, "Duplicate", "Ctrl+D") }
+    else if v.is_hovered(root.child("props").child("ends").child("delete").child("hit")) { tip(mut v, w - 12.0, below + PROPS_H, true, "Delete", "Del") }
+    else if v.is_hovered(root.child("foot").child("zoom").child("hit")) { tip(mut v, w - 12.0, s.window_size().y - FOOT_H - 32.0, true, "Zoom to fit", "Ctrl+0") }
+}
+
+/// `x` is the left end, or the right end if `ends` is true.
+priv fn tip(mut v: ui.View<Msg>, x: f32, y: f32, ends: bool, name: str, key: str) {
+    let w = v.vp().w
+    over(mut v, "tip", false, 0.0) { mut v =>
+        let pad = ui.Insets { left: if ends { 0.0 } else { x }, right: if ends { w - x } else { 0.0 }, top: y, bottom: 0.0 }
+        v.row("place", ui.Box { w: .Fill, h: .Fill, justify: if ends { .End } else { .Start }, pad }) { mut v =>
+            let st = v.style(ui.Style { fade_enter: true, ..float_style() })
+            let look = v.style(ui.Style { radius: 8.0, shadow_blur: 12.0, shadow_dy: 4.0, ..v.lookup_style(st) })
+            v.row("box", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 6.0, top: 0.0, bottom: 0.0 }, style: look }) { mut v =>
+                write(mut v, "name", name, words(INK, 12.0, ui.FACE_MEDIUM))
+                let cap = v.style(ui.Style { radius: 4.0, ..paint_box(0xffffff, 0.12) })
+                v.row("cap", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 }, style: cap }) { mut v => write(mut v, "key", key, words(SOFT, 11.0, ui.FACE_MEDIUM)) }
+            }
+        }
+    }
+}
+
+// ---- Keys
+
+/// The menus and the question have their own keys, and they block these.
+priv fn keys(s: State, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(.Escape, none, Msg.Escape)
+    v.key(.Char { ch: 'z' }, cmd, Msg.Undo)
+    v.key(.Char { ch: 'z' }, both, Msg.Redo)
+    v.key(.Char { ch: 'y' }, cmd, Msg.Redo)
+    v.key(.Char { ch: 's' }, cmd, Msg.Do { job: .Save })
+    v.key(.Char { ch: 's' }, both, Msg.Do { job: .SaveAs })
+    v.key(.Char { ch: 'o' }, cmd, Msg.Do { job: .OpenImage })
+    v.key(.Char { ch: 'c' }, cmd, Msg.Do { job: .Copy })
+    v.key(.Char { ch: 'd' }, cmd, Msg.Duplicate)
+    v.key(.Char { ch: 'w' }, cmd, Msg.Close)
+    // The plus sign needs Shift on many keyboards.
+    for ch in [43u32, 61] {
+        v.key(.Char { ch }, cmd, Msg.ZoomStep { up: true })
+        v.key(.Char { ch }, both, Msg.ZoomStep { up: true })
+    }
+    v.key(.Char { ch: '-' }, cmd, Msg.ZoomStep { up: false })
+    v.key(.Char { ch: '0' }, cmd, Msg.ZoomFit)
+    v.key(.Char { ch: '1' }, cmd, Msg.ZoomFull)
+    if s.typing is .Some(_) { return }
+    v.key(.Enter, none, Msg.Enter)
+    v.key(.Delete, none, Msg.Delete)
+    v.key(.Backspace, none, Msg.Delete)
+    v.key(.Char { ch: '[' }, none, Msg.Bracket { up: false })
+    v.key(.Char { ch: ']' }, none, Msg.Bracket { up: true })
+    for (mods, d) in [(none, 1.0f32), (ui.Mods { shift: true }, 10.0)] {
+        v.key(.Left, mods, Msg.Nudge { dx: -d, dy: 0.0 })
+        v.key(.Right, mods, Msg.Nudge { dx: d, dy: 0.0 })
+        v.key(.Up, mods, Msg.Nudge { dx: 0.0, dy: -d })
+        v.key(.Down, mods, Msg.Nudge { dx: 0.0, dy: d })
+    }
+    for t in TOOLS {
+        // Caps Lock and Shift give the capital letter.
+        v.key(.Char { ch: t.letter() + 32 }, none, Msg.Pick { tool: t })
+        v.key(.Char { ch: t.letter() }, none, Msg.Pick { tool: t })
+        v.key(.Char { ch: t.letter() }, ui.Mods { shift: true }, Msg.Pick { tool: t })
+    }
+}

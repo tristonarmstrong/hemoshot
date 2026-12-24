@@ -1,0 +1,177 @@
+/// The state machine of the selection. Events come in, and the model changes. No UI types.
+namespace pick
+
+@derive(Copy, Eq) pub enum Phase {
+    /// There is no selection and no button is down.
+    Idle
+    /// The button is down, but the pointer did not move enough for a drag.
+    Press { at: mark.Pt }
+    /// A new selection from the pixel `x`, `y`.
+    Drag { x: i64, y: i64 }
+    /// There is a selection that the user can change.
+    Ready
+    Move { x: i64, y: i64, from: Area }
+    Resize { grip: Grip, x: i64, y: i64, from: Area }
+    /// The button is down on a button of the bar.
+    Bar { button: u64 }
+}
+
+@derive(Copy, Eq) pub enum Result { Open, Cancelled, Taken { action: Action, area: Area } }
+
+@derive(Copy, Eq) pub enum Event {
+    Move { at: mark.Pt }
+    Down { at: mark.Pt, clicks: u32 }
+    /// The right button.
+    Clear { at: mark.Pt }
+    Up { at: mark.Pt }
+    /// The pointer left the window.
+    Leave
+    /// The window lost the pointer in the middle of a drag.
+    Drop
+    Nudge { dx: i64, dy: i64 }
+    Accept
+    Do { action: Action }
+    Escape
+}
+
+pub struct Model {
+    pub map: Map = Map {}
+    pub win: Size = Size {}
+    pub area: Option<Area> = .None
+    pub phase: Phase = .Idle
+    pub pointer: Option<mark.Pt> = .None
+    pub hot: Option<u64> = .None
+    /// The release of the mouse confirms.
+    pub quick: bool = false
+    /// The action of Enter, of a double click, and of quick mode.
+    pub accept: Action = .Copy
+    /// The user can record the area.
+    pub recorder: bool = true
+    pub result: Result = .Open
+}
+
+/// A shorter movement than this, in points, is a click.
+priv const SLOP: f32 = 3.0
+
+/// The bar shows only when the selection is ready. Its rect is in points.
+pub fn Model.bar(m: Model) -> Option<mark.Rect> {
+    if !(m.phase is .Ready | .Bar { .. }) { return .None }
+    let .Some(a) = m.area else { return .None }
+    .Some(place_bar(m.map.spot(a), bar_size(m.recorder), m.win))
+}
+
+/// The magnifier shows while the pointer chooses a pixel.
+pub fn Model.lens(m: Model) -> Option<mark.Rect> {
+    if m.phase is .Ready | .Bar { .. } | .Move { .. } { return .None }
+    let .Some(p) = m.pointer else { return .None }
+    .Some(place_lens(p, m.win))
+}
+
+pub fn Model.label(m: Model) -> Option<mark.Rect> {
+    let .Some(a) = m.area else { return .None }
+    .Some(place_label(m.map.spot(a), LABEL, m.win, match m.bar() { .Some(b) => .Some(b), .None => m.lens() }))
+}
+
+/// Gives the window a new size or a new part of the image. It keeps a selection that still fits.
+pub fn Model.remap(mut m: Model, map: Map, win: Size) {
+    m.win = win
+    if m.map == map { return }
+    let first = m.map.src.w == 0
+    m.map = map
+    if first { return }
+    m.pointer = .None
+    m.hot = .None
+    let keep = match m.area {
+        .Some(a) => a.x >= map.src.x && a.y >= map.src.y && a.right() <= map.src.right() && a.bottom() <= map.src.bottom()
+        .None => false
+    }
+    if !keep { m.area = .None }
+    m.phase = if keep { .Ready } else { .Idle }
+}
+
+priv fn take(mut m: Model, action: Action) {
+    let .Some(area) = m.area else { return }
+    m.result = .Taken { action, area }
+}
+
+priv fn settle(mut m: Model) { m.phase = if m.area is .Some(_) { .Ready } else { .Idle } }
+
+priv fn hover(mut m: Model, at: mark.Pt) {
+    m.pointer = .Some(at)
+    m.hot = match m.bar() { .Some(b) => button_at(b, at, m.recorder), .None => .None }
+}
+
+priv fn press(mut m: Model, at: mark.Pt, clicks: u32) {
+    hover(mut m, at)
+    // A second button during a drag changes nothing.
+    if !(m.phase is .Idle | .Ready) { return }
+    let (x, y) = m.map.pixel(at)
+    if m.phase is .Ready && m.area is .Some(a) {
+        if m.bar() is .Some(b) && holds(b, at) {
+            if m.hot is .Some(button) { m.phase = .Bar { button } }
+            return
+        }
+        let spot = m.map.spot(a)
+        if clicks >= 2 && holds(spot, at) { take(mut m, m.accept); return }
+        if grip_at(spot, at) is .Some(grip) { m.phase = .Resize { grip, x, y, from: a }; return }
+        if holds(spot, at) { m.phase = .Move { x, y, from: a }; return }
+    }
+    m.phase = .Press { at }
+}
+
+priv fn drag(mut m: Model, at: mark.Pt) {
+    hover(mut m, at)
+    if m.phase is .Press { at: start } && ((at.x - start.x).abs() >= SLOP || (at.y - start.y).abs() >= SLOP) {
+        let (x, y) = m.map.pixel(start)
+        m.phase = .Drag { x, y }
+    }
+    let (px, py) = m.map.pixel(at)
+    match m.phase {
+        .Drag { x, y } => m.area = .Some(between(x, y, px, py))
+        .Move { x, y, from } => m.area = .Some(shifted(from, px - x, py - y, m.map.src))
+        .Resize { grip, x, y, from } => m.area = .Some(resized(from, grip, x, y, px, py, m.map.src))
+        _ => {}
+    }
+}
+
+priv fn release(mut m: Model, at: mark.Pt) {
+    drag(mut m, at)
+    let was = m.phase
+    if was is .Idle | .Ready { return }
+    settle(mut m)
+    match was {
+        .Bar { button: b } => if m.hot == .Some(b) {
+            match button(b, m.recorder).action { .Some(action) => take(mut m, action), .None => m.result = .Cancelled }
+        }
+        .Drag { .. } => if m.quick { take(mut m, m.accept) }
+        _ => {}
+    }
+    hover(mut m, at)
+}
+
+pub fn Model.step(mut m: Model, e: Event) {
+    if !(m.result is .Open) { return }
+    match e {
+        .Move { at } => drag(mut m, at)
+        .Down { at, clicks } => press(mut m, at, clicks)
+        .Up { at } => release(mut m, at)
+        .Clear { at } => {
+            if m.area is .None && !(m.phase is .Press { .. }) { m.result = .Cancelled; return }
+            m.area = .None
+            m.phase = .Idle
+            hover(mut m, at)
+        }
+        .Leave => {
+            m.pointer = .None
+            m.hot = .None
+        }
+        .Drop => settle(mut m)
+        .Nudge { dx, dy } => if m.phase is .Ready && m.area is .Some(a) {
+            m.area = .Some(shifted(a, dx, dy, m.map.src))
+            if m.pointer is .Some(p) { hover(mut m, p) }
+        }
+        .Accept => if m.phase is .Ready { take(mut m, m.accept) }
+        .Do { action } => if m.phase is .Ready && (action != .Record || m.recorder) { take(mut m, action) }
+        .Escape => m.result = .Cancelled
+    }
+}

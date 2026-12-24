@@ -1,0 +1,1 @@
+Workspace { members: ["app", "recorder", "pkg/base", "pkg/part", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/verify", "pkg/image", "pkg/mark", "pkg/paint", "pkg/desk", "pkg/editor", "pkg/editor/testlib", "pkg/bus", "pkg/pick", "pkg/scroll", "pkg/scroll/stitch", "pkg/reel", "pkg/shelf"] }

@@ -1,0 +1,102 @@
+/// File dialogs from the desktop portal. They do not block: a window can draw while the user chooses.
+namespace bus
+
+priv const CHOOSER: str = "org.freedesktop.portal.FileChooser"
+
+/// What the file dialog asks for.
+pub struct FileAsk {
+    pub title: str
+    /// Ask for a new file. False asks for a file that exists.
+    pub save: bool = false
+    /// The first folder. Empty lets the desktop choose.
+    pub folder: str = ""
+    /// The first file name of a save dialog.
+    pub name: str = ""
+    /// The name of the filter and its patterns, such as `*.png`. No patterns shows all files.
+    pub filter: str = ""
+    pub patterns: Vec<str> = []
+}
+
+/// An open file dialog. End it with `dialog_end`.
+pub linear struct Dialog {
+    priv conn: Conn
+    priv path: str
+    priv sender: str
+}
+
+/// The filter list, with the type `a(sa(us))`.
+priv fn filter_value(name: str, patterns: Vec<str>) -> Value {
+    let globs: Vec<Value> = []
+    for p in patterns { globs.push(.Struct([.U32(0), .Str(p.clone())])) }
+    .List { elem: "(sa(us))", items: [.Struct([.Str(name.clone()), .List { elem: "(us)", items: move globs }])] }
+}
+
+/// A path as the portal wants it: bytes with a zero at the end.
+priv fn path_value(path: str) -> Value {
+    let items: Vec<Value> = []
+    for i in 0..path.len() { items.push(.Byte(path.byte(i))) }
+    items.push(.Byte(0))
+    .List { elem: "y", items: move items }
+}
+
+/// Opens a file dialog.
+pub fn dialog_start(ask: FileAsk) -> Dialog needs { Sys } fails { Error } {
+    let c = connect()?
+    let got = try c.open_dialog(ask)
+    match move got {
+        .Ok((path, sender)) => Dialog { conn: move c, path, sender }
+        .Err(e) => {
+            close(move c)
+            fail portal_error(move e)
+        }
+    }
+}
+
+priv fn Conn.open_dialog(mut c: Conn, ask: FileAsk) -> (str, str) needs { Wire } fails { Error } {
+    let deadline = deadline_in(5000)
+    let opts: Vec<Value> = []
+    let token = c.next_token()
+    put_option(mut opts, "handle_token", .Str(token.clone()))
+    if ask.folder != "" { put_option(mut opts, "current_folder", path_value(ask.folder)) }
+    if ask.save && ask.name != "" { put_option(mut opts, "current_name", .Str(ask.name.clone())) }
+    if ask.patterns.len() > 0 { put_option(mut opts, "filters", filter_value(ask.filter, ask.patterns)) }
+    let path = request_path(c.name, token)
+    let _ = call_by(mut c, BUS, "AddMatch", [.Str(response_rule(path))], deadline)?
+    let method = if ask.save { "SaveFile" } else { "OpenFile" }
+    let reply = call_by(mut c, portal(CHOOSER), method, [.Str(""), .Str(ask.title.clone()), options(move opts)], deadline)?
+    if reply.body.len() != 1 { fail .BadMessage("the portal gave no request") }
+    let .Path(handle) = reply.body[0] else { fail .BadMessage("the portal gave no request") }
+    if handle != path { let _ = call_by(mut c, BUS, "AddMatch", [.Str(response_rule(handle))], deadline)? }
+    (handle.clone(), reply.sender.clone())
+}
+
+/// The path that the user chose, or `.None` while the dialog is open. It returns in about 1 ms.
+/// Fails with `.Cancelled` when the user cancels.
+pub fn Dialog.poll(mut d: Dialog) -> Option<str> needs { Sys } fails { Error } {
+    let want = Want { path: d.path.clone(), iface: REQUEST.clone(), member: "Response", sender: d.sender.clone() }
+    let got = try d.conn.wait_signal(want, 1)
+    let m = match move got {
+        .Ok(m) => m
+        .Err(.Timeout) => return .None
+        .Err(e) => fail e
+    }
+    // The portal closes the request with its answer.
+    d.path = ""
+    if m.body.len() != 2 { fail .BadMessage("the portal gave a bad response") }
+    match m.body[0] {
+        .U32(0) => {}
+        .U32(1) => fail .Cancelled
+        _ => fail .Denied("the file dialog failed")
+    }
+    if m.body[1].lookup("uris") is .Some(.List { items, .. }) && items.len() > 0 && items[0] is .Str(uri) {
+        return .Some(path_of_uri(uri)?)
+    }
+    fail .BadMessage("the portal gave no file")
+}
+
+/// Closes the dialog, if it is still open, and the connection.
+pub fn dialog_end(move d: Dialog) needs { Sys } {
+    let Dialog { conn, path, .. } = move d
+    if path != "" && !conn.broken { let _ = (try conn.call(portal_object(path, REQUEST), "Close", [], 1000)).ok() }
+    close(move conn)
+}

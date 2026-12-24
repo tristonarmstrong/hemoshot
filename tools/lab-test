@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run the tests of one package in the workspace without `app` (see tools/probe): tools/lab-test pkg/editor/
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd); lab="$root/build/lab"; mkdir -p "$lab"
+rsync -a --delete --exclude .blood "$root/pkg" "$lab/"
+# `pkg/reel` stays only when it is the package to test.
+case "$*" in *reel*) drop='s/"app", "recorder", //' ;; *) drop='s/"app", "recorder", //; s/"pkg\/reel", //' ;; esac
+sed "$drop" "$root/workspace.blood" > "$lab/workspace.blood"
+mkdir -p "$lab/build"; ln -sfn "$root/build/lib" "$lab/build/lib"
+cd "$lab"; exec "$root/tools/b" "${VERB:-test}" "$@"

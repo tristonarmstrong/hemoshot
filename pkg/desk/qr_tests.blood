@@ -1,0 +1,66 @@
+namespace desk
+
+// The system libqrencode made the fixtures. expected.tsv holds name, version, level and text.
+priv const QR_DIR: str = "pkg/desk/fixtures/qr"
+
+priv fn read_fixture(name: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read("$QR_DIR/$name.png")?
+    image.decode(bytes.view_of(), image.Caps.default())?
+}
+
+test "reads every fixture that libqrencode made" {
+    provide { std.sys.Host } {
+        let table = std.sys.Fs.read_text("$QR_DIR/expected.tsv")?
+        let count: u64 = 0
+        let wrong: Vec<str> = []
+        for line in table.lines() {
+            let f = line.split("\t")
+            if f.len() != 4 { continue }
+            count += 1
+            let name = f[0].clone()
+            let found = decode_qr(read_fixture(name)?)
+            if found.len() != 1 || found[0].text != f[3] || "${found[0].version}" != f[1] { wrong.push(name) }
+        }
+        assert count == 60
+        assert std.text.join(wrong, " ") == ""
+    }
+}
+
+test "reads two codes in one image" {
+    provide { std.sys.Host } {
+        let found = decode_qr(read_fixture("two_codes")?)
+        assert found.len() == 2
+        let texts: Vec<str> = []
+        for code in found { texts.push(code.text.clone()) }
+        assert texts.contains("first code")
+        assert texts.contains("SECOND-CODE-42")
+    }
+}
+
+test "an image without a code gives nothing" {
+    let w: u32 = 200
+    let pixels: Vec<u8> = []
+    for i: u32 in 0..w * w * 4 {
+        let v: u32 = (i * 7919 + i / 97) % 251
+        pixels.push(v.to_u8())
+    }
+    assert decode_qr(image.Image { w, h: w, pixels }).len() == 0
+    let small: Vec<u8> = []
+    assert decode_qr(image.Image { w: 0, h: 0, pixels: small }).len() == 0
+}
+
+test "Reed-Solomon corrects up to half the ECC" {
+    // 1-M "01234567" from the ISO 18004 worked example: 16 data and 10 ECC codewords.
+    let good: Vec<u8> = [16, 32, 12, 86, 97, 128, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17, 165, 36, 212, 193, 237, 54, 199, 135, 44, 85]
+    let field = new_field()
+    let block = good.clone()
+    block[0] = block[0] ^ 0xff
+    block[5] = 0
+    block[11] = block[11] ^ 1
+    block[20] = block[20] ^ 0x55
+    block[25] = 7
+    assert rs_correct(field, mut block, 10)
+    assert block == good
+    for i in 0..9 { block[i] = block[i] ^ 0x3c }
+    assert !rs_correct(field, mut block, 10)
+}

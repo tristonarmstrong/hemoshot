@@ -1,0 +1,48 @@
+/// The adapter that the core uses. The core knows this service and no recorder code.
+namespace part
+
+/// Why the recorder did not do the job.
+@derive(Copy, Eq) pub enum Error {
+    /// The part is not installed.
+    Missing
+    /// The part is from another version of bloodshot.
+    OtherVersion
+    /// The part failed. It already told the user the reason.
+    Told
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Missing => "the recorder is not installed. In the bloodshot folder, run: ./install.sh recorder"
+        .OtherVersion => "the recorder is from another version. In the bloodshot folder, run: ./install.sh"
+        .Told => "the recorder stopped with an error"
+    }
+}
+
+pub service Recorder {
+    /// Whether the part is installed.
+    fn ready() -> bool
+    /// Does the job, and returns when the user is finished with it.
+    fn ask(r: Request) fails { Error }
+}
+
+/// The recorder as a separate program at `path`.
+pub layer Program(path: str): Recorder needs { std.sys.Fs, std.sys.Process } {
+    fn ready() -> bool { std.sys.Fs.exists(path) ?? false }
+    fn ask(r: Request) fails { Error } { start(path, r)? }
+}
+
+priv fn start(path: str, r: Request) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Missing }
+    let cmd = std.sys.command(path)
+    cmd.args = r.args()
+    // The part prints its own messages and paths.
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail if output.status is .Code { code: 3 } { Error.OtherVersion } else { Error.Told }
+        std.sys.IoError { .. } => fail .Missing
+    }
+}

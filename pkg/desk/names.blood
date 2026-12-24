@@ -1,0 +1,96 @@
+/// File names from a template. An existing file is never replaced.
+namespace desk
+
+@derive(Copy, Eq) pub struct Stamp {
+    pub year: u32 = 1970
+    pub month: u32 = 1
+    pub day: u32 = 1
+    pub hour: u32 = 0
+    pub minute: u32 = 0
+    pub second: u32 = 0
+}
+
+priv fn pad(n: u32, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Tokens: {date} {time} {year} {month} {day} {hour} {minute} {second}.
+pub fn expand_template(template: str, at: Stamp) -> str {
+    let year = pad(at.year, 4)
+    let month = pad(at.month, 2)
+    let day = pad(at.day, 2)
+    let hour = pad(at.hour, 2)
+    let minute = pad(at.minute, 2)
+    let second = pad(at.second, 2)
+    template.replace("{date}", "$year-$month-$day").replace("{time}", "$hour-$minute-$second").replace("{year}", year).replace("{month}", month).replace("{day}", day).replace("{hour}", hour).replace("{minute}", minute).replace("{second}", second)
+}
+
+priv const NAME_LIMIT: u64 = 180
+
+/// Makes one safe file name part. It has no folder, no control byte and no leading dot or dash.
+pub fn safe_name(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    let s = out.to_str() ?? "bloodshot"
+    let from: u64 = 0
+    while from < s.len() && (s.byte(from) == '.' || s.byte(from) == '-' || s.byte(from) == ' ') { from += 1 }
+    let to = s.len()
+    if to - from > NAME_LIMIT { to = s.floor_char_boundary(from + NAME_LIMIT) }
+    while to > from && (s.byte(to - 1) == ' ' || s.byte(to - 1) == '.') { to -= 1 }
+    if to <= from { return "bloodshot" }
+    s[from..to].clone()
+}
+
+priv fn any_exists(dir: str, stem: str, extensions: [str]) -> bool needs { std.sys.Fs } {
+    for ext in extensions {
+        if file_exists(std.path.join(dir, "$stem.$ext")) { return true }
+    }
+    false
+}
+
+/// The first of `stem`, `stem-1`, `stem-2`, ... that has none of these files.
+pub fn free_stem(dir: str, stem: str, extensions: [str]) -> str needs { std.sys.Fs } {
+    if !any_exists(dir, stem, extensions) { return stem.clone() }
+    loop (i: u64 = 1) {
+        let candidate = "$stem-$i"
+        if !any_exists(dir, candidate, extensions) { return candidate }
+        continue(i + 1)
+    }
+}
+
+/// A path in `dir` that does not exist yet.
+pub fn free_path(dir: str, stem: str, ext: str) -> str needs { std.sys.Fs } {
+    let exts: Vec<str> = [ext.clone()]
+    std.path.join(dir, "${free_stem(dir, stem, exts.view_of())}.$ext")
+}
+
+/// Reads `YYYY-MM-DD-HH-MM-SS`.
+pub fn parse_stamp(text: str) -> Stamp fails { Error } {
+    let parts = text.trim().split("-")
+    if parts.len() != 6 { fail .Invalid { message: "bad time: $text" } }
+    let n: Vec<u32> = []
+    for p in parts {
+        let v = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => fail .Invalid { message: "bad time: $text" }
+            std.Overflow { .. } => fail .Invalid { message: "bad time: $text" }
+        }
+        if v > 9999 { fail .Invalid { message: "bad time: $text" } }
+        n.push(v.to_u32())
+    }
+    Stamp { year: n[0], month: n[1], day: n[2], hour: n[3], minute: n[4], second: n[5] }
+}
+
+/// The local time now, from `date`.
+pub fn local_stamp() -> Stamp needs { std.sys.Process } fails { Error } {
+    let r = run(["date", "+%Y-%m-%d-%H-%M-%S"], 10)?
+    parse_stamp(std.bytes.to_str(r.out.view_of()) ?? "")?
+}

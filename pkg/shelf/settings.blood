@@ -1,0 +1,592 @@
+/// The settings window.
+namespace shelf
+
+pub struct SettingsOptions {
+    /// Whether the recorder part is installed. Without it, the window hides the recorder settings.
+    pub recorder: bool = true
+    pub settings: desk.Settings = desk.Settings {}
+    /// Set when the settings file is broken.
+    pub load_error: Option<str> = .None
+    /// The language codes that tesseract has.
+    pub languages: Vec<str> = []
+    /// The time for the example of a file name.
+    pub now: desk.Stamp = desk.Stamp {}
+    /// The folders that an empty folder setting means.
+    pub default_save_dir: str = ""
+    pub default_record_dir: str = ""
+}
+
+/// Reads the settings file, the languages and the time. Nothing here fails.
+pub fn settings_options() -> SettingsOptions needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let got = desk.load_settings(desk.settings_path())
+    let languages: Vec<str> = (try desk.ocr_languages()).ok() ?? []
+    let now = (try desk.local_stamp()).ok() ?? desk.Stamp {}
+    SettingsOptions {
+        settings: got.settings.clone()
+        load_error: got.error.clone()
+        languages
+        now
+        default_save_dir: desk.save_folder(desk.Settings {})
+        default_record_dir: desk.record_folder(desk.Settings {})
+    }
+}
+
+@derive(Copy, Eq) pub enum Section { Capture, Recording, Text, Shortcuts, Upload }
+
+fn Section.label(s: Section) -> str {
+    match s {
+        .Capture => "Capture"
+        .Recording => "Recording"
+        .Text => "Text recognition"
+        .Shortcuts => "Shortcuts"
+        .Upload => "Upload"
+    }
+}
+
+@derive(Copy, Eq) pub enum Flag { Copy, Save, Edit, Mic, SystemSound }
+
+@derive(Copy, Eq) pub enum Field { SaveDir, Template, RecordDir, Url }
+
+pub enum PrefsMsg {
+    Go { section: Section }
+    Flip { flag: Flag }
+    Edit { field: Field, text: str }
+    Format { format: desk.ImageFormat }
+    VideoType { format: desk.VideoFormat }
+    Fps { fps: u32 }
+    Quality { step: i64 }
+    Delay { step: i64 }
+    Language { code: str }
+    /// Start to record shortcut `index`.
+    Record { index: u64 }
+    Captured { result: Capture }
+    StopRecord
+    Token { text: str }
+    Paste
+    Install
+    Remove
+    Replace
+    Flush
+    Expire { seq: u64 }
+    Escape
+}
+
+/// What the settings window shows.
+pub struct Prefs {
+    pub recorder: bool = true
+    pub values: desk.Settings = desk.Settings {}
+    pub section: Section = .Capture
+    /// Why the file cannot be saved. Empty when it can.
+    pub broken: str = ""
+    pub recording: Option<u64> = .None
+    pub note: str = ""
+    pub pending: Option<Change> = .None
+    pub toast: str = ""
+    pub failed: bool = false
+    pub saved: bool = false
+    priv languages: Vec<str> = []
+    priv now: desk.Stamp = desk.Stamp {}
+    priv default_save_dir: str = ""
+    priv default_record_dir: str = ""
+    /// Text changes wait a moment before the save.
+    priv unsaved: bool = false
+    priv edits: u64 = 0
+    priv save_at_ns: u64 = 0
+    priv seq: u64 = 0
+    priv until_ns: u64 = 0
+    priv paste: bool = false
+}
+
+pub fn new_prefs(o: SettingsOptions) -> Prefs {
+    Prefs {
+        recorder: o.recorder
+        values: o.settings.clone()
+        broken: o.load_error.clone() ?? ""
+        languages: o.languages.clone()
+        now: o.now
+        default_save_dir: o.default_save_dir.clone()
+        default_record_dir: o.default_record_dir.clone()
+    }
+}
+
+priv fn save_now(mut s: Prefs) {
+    s.unsaved = false
+    s.save_at_ns = 0
+    if s.broken == "" { s.pending = .Some(.Save { settings: s.values.clone() }) }
+}
+
+priv fn save_soon(mut s: Prefs) {
+    s.unsaved = true
+    s.edits += 1
+    s.saved = false
+}
+
+fn Prefs.say(mut s: Prefs, text: str, failed: bool) {
+    s.toast = text.clone()
+    s.failed = failed
+    s.seq += 1
+    s.until_ns = 0
+}
+
+priv fn step(value: u32, by: i64, low: u32, high: u32) -> u32 {
+    std.num.clamp(value.to_i64() + by, low.to_i64(), high.to_i64()).to_u64().to_u32()
+}
+
+priv fn set_shortcut(mut s: Prefs, i: u64, accel: str) {
+    if i == 0 { s.values.hotkey_area = accel.clone() }
+    else if i == 1 { s.values.hotkey_screen = accel.clone() }
+    else { s.values.hotkey_record = accel.clone() }
+}
+
+priv fn shortcuts(v: desk.Settings) -> [str; 3] {
+    [v.hotkey_area.clone(), v.hotkey_screen.clone(), v.hotkey_record.clone()]
+}
+
+priv fn page_key(s: Section) -> str {
+    match s {
+        .Capture => "capture"
+        .Recording => "recording"
+        .Text => "text"
+        .Shortcuts => "shortcuts"
+        .Upload => "upload"
+    }
+}
+
+pub fn update_prefs(mut s: Prefs, move msg: PrefsMsg, mut c: ui.Cmds<PrefsMsg>) {
+    match move msg {
+        .Go { section } => {
+            if section == .Recording && !s.recorder { return }
+            s.section = section
+            s.recording = .None
+            s.note = ""
+        }
+        .Flip { flag } => {
+            match flag {
+                .Copy => s.values.after_copy = !s.values.after_copy
+                .Save => s.values.after_save = !s.values.after_save
+                .Edit => s.values.after_edit = !s.values.after_edit
+                .Mic => s.values.record_mic = !s.values.record_mic
+                .SystemSound => s.values.record_system_audio = !s.values.record_system_audio
+            }
+            save_now(mut s)
+        }
+        .Edit { field, text } => {
+            match field {
+                .SaveDir => s.values.save_dir = text.clone()
+                .Template => s.values.name_template = text.clone()
+                .RecordDir => s.values.record_dir = text.clone()
+                .Url => s.values.upload_url = text.clone()
+            }
+            save_soon(mut s)
+        }
+        .Format { format } => { s.values.format = format; save_now(mut s) }
+        .VideoType { format } => { s.values.record_format = format; save_now(mut s) }
+        .Fps { fps } => { s.values.record_fps = fps; save_now(mut s) }
+        .Quality { step: by } => { s.values.jpeg_quality = step(s.values.jpeg_quality, by, 1, 100); save_now(mut s) }
+        .Delay { step: by } => { s.values.delay_seconds = step(s.values.delay_seconds, by, 0, 60); save_now(mut s) }
+        .Language { code } => {
+            s.values.ocr_language = toggle_language(s.values.ocr_language, code)
+            save_now(mut s)
+        }
+        .Record { index } => {
+            s.recording = .Some(index)
+            s.note = ""
+        }
+        .Captured { result } => {
+            let .Some(i) = s.recording else { return }
+            match result {
+                .Cancel => { s.recording = .None; s.note = "" }
+                .Clear => { set_shortcut(mut s, i, ""); s.recording = .None; s.note = ""; save_now(mut s) }
+                .Reject { why } => s.note = why.clone()
+                .Accept { accel } => { set_shortcut(mut s, i, accel); s.recording = .None; s.note = ""; save_now(mut s) }
+            }
+        }
+        .StopRecord => { s.recording = .None; s.note = "" }
+        .Token { text } => {
+            s.values.upload_token = text.clone()
+            save_soon(mut s)
+        }
+        .Paste => s.paste = true
+        .Install => s.pending = .Some(.InstallShortcuts { settings: s.values.clone() })
+        .Remove => s.pending = .Some(.RemoveShortcuts)
+        .Replace => s.pending = .Some(.ReplaceBroken { settings: s.values.clone() })
+        .Flush => {
+            if s.unsaved { save_now(mut s) }
+        }
+        .Expire { seq } => {
+            if seq == s.seq { s.toast = "" }
+        }
+        .Escape => c.quit()
+    }
+}
+
+// Drawing.
+
+priv fn heading(mut v: ui.View<PrefsMsg>, key: str, text: str) {
+    label(mut v, key, text, words(INK, 18.0, ui.FACE_SEMIBOLD))
+}
+
+priv fn help(mut v: ui.View<PrefsMsg>, key: str, text: str) {
+    label(mut v, key, text, words(FAINT, 12.0, ui.FACE_REGULAR))
+}
+
+priv fn name_of(mut v: ui.View<PrefsMsg>, key: str, text: str) {
+    label(mut v, key, text, words(INK, 13.0, ui.FACE_MEDIUM))
+}
+
+/// A title with its help at the left, and a control at the right.
+priv fn pair(mut v: ui.View<PrefsMsg>, key: str, title: str, detail: str, control: |mut ui.View<PrefsMsg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            name_of(mut v, "title", title)
+            if detail != "" { help(mut v, "detail", detail) }
+        }
+        control(mut v)
+    }
+}
+
+priv fn switch_row(mut v: ui.View<PrefsMsg>, key: str, title: str, detail: str, on: bool, flag: Flag) {
+    pair(mut v, key, title, detail) { mut v => switch_control(mut v, title, on, flag) }
+}
+
+priv fn switch_control(mut v: ui.View<PrefsMsg>, title: str, on: bool, flag: Flag) {
+        v.stack("switch", ui.Box { w: .Fixed(40.0), h: .Fixed(24.0) }) { mut v =>
+            let id = v.scope_id().child("hit")
+            let st = v.style(ui.Style {
+                bg: .Some(if on { rgb(ACCENT) } else { rgb(0x3a3a44) })
+                hover_bg: .Some(if on { rgb(0xff5248) } else { rgb(0x474752) })
+                radius: 12.0
+                font: ui.Font.sized(0.0, 0)
+                pad: ui.Insets.zero()
+                focus_for: id
+            })
+            v.button_box("hit", title, .Fill, .Fill, st, .Flip { flag })
+            v.describe_switch(on)
+            v.col("knob-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: if on { 19.0 } else { 3.0 }, top: 3.0 } }) { mut v =>
+                v.decorative()
+                let knob = v.style(ui.Style { bg: .Some(rgb(0xffffff)), radius: 9.0 })
+                v.rect("knob", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: knob })
+            }
+        }
+}
+
+priv fn choice(mut v: ui.View<PrefsMsg>, key: str, text: str, w: f32, on: bool, move msg: PrefsMsg) {
+    button(mut v, key, text, w, if on { .Primary } else { .Plain }, move msg)
+}
+
+priv fn stepper(mut v: ui.View<PrefsMsg>, value: str, less: bool, more: bool, move down: PrefsMsg, move up: PrefsMsg) {
+    v.row("stepper", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        button(mut v, "less", "−", 36.0, if less { .Plain } else { .Off }, move down)
+        line(mut v, "value", value, 64.0, 18.0, centered(INK, 13.0, ui.FACE_TABULAR_MONO))
+        button(mut v, "more", "+", 36.0, if more { .Plain } else { .Off }, move up)
+    }
+}
+
+/// A text field under its title. `hint` shows while the field is empty.
+priv fn input(mut v: ui.View<PrefsMsg>, key: str, title: str, value: str, field: Field) {
+    let hint: str = match field {
+        .SaveDir | .RecordDir => "Default folder"
+        .Template => "bloodshot-{date}-{time}"
+        .Url => "https://files.example.org"
+    }
+    name_of(mut v, "$key-title", title)
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(PANEL))
+        color: .Some(rgb(if value == "" { FAINT } else { INK }))
+        border_w: 1.0
+        border: .Some(rgb(EDGE))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+        focus_for: v.scope_id().child(key)
+    })
+    v.field(key, hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: st }) { move text => PrefsMsg.Edit { field, text } }
+}
+
+priv fn break_line(mut v: ui.View<PrefsMsg>, key: str) {
+    gap(mut v, "$key-a", 2.0)
+    rule(mut v, key)
+    gap(mut v, "$key-b", 2.0)
+}
+
+/// The text of a folder setting, cut so that it fits one line.
+priv fn folder_help(value: str, fallback: str) -> str {
+    if value == "" { "Empty uses ${middle_cut(fallback, 52)}" } else { "A full path, or one that starts with ~." }
+}
+
+priv fn image_formats(mut v: ui.View<PrefsMsg>, now: desk.ImageFormat) {
+    v.row("formats", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        choice(mut v, "png", "PNG", 64.0, now == .Png, .Format { format: .Png })
+        choice(mut v, "jpg", "JPEG", 64.0, now == .Jpeg, .Format { format: .Jpeg })
+        choice(mut v, "webp", "WebP", 64.0, now == .Webp, .Format { format: .Webp })
+    }
+}
+
+priv fn video_formats(mut v: ui.View<PrefsMsg>, now: desk.VideoFormat) {
+    v.row("formats", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        choice(mut v, "mp4", "MP4", 64.0, now == .Mp4, .VideoType { format: .Mp4 })
+        choice(mut v, "webm", "WebM", 64.0, now == .Webm, .VideoType { format: .Webm })
+    }
+}
+
+priv fn frame_rates(mut v: ui.View<PrefsMsg>, now: u32) {
+    v.row("rates", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        choice(mut v, "15", "15", 56.0, now == 15, .Fps { fps: 15 })
+        choice(mut v, "30", "30", 56.0, now == 30, .Fps { fps: 30 })
+        choice(mut v, "60", "60", 56.0, now == 60, .Fps { fps: 60 })
+    }
+}
+
+priv fn capture_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    heading(mut v, "h", "Capture")
+    input(mut v, "folder", "Folder for screenshots", s.values.save_dir, .SaveDir)
+    help(mut v, "folder-help", folder_help(s.values.save_dir, s.default_save_dir))
+    input(mut v, "template", "File name", s.values.name_template, .Template)
+    label(mut v, "example", "Example: ${middle_cut(name_example(s.values.name_template, s.now, s.values.format), 60)}", words(SOFT, 12.0, ui.FACE_REGULAR))
+    help(mut v, "tokens", "{date} {time} {year} {month} {day} {hour} {minute} {second}")
+    break_line(mut v, "b1")
+    pair(mut v, "format", "Image format", "") { mut v => image_formats(mut v, s.values.format) }
+    if s.values.format == .Jpeg {
+        let q = s.values.jpeg_quality
+        pair(mut v, "quality", "JPEG quality", "Higher is better and larger.") { mut v =>
+            stepper(mut v, "$q", q > 1, q < 100, .Quality { step: -5 }, .Quality { step: 5 })
+        }
+    }
+    let d = s.values.delay_seconds
+    pair(mut v, "delay", "Delay", "The wait before a screen capture.") { mut v =>
+        stepper(mut v, "$d s", d > 0, d < 60, .Delay { step: -1 }, .Delay { step: 1 })
+    }
+    break_line(mut v, "b2")
+    name_of(mut v, "after", "After a capture")
+    switch_row(mut v, "copy", "Copy to the clipboard", "", s.values.after_copy, .Copy)
+    switch_row(mut v, "save", "Save to the folder", "", s.values.after_save, .Save)
+    switch_row(mut v, "edit", "Open the editor", "", s.values.after_edit, .Edit)
+}
+
+priv fn recording_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    heading(mut v, "h", "Recording")
+    input(mut v, "folder", "Folder for recordings", s.values.record_dir, .RecordDir)
+    help(mut v, "folder-help", folder_help(s.values.record_dir, s.default_record_dir))
+    break_line(mut v, "b1")
+    pair(mut v, "fps", "Frames per second", "") { mut v => frame_rates(mut v, s.values.record_fps) }
+    pair(mut v, "format", "Video format", "") { mut v => video_formats(mut v, s.values.record_format) }
+    break_line(mut v, "b2")
+    switch_row(mut v, "mic", "Microphone", "Record your voice.", s.values.record_mic, .Mic)
+    switch_row(mut v, "system", "System sound", "Record what the computer plays.", s.values.record_system_audio, .SystemSound)
+}
+
+priv fn text_page(mut v: ui.View<PrefsMsg>, s: Prefs, width: f32) {
+    heading(mut v, "h", "Text recognition")
+    help(mut v, "intro", "Choose the languages of the text in your pictures.")
+    label(mut v, "now", "Now: ${middle_cut(s.values.ocr_language, 60)}", words(SOFT, 12.0, ui.FACE_REGULAR))
+    if s.languages.len() == 0 {
+        gap(mut v, "g", 4.0)
+        label(mut v, "none", "tesseract is not installed, or it has no languages.", words(WARN, 13.0, ui.FACE_MEDIUM))
+        help(mut v, "how", "Install tesseract and a language pack, then open this window again.")
+        return
+    }
+    let per = std.num.max(((width + 8.0) / 96.0).floor().to_u64(), 1)
+    let n = s.languages.len()
+    for row in 0..((n + per - 1) / per) {
+        v.row_at("langs", row, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            for i in (row * per)..std.num.min((row + 1) * per, n) {
+                let code = s.languages[i].clone()
+                let on = has_language(s.values.ocr_language, code)
+                choice(mut v, "lang-$i", middle_cut(code, 11), 88.0, on, .Language { code: code.clone() })
+            }
+        }
+    }
+}
+
+/// The first character of a text, or 0. One byte is enough for a shortcut key.
+priv fn first_char(text: str) -> u32 {
+    if text.len() == 0 { 0 } else { text.byte(0).to_u32() }
+}
+
+priv fn capture_key(e: ui.InputEvent, recording: bool, index: u64, key: ui.KeyIn) -> ui.Reply<PrefsMsg> {
+    let bare = !e.mods.cmd && !e.mods.ctrl && !e.mods.opt
+    if !recording {
+        return if bare && (key == .Enter || key == .Space) { .Send(.Record { index }) } else { .Pass }
+    }
+    if key == .Tab && bare { return .Send(.StopRecord) }
+    .Send(.Captured { result: capture(key, e.mods) })
+}
+
+priv fn shortcut_row(mut v: ui.View<PrefsMsg>, s: Prefs, i: u64) {
+    let all = shortcuts(s.values)
+    // A shortcut that the window hides is no conflict.
+    if !s.recorder { all[2] = "" }
+    let recording = s.recording == .Some(i)
+    let problem = if recording { s.note.clone() } else { conflict(all, i) }
+    v.col_at("shortcut", i, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, h: .Hug }) { mut v => name_of(mut v, "title", SHORTCUT_NAMES[i]) }
+            let st = v.style(ui.Style {
+                bg: .Some(rgb(if recording { 0x33191b } else { PANEL }))
+                hover_bg: .Some(rgb(RAISED))
+                border_w: if recording { 2.0 } else { 1.0 }
+                border: .Some(rgb(if recording { ACCENT } else { EDGE }))
+                radius: 8.0
+            })
+            v.row("key", ui.Box { w: .Fixed(248.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                let text = if recording { "Press the keys…" } else { accel_words(all[i]) }
+                let ink = if recording { INK } else if all[i] == "" { FAINT } else { INK }
+                label(mut v, "keys", text, words(ink, 13.0, ui.FACE_MEDIUM))
+            }
+            v.on_input() { move e => match e.kind {
+                .Down { button, .. } => if button is .Left { .Send(.Record { index: i }) } else { .Take }
+                .Up { .. } => .Take
+                .Key { key, .. } => capture_key(e, recording, i, key)
+                .Text { text } => {
+                    let first = first_char(text)
+                    if first == 32 { capture_key(e, recording, i, .Space) }
+                    else if recording && first != 0 { .Send(.Captured { result: capture(.Char { ch: first }, e.mods) }) }
+                    else { .Pass }
+                }
+                .Blur => if recording { .Send(.StopRecord) } else { .Pass }
+                _ => .Pass
+            } }
+        }
+        if problem != "" { label(mut v, "problem", problem, words(WARN, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+priv fn shortcuts_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    heading(mut v, "h", "Shortcuts")
+    help(mut v, "intro", "Click a box, or press Enter on it. Then press the keys.")
+    help(mut v, "intro2", "Esc keeps the old keys. Backspace removes them.")
+    gap(mut v, "g1", 2.0)
+    shortcut_row(mut v, s, 0)
+    shortcut_row(mut v, s, 1)
+    if s.recorder { shortcut_row(mut v, s, 2) }
+    break_line(mut v, "b1")
+    help(mut v, "gnome", "Install adds these keys to the GNOME settings. A change needs a new install.")
+    v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+        button(mut v, "install", "Install shortcuts", 136.0, .Primary, .Install)
+        button(mut v, "remove", "Remove", 88.0, .Plain, .Remove)
+    }
+}
+
+priv fn token_field(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    name_of(mut v, "token-title", "Token")
+    let token = s.values.upload_token.clone()
+    v.row("token-line", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(PANEL))
+            border_w: 1.0
+            border: .Some(rgb(EDGE))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 0.0)
+            clip_children: true
+        })
+        v.row("token", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, style: st }) { mut v =>
+            if token == "" { label(mut v, "none", "Type or paste the token", words(FAINT, 13.0, ui.FACE_REGULAR)) }
+            else { label(mut v, "dots", dots(token), words(INK, 13.0, ui.FACE_REGULAR)) }
+        }
+        v.on_input() { move e => match e.kind {
+            .Down { .. } | .Up { .. } => .Take
+            .Text { text } => if e.mods.cmd { .Pass } else {
+                let next = token.clone()
+                next.push(text.trim())
+                .Send(.Token { text: next })
+            }
+            .Key { key, .. } => match key {
+                .Backspace => .Send(.Token { text: drop_last(token) })
+                .Delete => .Send(.Token { text: "" })
+                .Char { ch } => if e.mods.cmd && ch == 118 { .Send(.Paste) } else { .Pass }
+                _ => .Pass
+            }
+            _ => .Pass
+        } }
+        button(mut v, "clear", "Clear", 72.0, if s.values.upload_token == "" { .Off } else { .Plain }, .Token { text: "" })
+    }
+    help(mut v, "token-help", "Ctrl+V pastes. Delete clears the field.")
+}
+
+priv fn upload_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    heading(mut v, "h", "Upload")
+    help(mut v, "intro", "Send a capture to your own XBackBone server.")
+    input(mut v, "url", "Server address", s.values.upload_url, .Url)
+    if is_plain_http(s.values.upload_url) {
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(0x2a2216))
+            border_w: 1.0
+            border: .Some(rgb(0x6e5122))
+            radius: 8.0
+            pad: ui.Insets.xy(12.0, 8.0)
+        })
+        v.col("warn", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st }) { mut v =>
+            label(mut v, "t", "This address is not encrypted.", words(WARN, 13.0, ui.FACE_SEMIBOLD))
+            label(mut v, "d", "With http, other people on the network can read your token.", words(SOFT, 12.0, ui.FACE_REGULAR))
+        }
+    }
+    token_field(mut v, s)
+}
+
+priv fn side(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 16.0), ..fill(PANEL) })
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 4.0, style: pad }) { mut v =>
+        let sections: [Section; 5] = [.Capture, .Recording, .Text, .Shortcuts, .Upload]
+        for i in 0..5u64 {
+            let which = sections[i]
+            if which == .Recording && !s.recorder { continue }
+            button(mut v, "s$i", which.label(), SIDE_W - 24.0, if s.section == which { .Chosen } else { .Ghost }, .Go { section: which })
+        }
+        v.spacer("space", .Fixed(1.0), .Fill)
+        label(mut v, "saved", if s.broken != "" { "Not saved" } else if s.saved { "✓ Saved" } else { "Changes save at once" }, words(FAINT, 11.5, ui.FACE_REGULAR))
+    }
+}
+
+priv fn banner(mut v: ui.View<PrefsMsg>, s: Prefs, width: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(0x2b1719))
+        border_w: 1.0
+        border: .Some(rgb(0x8c2b27))
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    v.col("broken", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
+        label(mut v, "t", "The settings file is broken. Changes are not saved.", words(INK, 13.0, ui.FACE_SEMIBOLD))
+        let why = v.style(words(SOFT, 12.0, ui.FACE_REGULAR))
+        let keep = (width / 7.0).floor().to_u64()
+        v.text("why", middle_cut(s.broken, keep), why)
+        button(mut v, "replace", "Replace the file (keeps a copy)", 232.0, .Primary, .Replace)
+    }
+}
+
+priv const SIDE_W: f32 = 180.0
+priv const PAGE_PAD: f32 = 24.0
+priv const PAGE_MAX: f32 = 600.0
+
+pub fn draw_prefs(s: Prefs, mut v: ui.View<PrefsMsg>) {
+    let width = std.num.min(v.width() - SIDE_W - 1.0 - PAGE_PAD * 2.0, PAGE_MAX)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, ..fill(GROUND) }) }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            side(mut v, s)
+            let edge = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+            v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let pad = ui.Insets { left: PAGE_PAD, top: 20.0, right: PAGE_PAD, bottom: 24.0 }
+                v.col(page_key(s.section), ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad }) }) { mut v =>
+                    v.col("inner", ui.Box { w: .Fixed(width), h: .Hug, gap: 8.0 }) { mut v =>
+                        if s.broken != "" { banner(mut v, s, width) }
+                        match s.section {
+                            .Capture => capture_page(mut v, s)
+                            .Recording => recording_page(mut v, s)
+                            .Text => text_page(mut v, s, width)
+                            .Shortcuts => shortcuts_page(mut v, s)
+                            .Upload => upload_page(mut v, s)
+                        }
+                    }
+                }
+            }
+        }
+        toast_box(mut v, s.toast, s.failed, 16.0)
+    }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 49 }, cmd, .Go { section: .Capture })
+    v.key(.Char { ch: 50 }, cmd, .Go { section: .Recording })
+    v.key(.Char { ch: 51 }, cmd, .Go { section: .Text })
+    v.key(.Char { ch: 52 }, cmd, .Go { section: .Shortcuts })
+    v.key(.Char { ch: 53 }, cmd, .Go { section: .Upload })
+}

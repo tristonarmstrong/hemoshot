@@ -1,0 +1,151 @@
+namespace pick
+
+priv fn pt(x: f32, y: f32) -> mark.Pt { mark.Pt { x, y } }
+priv fn spot(x: f32, y: f32, w: f32, h: f32) -> mark.Rect { mark.Rect { x, y, w, h } }
+priv fn px(x: i64, y: i64, w: i64, h: i64) -> Area { Area { x, y, w, h } }
+priv const IMG: Area = Area { x: 0, y: 0, w: 400, h: 300 }
+
+test "a drag covers both end pixels in each direction" {
+    for (ax, ay, bx, by) in [(10i64, 20i64, 30i64, 50i64), (30, 20, 10, 50), (10, 50, 30, 20), (30, 50, 10, 20)] {
+        assert between(ax, ay, bx, by) == px(10, 20, 21, 31)
+    }
+    assert between(7, 7, 7, 7) == px(7, 7, 1, 1)
+}
+
+test "each pixel makes the round trip at integer and fractional scales" {
+    // Image pixels, window points: scale 1, 2, 1.25, 1.5, 1.75, 3 and a reduced picture.
+    for (count, len) in [(3456i64, 3456.0f32), (3840, 1920.0), (3840, 3072.0), (3840, 2560.0), (2880, 1646.0), (3840, 1280.0), (3456, 960.0)] {
+        let m = Map { src: px(100, 0, count, count), at: spot(0.0, 0.0, len, len) }
+        for x in 100..(100 + count) {
+            let left = m.point(x, x)
+            let next = m.point(x + 1, x + 1)
+            let (at_edge, _) = m.pixel(left)
+            assert at_edge == x || left.x == len - 1.0
+            let center = (left.x + next.x) / 2.0
+            let (mid, mid_y) = m.pixel(pt(center, center))
+            // The point one before the edge belongs to the last pixel. See `pixel_on`.
+            assert (mid == x && mid_y == x - 100) || center == len - 1.0
+        }
+    }
+}
+
+test "the pointer reaches the first and the last pixel" {
+    for (count, len) in [(1920i64, 1920.0f32), (3840, 1920.0), (3840, 2560.0), (2880, 1646.0), (3456, 960.0)] {
+        let m = Map { src: px(0, 0, count, count), at: spot(0.0, 0.0, len, len) }
+        assert m.pixel(pt(0.0, 0.0)) == (0, 0)
+        // The compositor stops the pointer at one point before the edge.
+        assert m.pixel(pt(len - 1.0, len - 1.0)) == (count - 1, count - 1)
+        assert m.pixel(pt(len, len)) == (count - 1, count - 1)
+        assert m.pixel(pt(-50.0, len + 50.0)) == (0, count - 1)
+        let all = m.spot(m.src)
+        assert all == spot(0.0, 0.0, len, len)
+    }
+}
+
+test "a fitted picture keeps its shape and its edges" {
+    let m = fitted(px(0, 0, 4000, 1000), 1000.0, 1000.0)
+    assert m.at == spot(0.0, 375.0, 1000.0, 250.0)
+    assert m.pixel(pt(500.0, 0.0)) == (2000, 0)
+    assert m.pixel(pt(500.0, 999.0)) == (2000, 999)
+    assert m.pixel(pt(500.0, 500.0)) == (2000, 500)
+}
+
+test "one output shows the full picture" {
+    let m = map_for([spot(0.0, 0.0, 1728.0, 1080.0)], 1728.0, 1080.0, 3456, 2160)
+    assert m == Map { src: px(0, 0, 3456, 2160), at: spot(0.0, 0.0, 1728.0, 1080.0) }
+    // The compositor can round a fractional output size.
+    let f = map_for([spot(0.0, 0.0, 2194.0, 1234.0)], 2194.0, 1234.0, 3840, 2160)
+    assert f.src == px(0, 0, 3840, 2160)
+}
+
+test "two outputs show their own part of the picture" {
+    // A 4K output at scale 2 beside a 1080p output that is lower. The picture has scale 2.
+    let a = spot(0.0, 0.0, 1920.0, 1080.0)
+    let b = spot(1920.0, 200.0, 1920.0, 1080.0)
+    let on_a = map_for([a, b], 1920.0, 1080.0, 7680, 2560)
+    let on_b = map_for([b, a], 1920.0, 1080.0, 7680, 2560)
+    assert on_a.src == px(0, 0, 3840, 2160)
+    assert on_b.src == px(3840, 400, 3840, 2160)
+    assert on_b.at == spot(0.0, 0.0, 1920.0, 1080.0)
+    assert on_b.pixel(pt(0.0, 0.0)) == (3840, 400) && on_b.pixel(pt(1919.0, 1079.0)) == (7679, 2559)
+}
+
+test "an output at a negative position works" {
+    let left = spot(-1280.0, 0.0, 1280.0, 1024.0)
+    let main = spot(0.0, 0.0, 1920.0, 1080.0)
+    assert map_for([left, main], 1280.0, 1024.0, 3200, 1080).src == px(0, 0, 1280, 1024)
+    assert map_for([main, left], 1920.0, 1080.0, 3200, 1080).src == px(1280, 0, 1920, 1080)
+}
+
+test "an unknown layout shows the full picture, fitted" {
+    let whole = px(0, 0, 3840, 1080)
+    assert map_for([], 1920.0, 1080.0, 3840, 1080).src == whole
+    // The picture has two outputs, but the host knows only one.
+    assert map_for([spot(0.0, 0.0, 1920.0, 1080.0)], 1920.0, 1080.0, 3840, 1080) == fitted(whole, 1920.0, 1080.0)
+    // The window does not cover its output.
+    assert map_for([spot(0.0, 0.0, 3840.0, 1080.0)], 1000.0, 700.0, 3840, 1080).src == whole
+    assert map_for([spot(0.0, 0.0, 0.0, 0.0)], 1000.0, 700.0, 3840, 1080).src == whole
+}
+
+test "each grip moves only its own edges" {
+    let a = px(100, 100, 50, 40)
+    for (g, want) in [
+        (Grip.NW, px(110, 105, 40, 35)), (Grip.N, px(100, 105, 50, 35)), (Grip.NE, px(100, 105, 60, 35)),
+        (Grip.E, px(100, 100, 60, 40)), (Grip.SE, px(100, 100, 60, 45)), (Grip.S, px(100, 100, 50, 45)),
+        (Grip.SW, px(110, 100, 40, 45)), (Grip.W, px(110, 100, 40, 40)),
+    ] {
+        assert resized(a, g, 200, 200, 210, 205, IMG) == want
+        assert resized(a, g, 200, 200, 200, 200, IMG) == a
+    }
+}
+
+test "a grip can cross the other edge" {
+    let a = px(100, 100, 50, 40)
+    assert resized(a, .W, 100, 0, 170, 0, IMG) == px(150, 100, 20, 40)
+    assert resized(a, .E, 149, 0, 79, 0, IMG) == px(80, 100, 20, 40)
+    assert resized(a, .N, 0, 100, 0, 160, IMG) == px(100, 140, 50, 20)
+    assert resized(a, .S, 0, 139, 0, 79, IMG) == px(100, 80, 50, 20)
+    assert resized(a, .SE, 149, 139, 89, 69, IMG) == px(90, 70, 10, 30)
+}
+
+test "a resize never gives an empty area" {
+    let a = px(100, 100, 50, 40)
+    assert resized(a, .W, 100, 0, 150, 0, IMG) == px(149, 100, 1, 40)
+    assert resized(a, .E, 150, 0, 100, 0, IMG) == px(100, 100, 1, 40)
+}
+
+test "a resize reaches the border from any grab point" {
+    let a = px(100, 100, 50, 40)
+    // The user took the edge from inside and from outside.
+    assert resized(a, .SE, 143, 133, 399, 299, IMG) == px(100, 100, 300, 200)
+    assert resized(a, .SE, 156, 146, 399, 299, IMG) == px(100, 100, 300, 200)
+    assert resized(a, .NW, 106, 106, 0, 0, IMG) == px(0, 0, 150, 140)
+    assert resized(a, .NW, 94, 94, 0, 0, IMG) == px(0, 0, 150, 140)
+    let far = px(500, 10, 20, 20)
+    assert resized(far, .W, 500, 10, 450, 10, px(450, 0, 100, 100)) == px(450, 10, 70, 20)
+}
+
+test "a move keeps the size and stops at each border" {
+    let a = px(100, 100, 50, 40)
+    assert shifted(a, 5, -7, IMG) == px(105, 93, 50, 40)
+    assert shifted(a, -999, -999, IMG) == px(0, 0, 50, 40)
+    assert shifted(a, 999, 999, IMG) == px(350, 260, 50, 40)
+    assert shifted(IMG, 10, 10, IMG) == IMG
+    assert shifted(px(460, 10, 20, 20), -99, 0, px(450, 0, 100, 100)) == px(450, 10, 20, 20)
+}
+
+test "each grip and each edge has a target" {
+    let r = spot(100.0, 100.0, 200.0, 100.0)
+    for g in GRIPS { assert grip_at(r, g.center(r)) == .Some(g) }
+    assert grip_at(r, pt(150.0, 97.0)) == .Some(.N)
+    assert grip_at(r, pt(302.0, 130.0)) == .Some(.E)
+    assert grip_at(r, pt(200.0, 150.0)) is .None
+    assert grip_at(r, pt(80.0, 150.0)) is .None
+}
+
+test "a tiny selection still has an inside" {
+    let r = spot(100.0, 100.0, 6.0, 6.0)
+    assert grip_at(r, pt(103.0, 103.0)) is .None
+    assert grip_at(r, pt(95.0, 95.0)) == .Some(.NW)
+    assert grip_at(r, pt(103.0, 110.0)) == .Some(.S)
+}
