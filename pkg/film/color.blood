@@ -1,0 +1,53 @@
+/// Pixels. All output pixels are opaque RGBA, so no function here keeps an alpha.
+namespace film
+
+@inline
+priv fn put(mut px: [u8], at: u64, v: u32) {
+    px[at] = v.to_u8()
+    px[at + 1] = (v >> 8).to_u8()
+    px[at + 2] = (v >> 16).to_u8()
+    px[at + 3] = (v >> 24).to_u8()
+}
+
+/// The opaque color as one little-endian word.
+fn Color.word(c: Color) -> u32 { c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | 0xff00_0000 }
+
+/// Fill a run of pixels with one color.
+priv fn fill_run(mut run: [u8], v: u32) {
+    let i: u64 = 0
+    while i + 4 <= run.len() {
+        put(mut run, i, v)
+        i += 4
+    }
+}
+
+/// Mix `color` into an opaque pixel. `cover` is 0 to 256.
+@inline @overflow(wrap)
+priv fn mix(mut px: [u8], at: u64, color: u32, cover: u32) {
+    let old = std.bytes.load_u32_le(px, at)
+    let rest = 256 - cover
+    let rb = (((color & 0xff_00ff) * cover + (old & 0xff_00ff) * rest + 0x80_0080) >> 8) & 0xff_00ff
+    let g = (((color & 0xff00) * cover + (old & 0xff00) * rest + 0x8000) >> 8) & 0xff00
+    put(mut px, at, rb | g | 0xff00_0000)
+}
+
+/// Mix `color` into a pixel. `share` is 0 to 1.
+@inline
+priv fn mix_part(mut px: [u8], at: u64, color: u32, share: f32) {
+    let cover = (share * 256.0 + 0.5).to_u32()
+    if cover > 0 { mix(mut px, at, color, std.num.min(cover, 256)) }
+}
+
+/// Remove the alpha: a clear pixel becomes black.
+priv fn on_black(mut px: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        let a = px[i + 3].to_u32()
+        if a != 255 {
+            let v = std.bytes.load_u32_le(px, i)
+            put(mut px, i, 0xff00_0000)
+            mix(mut px, i, v, (a * 256 + 127) / 255)
+        }
+        i += 4
+    }
+}

@@ -1,0 +1,180 @@
+/// The pointer on the timeline: seek, select, trim, move, scroll and zoom.
+namespace reel
+
+/// The distance that starts a move of a piece.
+priv const MOVE_START: f32 = 6.0
+/// The end of a piece must go so far after the end of the recording to make a freeze. So a quick trim makes none.
+priv const HOLD_START: f32 = 16.0
+
+fn CutterState.line_update(mut s: CutterState, m: CutMsg) {
+    match m {
+        .LineDown { x, y } => s.line_down(x, y)
+        .LineMenu { x, y } => {
+            let found = s.hit(x, y)
+            if found is .Span { .. } { return }
+            if found.piece() is .Some(id) { s.pick(id) }
+            s.sizes = false
+            s.menu = .Some((x + TRACK_PAD, s.h - s.line_h() + y))
+        }
+        .LineMove { x } => s.line_move(x)
+        .LineWheel { x, by, zoom } => if s.drag == .None {
+            if zoom { s.zoom_by((by.to_f64() * -0.004).exp(), x) } else { s.scroll_by(by.to_f64()) }
+        }
+        .Zoom { factor } => {
+            let x = s.lane().x_of(s.now_us())
+            s.zoom_by(factor, if x >= 0.0 && x <= s.track_w() { x } else { s.track_w() / 2.0 })
+        }
+        .Up => s.line_up()
+        _ => {}
+    }
+}
+
+/// Selects a piece. A piece alone needs no selection.
+priv fn CutterState.pick(mut s: CutterState, id: u64) {
+    s.selected = if s.project.pieces.len() > 1 { id } else { 0 }
+    s.picked = .None
+}
+
+priv fn CutterState.grab(s: CutterState, id: u64) -> Option<Grab> {
+    let .Some(piece) = s.project.piece(id) else { return .None }
+    for a in s.line.slots { if a.id == id { return .Some(Grab { piece, play_us: a.play_us, hold_us: a.hold_us }) } }
+    .None
+}
+
+priv fn CutterState.seek_x(mut s: CutterState, x: f32) {
+    s.seek(film.frame_at(std.f64.max(s.lane().us(x), 0.0).to_u64(), s.clip.fps))
+}
+
+priv fn CutterState.line_down(mut s: CutterState, x: f32, y: f32) {
+    let l = s.lane()
+    s.tag += 1
+    s.menu = .None
+    let found = s.hit(x, y)
+    match found {
+        .Ruler => {
+            s.resume = s.playing
+            s.drag = .Seek
+            s.seek_x(x)
+        }
+        .Piece { id } => {
+            s.resume = s.playing
+            s.pick(id)
+            s.drag = if s.line.slots.len() > 1 { .Piece { id, from: x, x, moves: false } } else { .Seek }
+            s.seek_x(x)
+        }
+        .Start { id } | .End { id } | .Gap { id } => {
+            let .Some(slot) = s.grab(id) else { return }
+            s.pause()
+            s.pick(id)
+            s.frozen = .Some(l)
+            s.shift = 0.0
+            let end = slot.hold_us + slot.piece.hold_ms * 1000
+            s.drag = if found is .End { .. } { .End { slot, off: x - l.x_of(end) } }
+                else if found is .Start { .. } { .Start { slot, off: x - l.x_of(slot.play_us) } }
+                else { .Gap { slot, off: x - l.x_of(slot.play_us) } }
+        }
+        .Chip { id } => s.pick(id)
+        .Span { what, edge } => s.span_down(what, edge, x)
+        .Bar => s.drag = .Bar { from: x, scroll: l.scroll }
+    }
+}
+
+priv fn CutterState.line_move(mut s: CutterState, x: f32) {
+    match s.drag {
+        .Seek => s.seek_x(x)
+        .Start { slot, off } => s.drag_start(slot, x - off)
+        .End { slot, off } => s.drag_end(slot, x - off)
+        .Gap { slot, off } => s.drag_gap(slot, x - off)
+        .Piece { id, from, moves, .. } => s.drag = .Piece { id, from, x, moves: moves || (x - from).abs() > MOVE_START }
+        .Bar { from, scroll } => if s.bar() is .Some((_, size)) {
+            let l = s.lane()
+            let free = std.f32.max(s.track_w() - size, 1.0)
+            let (lead, tail) = s.removed()
+            let hidden = (lead + s.line.length_us.to_f64() + tail) * l.scale - s.track_w().to_f64()
+            s.scroll = scroll + (x - from).to_f64() / free.to_f64() * hidden
+            s.scroll = s.lane().scroll
+        }
+        .Span { span, from, moves } => if moves || (x - from).abs() > 2.0 {
+            s.span_move(span, x)
+            s.drag = .Span { span, from, moves: true }
+        }
+        .None | .Crop { .. } | .Aim { .. } | .Area { .. } | .Draw { .. } => {}
+    }
+}
+
+priv fn CutterState.line_up(mut s: CutterState) {
+    if s.drag is .Piece { id, x, moves, .. } && moves {
+        let (to, _) = s.drop_at(id, x)
+        let _ = s.edit() { mut p => p.move_to(id, to) }
+        for a in s.line.slots { if a.id == id { s.at = film.first_frame(a.play_us, s.clip.fps) } }
+    } else if s.drag is .Seek | .Piece { .. } && s.resume {
+        s.play()
+    }
+    if s.frozen is .Some(_) {
+        // The scale can change now. The pieces after the edge stay at their places, if it is possible.
+        let old = s.lane()
+        s.frozen = .None
+        s.shift = 0.0
+        let (lead, _) = s.removed()
+        if s.zoom != 0.0 { s.scroll = old.scroll + (lead - old.lead) * old.scale }
+        s.scroll = s.lane().scroll
+    }
+    s.drag = .None
+    s.count_rows()
+    s.resume = false
+}
+
+/// The scale at the start of the drag.
+priv fn CutterState.base(s: CutterState) -> Lane { s.frozen ?? s.lane() }
+
+/// The nearest edge between two frames of the recording, up to its end.
+priv fn CutterState.nearest(s: CutterState, us: f64) -> u64 {
+    std.num.min((std.f64.max(us, 0.0) * s.clip.fps / 1_000_000.0 + 0.5).to_u64(), s.clip.frames())
+}
+
+/// Moves the start of a piece. Its right end stays at its place in the window.
+priv fn CutterState.drag_start(mut s: CutterState, g: Grab, x: f32) {
+    let fps = s.clip.fps
+    let old = film.exact_us(g.piece.start, fps).to_f64()
+    let us = old + (s.base().us(x) - g.play_us.to_f64()) * g.piece.speed
+    let ms = film.frame_ms(s.nearest(us), fps)
+    let _ = s.edit() { mut p => p.trim_start(g.piece.id, ms) }
+    let .Some(a) = s.project.piece(g.piece.id) else { return }
+    s.shift = (film.exact_us(a.start, fps).to_f64() - old) / a.speed
+    s.at = film.first_frame(g.play_us, fps)
+}
+
+/// Moves the end of a piece. After the end of the recording, the last frame stays.
+priv fn CutterState.drag_end(mut s: CutterState, g: Grab, x: f32) {
+    let fps = s.clip.fps
+    let id = g.piece.id
+    let l = s.base()
+    let us = l.us(x) - g.play_us.to_f64()
+    let from = film.exact_us(g.piece.start, fps).to_f64()
+    // A piece that has a freeze keeps its end until the freeze is gone.
+    let full = if g.piece.hold_ms > 0 { g.piece.end } else { s.project.source.length_ms }
+    let still = us - (film.exact_us(full, fps).to_f64() - from) / g.piece.speed
+    let least = if g.piece.hold_ms > 0 { 0.0 } else { HOLD_START.to_f64() / l.scale }
+    let _ = if still > least {
+        let ms = film.frame_ms((still * fps / 1_000_000.0 + 0.5).to_u64(), fps)
+        s.edit() { mut p =>
+            let cut = p.trim_end(id, full)
+            p.set_hold(id, ms) || cut
+        }
+    } else {
+        let ms = film.frame_ms(s.nearest(from + us * g.piece.speed), fps)
+        s.edit() { mut p =>
+            let cut = p.trim_end(id, ms)
+            p.set_hold(id, 0) || cut
+        }
+    }
+    for a in s.line.slots { if a.id == id { s.at = std.num.max(film.first_frame(a.end_us, fps), 1) - 1 } }
+}
+
+/// Changes the empty time before a piece.
+priv fn CutterState.drag_gap(mut s: CutterState, g: Grab, x: f32) {
+    let fps = s.clip.fps
+    let us = g.piece.gap_before_ms.to_f64() * 1000.0 + s.base().us(x) - g.play_us.to_f64()
+    let ms = film.frame_ms((std.f64.max(us, 0.0) * fps / 1_000_000.0 + 0.5).to_u64(), fps)
+    let _ = s.edit() { mut p => p.set_gap(g.piece.id, if ms < 100 { 0 } else { ms }, g.piece.gap) }
+}

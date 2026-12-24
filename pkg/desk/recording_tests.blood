@@ -1,0 +1,82 @@
+namespace desk
+
+test "the video only gets smaller and keeps its shape" {
+    assert video_size(1920, 1080, 0) == (1920, 1080)
+    assert video_size(1920, 1080, 1080) == (1920, 1080)
+    assert video_size(1920, 1080, 480) == (854, 480)
+    assert video_size(1080, 1920, 720) == (720, 1280)
+    assert video_size(3024, 1964, 1440) == (2218, 1440)
+    assert video_size(501, 301, 0) == (500, 300)
+}
+
+test "the bit rate follows the size, the rate and the quality" {
+    assert video_bitrate(.High, 1920, 1080, 30) == 8_087_040
+    assert video_bitrate(.Balanced, 1920, 1080, 30) < video_bitrate(.High, 1920, 1080, 30)
+    assert video_bitrate(.Ultra, 1920, 1080, 30) > video_bitrate(.High, 1920, 1080, 30)
+    assert video_bitrate(.High, 1920, 1080, 60) > 11_000_000 && video_bitrate(.High, 1920, 1080, 60) < 12_000_000
+    assert video_bitrate(.High, 64, 64, 15) == 1_500_000
+    assert video_bitrate(.Ultra, 16384, 16384, 60) == 80_000_000
+}
+
+test "mono, one program and a hardware encoder in the pipeline" {
+    let r = Recording { output: "a.mp4", mic: true, mic_device: "usb", system_audio: true, hub: "h", mono: true, encoder: "vah264enc", width: 854, height: 480 }
+    let line = std.text.join(record_argv(r)?, " ")
+    assert line.contains("pulsesrc provide-clock=false slave-method=skew device=usb")
+    assert line.contains("pipewiresrc autoconnect=false")
+    assert line.contains("node.name=h-take")
+    assert line.contains("wave=silence")
+    // No source gives a clock, so the pipeline uses the steady one of the system.
+    assert line.replace("provide-clock=false", "").len() + 3 * "provide-clock=false".len() == line.len()
+    assert line.contains("channels=1 ! avenc_aac")
+    assert line.contains("width=854,height=480")
+    assert line.contains("vah264enc") && !line.contains("openh264enc")
+    // No other sound.
+    let one = std.text.join(record_argv(Recording { output: "a.mp4", system_audio: true, hub: "h" })?, " ")
+    assert !one.contains("pulsesrc") && one.contains("audiomixer")
+}
+
+test "pw-dump gives the microphones and the programs" {
+    let text = """
+[
+ {"id":1,"type":"PipeWire:Interface:Core","info":{"cookie":1}},
+ {"id":2,"info":{"props":{"media.class":"Audio/Source","node.name":"usb","node.description":"Yeti","object.serial":2}}},
+ {"id":3,"info":{"props":{"media.class":"Audio/Source/Internal","node.name":"raw","object.serial":3}}},
+ {"id":4,"info":{"props":{"media.class":"Audio/Sink","node.name":"speaker","object.serial":4}}},
+ {"id":5,"info":{"props":{"media.class":"Stream/Output/Audio","node.name":"f","application.name":"Firefox","object.serial":50}}},
+ {"id":6,"info":{"props":{"media.class":"Stream/Output/Audio","node.name":"filter","object.serial":60}}},
+ {"id":7,"info":{"props":{"media.class":"Stream/Output/Audio","node.name":"f2","application.name":"Firefox","object.serial":70}}},
+ {"id":8,"info":null}
+]
+"""
+    let d = parse_sound_devices(text)?
+    assert d.mics == [Mic { name: "usb", label: "Yeti" }]
+    assert d.apps.len() == 1 && d.streams("Firefox") == [50u32, 70]
+    assert d.streams("Spotify").len() == 0
+    assert d.mic_label("usb") == .Some("Yeti") && d.mic_label("gone").is_none()
+}
+
+test "levels and free space" {
+    assert parse_level("x rms=(GValueArray)< -5.0 >, peak=(GValueArray)< -30.0, -30.0 >;") == .Some(0.5)
+    assert parse_level("peak=(GValueArray)< -700 >;") == .Some(0.0)
+    assert parse_level("state-changed").is_none()
+    assert meter_argv([["pulsesrc"]]).contains("level")
+    assert meter_argv([["a"], ["b"]]).contains("audiomixer")
+    assert parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 50 2097152 3% /a b\n") == .Some(2048u64)
+    assert parse_df("").is_none()
+}
+
+test "an older settings file keeps its choice for the editor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/settings.json"
+        std.sys.write_text(path, "{\"after_edit\": false, \"record_fps\": 60}")?
+        let s = load_settings(path).settings
+        assert !s.opens_editor() && s.record_quiet && s.record_quality == .High
+        assert s.record_mic_device == "" && s.hotkey_pause == "<Control><Shift><Alt>p"
+        s.record_edit = .Some(true)
+        assert s.opens_editor()
+        save_settings(path, s)?
+        assert load_settings(path).settings == s
+    }
+}

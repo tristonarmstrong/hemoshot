@@ -37,7 +37,6 @@ test "settings: missing, save, load, mode, broken" {
         let partial = load_settings(path)
         assert partial.error.is_none()
         assert partial.settings.jpeg_quality == 100
-        assert partial.settings.record_fps == 30
 
         std.sys.write_text(path, "{ not json")?
         let broken = load_settings(path)

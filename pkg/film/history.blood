@@ -1,0 +1,50 @@
+namespace film
+
+/// Undo and redo. Each entry is a full project, and the newest entry is last.
+@derive(Eq) pub struct History {
+    priv past: Vec<Project> = []
+    priv future: Vec<Project> = []
+    priv limit: u64 = 100
+    priv tag: u64 = 0
+}
+
+/// `limit` is the largest number of undo steps. Zero means one step.
+pub fn History.new(limit: u64) -> History { History { limit: std.num.max(limit, 1) } }
+
+/// Save `p` before a change. This clears redo.
+/// Pushes with the same `tag` make one undo step, so use one new tag for each drag. Zero never merges.
+pub fn History.push(mut h: History, p: Project, tag: u64) {
+    h.future.clear()
+    if tag != 0 && tag == h.tag && !h.past.is_empty() { return }
+    h.tag = tag
+    if h.past.len() >= h.limit { let _ = h.past.try_remove(0) }
+    h.past.push(p.clone())
+}
+
+/// Go back one step. Steps that changed nothing are skipped. False means that nothing was left.
+pub fn History.undo(mut h: History, mut p: Project) -> bool { step(mut h.past, mut h.future, mut h.tag, mut p) }
+
+/// Do the last undone change again.
+pub fn History.redo(mut h: History, mut p: Project) -> bool { step(mut h.future, mut h.past, mut h.tag, mut p) }
+
+priv fn step(mut from: Vec<Project>, mut to: Vec<Project>, mut tag: u64, mut p: Project) -> bool {
+    tag = 0
+    while (try from.pop()).ok() is .Some(other) {
+        if other != p {
+            to.push(std.mem.replace(mut p, other.clone()))
+            return true
+        }
+    }
+    false
+}
+
+pub fn History.can_undo(h: History) -> bool { !h.past.is_empty() }
+
+pub fn History.can_redo(h: History) -> bool { !h.future.is_empty() }
+
+/// Forget all steps, for example when a new video opens.
+pub fn History.clear(mut h: History) {
+    h.past.clear()
+    h.future.clear()
+    h.tag = 0
+}

@@ -10,6 +10,8 @@ const SOFT: u32 = 0xb4b4bc
 const FAINT: u32 = 0x85858f
 /// The text of something that the user cannot use now.
 const DEAD: u32 = 0x55555c
+/// A good sound level.
+const GOOD: u32 = 0x4cd07d
 /// Red text on a dark ground.
 const ROSE: u32 = 0xff7a72
 

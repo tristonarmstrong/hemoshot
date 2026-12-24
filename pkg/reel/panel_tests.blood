@@ -1,0 +1,299 @@
+/// The pages of the side panel without a window: zooms, hidden areas, the frame, the pointer and the presets.
+namespace reel
+
+priv fn with_track(mut s: CutterState, apart: bool) {
+    let samples: Vec<film.Sample> = []
+    for i in 0u64..100 { samples.push(film.Sample { at: i * 100, x: (100 + i * 15).to_f32(), y: 300.0 }) }
+    s.set_track(film.PointerTrack { samples, clicks: [film.Click { at: 2000, x: 400.0, y: 300.0 }, film.Click { at: 7000, x: 1150.0, y: 300.0 }] }, apart)
+}
+
+priv fn zoom_now(s: CutterState) -> film.Zoom { s.picked_zoom() ?? film.Zoom {} }
+
+priv fn area_now(s: CutterState) -> film.Region { s.picked_region() ?? film.Region {} }
+
+/// A drag on the lane at the height `y`.
+priv fn pull_at(mut s: CutterState, y: f32, from: f32, to: f32) {
+    s.update(.LineDown { x: from, y })
+    for i in 1u32..5 { s.update(.LineMove { x: from + (to - from) * i.to_f32() / 4.0 }) }
+    s.update(.Up)
+}
+
+/// A drag on the picture, in parts of the picture.
+priv fn draw_at(mut s: CutterState, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let r = s.view()
+    s.update(.ViewDown { x: r.x + r.w * x0, y: r.y + r.h * y0 })
+    for i in 1u32..5 {
+        let k = i.to_f32() / 4.0
+        s.update(.ViewMove { x: r.x + r.w * (x0 + (x1 - x0) * k), y: r.y + r.h * (y0 + (y1 - y0) * k) })
+    }
+    s.update(.Up)
+}
+
+test "add, move, trim and delete a zoom on the timeline" {
+    let s = cutter()
+    s.seek(60)
+    s.update(.Span { tool: .AddZoom })
+    let z = zoom_now(s)
+    // Without pointer data, the zoom has a fixed place, and the user can choose it at once.
+    assert z.start == 2000 && z.end == 5000 && z.aim == .Fixed && z.style.level == 2.0 && s.tab == .Zoom && s.stage_kind() == .Aim
+    let y = (s.zooms_y() ?? 0.0) + 5.0
+    let mid = x_at(s, 105)
+    pull_at(mut s, y, mid, mid + s.track_w() * 0.2)
+    assert zoom_now(s).start == 4000 && zoom_now(s).end == 7000
+    // The right edge, then a drag far after the end.
+    pull_at(mut s, y, x_at(s, 210) - 2.0, x_at(s, 240) - 2.0)
+    assert zoom_now(s).start == 4000 && zoom_now(s).end == 8000
+    pull_at(mut s, y, x_at(s, 200), 5000.0)
+    assert zoom_now(s).start == 6000 && zoom_now(s).end == 10_000
+    // Each drag is one step.
+    s.update(.Undo)
+    s.update(.Undo)
+    s.update(.Undo)
+    assert zoom_now(s).start == 2000 && zoom_now(s).end == 5000
+    // A second one at the same place selects the first one.
+    s.seek(90)
+    s.update(.Span { tool: .AddZoom })
+    assert s.project.zooms.len() == 1
+    s.seek(250)
+    s.update(.Span { tool: .AddZoom })
+    assert s.project.zooms.len() == 2 && zoom_now(s).end == 10_000
+    // A zoom does not go over the one beside it.
+    pull_at(mut s, y, x_at(s, 270), 0.0)
+    assert zoom_now(s).start == 5000
+    tool(mut s, .Delete)
+    assert s.project.zooms.len() == 1 && s.picked == .None && s.project.pieces.len() == 1
+}
+
+test "the place of a fixed zoom stays in the picture" {
+    let s = cutter()
+    s.update(.Span { tool: .AddZoom })
+    draw_at(mut s, 0.5, 0.5, 0.6, 0.4)
+    let z = zoom_now(s)
+    assert (z.x - 0.6).abs() < 0.005 && (z.y - 0.4).abs() < 0.005
+    // A click outside the box brings it there, but not over the edge.
+    draw_at(mut s, 0.99, 0.99, 0.99, 0.99)
+    assert (zoom_now(s).x - 0.75).abs() < 0.001 && (zoom_now(s).y - 0.75).abs() < 0.001
+    s.update(.Undo)
+    assert (zoom_now(s).x - 0.6).abs() < 0.005
+    s.update(.Escape)
+    assert !s.aiming && s.stage_kind() == .Output && s.picked != .None
+}
+
+test "one style for all zooms" {
+    let s = cutter()
+    s.update(.Span { tool: .AddZoom })
+    s.seek(200)
+    s.update(.Span { tool: .AddZoom })
+    let z = zoom_now(s)
+    s.update(.Edit { change: .Zoom { z: film.Zoom { style: film.ZoomStyle { level: 3.5, smooth: false }, ..z } }, first: true })
+    s.update(.Span { tool: .ForAll })
+    for o in s.project.zooms { assert o.style.level == 3.5 && !o.style.smooth }
+    assert s.project.zoom_style.level == 3.5
+    s.update(.Span { tool: .ResetZoom })
+    assert zoom_now(s).style == film.ZoomStyle {}
+}
+
+test "automatic zooms are one step" {
+    let s = cutter()
+    s.update(.Span { tool: .AddZoom })
+    s.update(.Span { tool: .AutoZoom })
+    assert s.project.zooms.len() == 1
+    with_track(mut s, false)
+    s.update(.Span { tool: .AutoZoom })
+    assert s.project.zooms.len() == 2 && s.project.zooms[0].aim == .Follow
+    s.update(.Undo)
+    assert s.project.zooms.len() == 1 && s.project.zooms[0].aim == .Fixed
+}
+
+test "draw, move and resize a hidden area" {
+    let s = cutter()
+    s.update(.Tab { tab: .Hide })
+    // A click is not an area.
+    draw_at(mut s, 0.5, 0.5, 0.5, 0.5)
+    assert s.project.regions.is_empty() && s.stage_kind() == .Hide
+    draw_at(mut s, 0.2, 0.2, 0.4, 0.5)
+    let r = area_now(s)
+    assert (r.x - 0.2).abs() < 0.004 && (r.w - 0.2).abs() < 0.006 && (r.h - 0.3).abs() < 0.006
+    // The safest cover, in the full recording.
+    assert r.cover == .Solid && r.start == 0 && r.end == 10_000
+    draw_at(mut s, 0.3, 0.35, 0.5, 0.35)
+    assert (area_now(s).x - 0.4).abs() < 0.006 && (area_now(s).w - r.w).abs() < 0.001
+    // The lower right corner.
+    draw_at(mut s, 0.6, 0.5, 0.8, 0.9)
+    assert (area_now(s).w - 0.4).abs() < 0.006 && (area_now(s).h - 0.7).abs() < 0.006
+    assert s.project.regions.len() == 1
+    s.update(.Undo)
+    s.update(.Undo)
+    s.update(.Undo)
+    assert s.project.regions.is_empty() && s.picked == .None && !s.past.can_undo()
+}
+
+test "the time of a hidden area" {
+    let s = cutter()
+    s.update(.Tab { tab: .Hide })
+    draw_at(mut s, 0.2, 0.2, 0.4, 0.5)
+    s.seek(60)
+    s.update(.Span { tool: .StartHere })
+    s.seek(149)
+    s.update(.Span { tool: .EndHere })
+    let r = area_now(s)
+    assert r.start == 2000 && r.end == 5000 && s.is_now(r)
+    s.seek(150)
+    assert !s.is_now(r)
+    s.seek(59)
+    assert !s.is_now(r)
+    // An end before the start hides from the start of the recording.
+    s.seek(29)
+    s.update(.Span { tool: .EndHere })
+    assert area_now(s).start == 0 && area_now(s).end == 1000
+    let y = (s.regions_y() ?? 0.0) + 5.0
+    pull_at(mut s, y, x_at(s, 15), x_at(s, 45))
+    assert area_now(s).start == 1000 && area_now(s).end == 2000
+    // Two pieces with the same part of the recording show the area two times.
+    tool(mut s, .Duplicate)
+    assert s.blocks(s.lane()).len() == 2
+    s.update(.Span { tool: .Pick { id: r.id } })
+    assert s.is_now(area_now(s))
+}
+
+test "areas at the same time are in different rows" {
+    let s = cutter()
+    let one = film.Region { start: 0, end: 5000, w: 0.1, h: 0.1 }
+    let _ = s.edit() { mut p =>
+        let _ = p.add_region(one)
+        let _ = p.add_region(film.Region { start: 1000, end: 3000, ..one })
+        let _ = p.add_region(film.Region { start: 6000, end: 9000, ..one })
+        true
+    }
+    assert s.area_rows() == [0u64, 1, 0] && s.regions_h() > EXTRA_H
+    let ids = [s.project.regions[1].id, s.project.regions[2].id]
+    for id in ids { s.update(.Span { tool: .RemoveArea { id } }) }
+    assert s.project.regions.len() == 1 && s.regions_h() == EXTRA_H
+    s.update(.Undo)
+    s.update(.Undo)
+    assert s.project.regions.len() == 3
+}
+
+test "a background makes space, and a slider is one step" {
+    let s = cutter()
+    s.update(.Edit { change: .Frame { f: with_space(s.project.frame, .Gradient) }, first: true })
+    assert s.project.frame.fill == .Gradient && s.project.frame.padding > 0.0
+    for i in 0u32..10 { s.update(.Edit { change: s.frame_with() { mut f => f.padding = i.to_f32() / 40.0 }, first: i == 0 }) }
+    s.update(.Undo)
+    assert s.project.frame.padding == with_space(film.Frame {}, .Color).padding
+    // The space of the user stays.
+    let own = film.Frame { padding: 0.2, ..film.Frame {} }
+    assert with_space(own, .Color).padding == 0.2 && with_space(own, .Color).radius == 0.0
+}
+
+test "the stops of a gradient" {
+    let all = gradients()
+    assert all.len() == 16
+    for i in 0..all.len() { for k in 0..i { assert all[i] != all[k] } }
+    let s = cutter()
+    s.tab = .Frame
+    s.update(.Edit { change: s.frame_with() { mut f =>
+        f.fill = .Gradient
+        f.gradient = all[8].clone()
+    }, first: true })
+    s.update(.Stop { op: .Add, first: true })
+    assert s.project.frame.gradient.stops.len() == 4 && s.stop == 1 && s.project.frame.gradient.stops[1].at == 0.25
+    // The color goes to the selected stop, and the stop keeps it over the others.
+    s.update(.Color { c: color_of(0x123456) })
+    s.update(.Stop { op: .Place { at: 0.9 }, first: true })
+    assert s.stop == 2 && color_word(s.project.frame.gradient.stops[2].color) == 0x123456
+    s.update(.Stop { op: .Flip, first: true })
+    assert s.stop == 1 && (s.project.frame.gradient.stops[1].at - 0.1).abs() < 0.001 && color_word(s.color_now()) == 0x123456
+    for i in 0u32..5 { s.update(.Stop { op: .Remove, first: true }) }
+    assert s.project.frame.gradient.stops.len() == 2
+    for i in 0u32..12 { s.update(.Stop { op: .Add, first: true }) }
+    assert s.project.frame.gradient.stops.len() == film.MOST_STOPS
+}
+
+test "colors and sizes as text" {
+    assert parse_hex("#1a2B3c") == .Some(color_of(0x1a2b3c)) && parse_hex("fff") == .Some(color_of(0xffffff))
+    assert parse_hex("12345") is .None && parse_hex("ggg") is .None
+    let s = cutter()
+    s.tab = .Frame
+    s.update(.Edit { change: s.frame_with() { mut f => f.fill = .Color }, first: true })
+    s.update(.Type { field: .Hex, id: ui.key("x") })
+    for t in ["0", "00", "00f", "00ff", "00ff0", "00ff00"] { s.update(.Typed { text: t.clone() }) }
+    s.update(.TypeEnd { keep: true })
+    assert color_word(s.project.frame.color) == 0x00ff00 && s.typed is .None
+    // All letters together are one step.
+    s.update(.Undo)
+    assert s.project.frame.color == film.Frame {}.color
+    s.update(.Edit { change: s.frame_with() { mut f => f.aspect = .Custom }, first: true })
+    s.update(.Type { field: .Width, id: ui.key("x") })
+    s.update(.Typed { text: "1080" })
+    s.update(.Type { field: .Height, id: ui.key("x") })
+    s.update(.Typed { text: "1920" })
+    assert s.project.output_size() == (1080, 1920)
+}
+
+test "the pointer page has three cases" {
+    let s = cutter()
+    assert s.known() == .Nothing && s.movie().project.is_simple()
+    // A click effect without clicks keeps the direct export.
+    s.update(.Edit { change: .Click { c: film.ClickStyle { effect: .Ripple } }, first: true })
+    assert s.movie().project.is_simple()
+    with_track(mut s, false)
+    assert s.known() == .Clicks && !s.project.has_pointer && !s.movie().project.is_simple()
+    with_track(mut s, true)
+    assert s.known() == .All && s.project.has_pointer
+    // An old project of the undo list gets the new pointer data too.
+    s.update(.Undo)
+    assert s.project.has_pointer && s.project.click.effect == .Off
+}
+
+test "presets: save, use, update, rename, delete and use for new recordings" {
+    let s = cutter()
+    s.update(.Edit { change: s.frame_with() { mut f =>
+        f.fill = .Color
+        f.padding = 0.1
+    }, first: true })
+    s.update(.Looks { open: true })
+    s.update(.Type { field: .LookName, id: ui.key("x") })
+    s.update(.Typed { text: " Work " })
+    s.update(.Look { op: .Save })
+    let b = Book {}
+    for op in std.mem.take(mut s.book_work) { b.apply(op) }
+    assert b.looks.len() == 1 && b.looks[0].name == "Work"
+    s.book = move b
+    // The name is free only one time.
+    s.update(.Type { field: .LookName, id: ui.key("x") })
+    s.update(.Typed { text: "Work" })
+    s.update(.Look { op: .Save })
+    assert s.book_work.is_empty() && s.say != ""
+    s.update(.Look { op: .Plain })
+    assert s.project.frame == film.Frame {}
+    s.update(.Look { op: .Apply { i: 0 } })
+    assert s.project.frame.padding == 0.1
+    s.update(.Undo)
+    assert s.project.frame == film.Frame {}
+    s.update(.Look { op: .First { i: 0 } })
+    s.update(.Type { field: .Rename { i: 0 }, id: ui.key("x") })
+    s.update(.Typed { text: "Home" })
+    s.update(.TypeEnd { keep: true })
+    for op in std.mem.take(mut s.book_work) { s.book.apply(op) }
+    assert s.book.first == "Home" && s.book.looks[0].name == "Home"
+    // A new video starts with it, and the start is no undo step.
+    s.open(Clip { path: "/a/c.mp4", duration_ms: 5000, w: 640, h: 360 })
+    s.use_first_look()
+    assert s.project.frame.padding == 0.1 && !s.past.can_undo() && s.project == s.fresh
+    s.update(.Look { op: .Delete { i: 0 } })
+    for op in std.mem.take(mut s.book_work) { s.book.apply(op) }
+    assert s.book.looks.is_empty() && s.book.first == ""
+}
+
+test "the last background pictures" {
+    let b = Book {}
+    for i in 0u32..12 { b.apply(.Picture { path: "/p/$i.png" }) }
+    b.apply(.Picture { path: "/p/8.png" })
+    assert b.pictures.len() == MOST_PICTURES && b.pictures[0] == "/p/8.png" && b.pictures[1] == "/p/11.png"
+}
+
+test "lines of text" {
+    assert broken("one two three", 7) == ["one two", "three"]
+    assert broken("extraordinary", 5) == ["extraordinary"]
+}

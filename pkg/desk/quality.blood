@@ -1,0 +1,278 @@
+/// The choices for an export, and the arithmetic of picture size, bitrate and file size.
+/// It has no side effects, but for the file that keeps the last choices.
+namespace desk
+
+@derive(Copy, Eq, std.Json) pub enum ExportFormat { Mp4, Hevc, Webm, Gif }
+
+pub fn ExportFormat.extension(f: ExportFormat) -> str {
+    match f {
+        .Mp4 | .Hevc => "mp4"
+        .Webm => "webm"
+        .Gif => "gif"
+    }
+}
+
+@derive(Copy, Eq, std.Json) pub enum Quality { Maximum, High, Balanced, Compact }
+
+/// The sizes that the user can choose. The number is the shorter side.
+pub const SIZE_CHOICES: [u32; 5] = [2160, 1440, 1080, 720, 480]
+pub const FPS_CHOICES: [u32; 4] = [60, 30, 24, 15]
+pub const GIF_FPS_CHOICES: [u32; 4] = [10, 15, 20, 25]
+/// The "Largest file" choices, in MB of 1,000,000 bytes.
+pub const LIMIT_CHOICES: [u64; 4] = [5, 10, 25, 50]
+pub const MB: u64 = 1_000_000
+
+/// What the user chose for the last export.
+@derive(std.Json) pub struct ExportChoices {
+    pub format: ExportFormat = .Mp4
+    pub quality: Quality = .High
+    /// The shorter side of the picture. 0 keeps the size.
+    pub side: u32 = 0
+    /// Pictures in one second. 0 keeps the rate.
+    pub fps: u32 = 0
+    pub gif_fps: u32 = 15
+    /// The largest file in bytes. 0 means no limit.
+    pub limit: u64 = 0
+    /// Use the number in `custom_mb` as the limit.
+    pub custom: bool = false
+    pub custom_mb: str = ""
+    /// Use the hardware encoder, if one works.
+    pub hardware: bool = false
+}
+
+/// The number that the user typed, in bytes. `.None` if it is not a number from 0.1 to 100000.
+pub fn parse_mb(text: str) -> Option<u64> {
+    let t = text.trim().replace(",", ".")
+    if t == "" { return .None }
+    let n = std.num.parse_f64(t) catch { std.Malformed { .. } => return .None }
+    if !(n >= 0.1 && n <= 100000.0) { return .None }
+    .Some((n * 1000000.0 + 0.5).to_u64())
+}
+
+/// Whether the choices ask for a limit that they cannot tell. Then there is no export.
+pub fn ExportChoices.bad_limit(c: ExportChoices) -> bool { c.format != .Gif && c.custom && parse_mb(c.custom_mb) is .None }
+
+/// The limit of the file in bytes, or 0. A GIF has no limit.
+pub fn ExportChoices.limit_bytes(c: ExportChoices) -> u64 {
+    if c.format == .Gif { return 0 }
+    if c.custom { return parse_mb(c.custom_mb) ?? 0 }
+    c.limit
+}
+
+/// `5 MB` or `4.5 MB`.
+pub fn limit_text(bytes: u64) -> str {
+    let tenths = (bytes + 50_000) / 100_000
+    if tenths % 10 == 0 { return "${tenths / 10} MB" }
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// Replaces values that the panel does not have.
+priv fn tidy(mut c: ExportChoices) {
+    if !has_u32(SIZE_CHOICES, c.side) { c.side = 0 }
+    if !has_u32(FPS_CHOICES, c.fps) { c.fps = 0 }
+    if !has_u32(GIF_FPS_CHOICES, c.gif_fps) { c.gif_fps = 15 }
+    if c.custom_mb.len() > 12 { c.custom_mb = "" }
+}
+
+priv fn has_u32(list: [u32], n: u32) -> bool {
+    for x in list { if x == n { return true } }
+    false
+}
+
+/// The file that keeps the choices, in the state folder of the user.
+pub fn choices_path() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !root.starts_with("/") { root = std.path.join(home_dir(), ".local/state") }
+    std.path.join(root, "bloodshot/export.json")
+}
+
+/// `.None` if there is no file, or if it is damaged.
+pub fn load_choices(path: str) -> Option<ExportChoices> needs { std.sys.Fs } {
+    try {
+        let c = std.json.decode<ExportChoices>(std.sys.Fs.read_text(path)?)?
+        tidy(mut c)
+        .Some(move c)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+    }
+}
+
+pub fn save_choices(path: str, c: ExportChoices) needs { std.sys.Fs } fails { Error } {
+    save_private(path, std.json.encode(c))?
+}
+
+// ---- Picture size
+
+/// An even number, at least 2.
+priv fn even_side(x: u64) -> u32 { std.num.max((x + 1) / 2 * 2, 2).to_u32() }
+
+/// The size with the shorter side `side`. A size that is not smaller stays. Both sides are even.
+pub fn scale_to(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let short = std.num.min(w, h)
+    if side == 0 || side >= short { return (w / 2 * 2, h / 2 * 2) }
+    let long = (std.num.max(w, h).to_u64() * side.to_u64() + short.to_u64() / 2) / short.to_u64()
+    if w >= h { (even_side(long), side / 2 * 2) } else { (side / 2 * 2, even_side(long)) }
+}
+
+// ---- Bitrate
+
+/// Bits for one pixel of one picture, for screen content with H.264.
+priv fn bits_per_pixel(q: Quality, f: ExportFormat) -> f64 {
+    let h264: f64 = match q {
+        .Maximum => 0.16
+        .High => 0.07
+        .Balanced => 0.04
+        .Compact => 0.022
+    }
+    // The newer encoders need fewer bits for the same picture.
+    if f == .Hevc || f == .Webm { h264 * 0.7 } else { h264 }
+}
+
+/// With fewer bits than this, text gets hard to read. A smaller picture is then better.
+priv fn least_bits(f: ExportFormat) -> f64 { if f == .Hevc || f == .Webm { 0.013 } else { 0.018 } }
+
+priv fn pixel_rate(w: u32, h: u32, fps: f64) -> f64 { w.to_f64() * h.to_f64() * fps }
+
+/// The constant quality value of an encoder that has one.
+pub fn crf_of(q: Quality, codec: str) -> u32 {
+    let table: [u32; 4] = if codec == "libx264" { [18, 23, 27, 31] } else if codec == "libx265" { [21, 26, 30, 34] } else { [24, 31, 37, 43] }
+    match q {
+        .Maximum => table[0]
+        .High => table[1]
+        .Balanced => table[2]
+        .Compact => table[3]
+    }
+}
+
+priv fn sound_rate(q: Quality) -> u64 {
+    match q {
+        .Maximum => 192_000
+        .High => 160_000
+        .Balanced => 128_000
+        .Compact => 96_000
+    }
+}
+
+// ---- The plan
+
+/// What the export has to work with: the picture after the crop, and the result's length.
+@derive(Copy) pub struct Source {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub fps: f64 = 30.0
+    pub seconds: f64 = 0.0
+    /// The result has sound.
+    pub sound: bool = false
+}
+
+/// The picture and the bitrates of one export.
+@derive(Copy, Eq) pub struct Plan {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub fps: f64 = 30.0
+    pub video_bps: u64 = 0
+    pub audio_bps: u64 = 0
+    /// The limit, not the quality, sets the bitrate.
+    pub bound: bool = false
+    /// The limit made the picture smaller than the user chose.
+    pub shrunk: bool = false
+    /// The limit lowered the frame rate.
+    pub slowed: bool = false
+    /// Even the smallest picture has few bits.
+    pub poor: bool = false
+    /// False if the limit is too small for this length.
+    pub fits: bool = true
+}
+
+/// The part of a limit that the streams can use. The rest is for the container and for errors.
+priv const ROOM: f64 = 0.95
+/// Less video than this is no video.
+priv const LEAST_VIDEO: u64 = 30_000
+/// The sizes that a limit can choose.
+priv const LIMIT_STEPS: [u32; 8] = [1440, 1080, 900, 720, 540, 480, 360, 240]
+
+/// The picture and the bitrate for the choices. With a limit that the quality would break,
+/// the bitrate comes from the length, and the picture gets smaller if the bits are too few.
+pub fn plan_export(s: Source, c: ExportChoices) -> Plan {
+    let (w, h) = scale_to(s.w, s.h, c.side)
+    let most = std.f64.max(std.f64.min(s.fps, 120.0), 1.0)
+    let fps = if c.format == .Gif { c.gif_fps.to_f64() } else if c.fps != 0 && c.fps.to_f64() < most - 0.5 { c.fps.to_f64() } else { most }
+    let audio: u64 = if s.sound && c.format != .Gif { sound_rate(c.quality) } else { 0 }
+    let want = (pixel_rate(w, h, fps) * bits_per_pixel(c.quality, c.format)).to_u64()
+    let p = Plan { w, h, fps, video_bps: std.num.max(want, 100_000), audio_bps: audio }
+    let limit = c.limit_bytes()
+    if limit == 0 || !(s.seconds > 0.0) { return p }
+    let total = (limit.to_f64() * 8.0 * ROOM / s.seconds).to_u64()
+    if p.video_bps + p.audio_bps <= total { return p }
+    p.bound = true
+    if s.sound { p.audio_bps = if total > 600_000 { 96_000 } else if total > 250_000 { 64_000 } else { 32_000 } }
+    if total < p.audio_bps + LEAST_VIDEO {
+        p.fits = false
+        p.video_bps = LEAST_VIDEO
+    } else {
+        p.video_bps = std.num.min(total - p.audio_bps, p.video_bps)
+    }
+    make_room(mut p, s, c.format)
+    p
+}
+
+/// Makes the frame rate and then the picture smaller, until each pixel has enough bits.
+priv fn make_room(mut p: Plan, s: Source, f: ExportFormat) {
+    let least = least_bits(f)
+    if too_few(p, least) && p.fps > 30.5 {
+        p.fps = 30.0
+        p.slowed = true
+    }
+    for side in LIMIT_STEPS {
+        if !too_few(p, least) { break }
+        step_to(mut p, s, side)
+    }
+    p.poor = too_few(p, least)
+}
+
+priv fn too_few(p: Plan, least: f64) -> bool { p.video_bps.to_f64() < pixel_rate(p.w, p.h, p.fps) * least }
+
+/// Takes the size `side`, if it is smaller than the present one.
+priv fn step_to(mut p: Plan, s: Source, side: u32) {
+    if side >= std.num.min(p.w, p.h) { return }
+    let (w, h) = scale_to(s.w, s.h, side)
+    p.w = w
+    p.h = h
+    p.shrunk = true
+}
+
+/// The next size below the present one, or the present one.
+priv fn step_down(mut p: Plan, s: Source) {
+    for side in LIMIT_STEPS {
+        if side < std.num.min(p.w, p.h) {
+            step_to(mut p, s, side)
+            return
+        }
+    }
+}
+
+/// A new plan after a file of `got` bytes was larger than `limit`. It takes a smaller picture when
+/// the encoder missed by much. It asks for fewer bits when the encoder held near its target.
+pub fn retry_plan(p: Plan, s: Source, f: ExportFormat, limit: u64, got: u64) -> Plan {
+    let n = p
+    n.bound = true
+    if n.audio_bps > 64_000 { n.audio_bps = 64_000 }
+    // A file of twice the target shows that the picture is too hard for this size. Then a lower
+    // target changes little.
+    let ignored = got > estimate_bytes(p, s.seconds) * 2
+    let ratio = limit.to_f64() * 0.9 / std.f64.max(got.to_f64(), 1.0)
+    let less = (p.video_bps.to_f64() * std.f64.min(ratio, 0.92)).to_u64()
+    let held = (limit.to_f64() * 8.0 * 0.85 / std.f64.max(s.seconds, 0.001)).to_u64()
+    let room = if held > n.audio_bps { held - n.audio_bps } else { 0 }
+    n.video_bps = std.num.max(if ignored { std.num.min(p.video_bps, room) } else { less }, LEAST_VIDEO)
+    let miss = got.to_f64() / std.f64.max(limit.to_f64(), 1.0)
+    let steps: u32 = if miss > 4.0 { 2 } else if miss > 1.1 { 1 } else { 0 }
+    for _ in 0..steps { step_down(mut n, s) }
+    make_room(mut n, s, f)
+    n
+}
+
+/// The expected size in bytes. A still screen often gives a smaller file.
+pub fn estimate_bytes(p: Plan, seconds: f64) -> u64 {
+    ((p.video_bps + p.audio_bps).to_f64() * seconds / 8.0 * 1.01).to_u64()
+}

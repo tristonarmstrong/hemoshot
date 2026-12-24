@@ -1,0 +1,36 @@
+/// A command to test the pointer data on a real screen cast, without a window. The app does not use it.
+/// `tools/headless/pointer_check.py` runs it with `reel-probe pointer`.
+namespace reel.pointer_probe
+
+/// `flag(["mode=x"], "mode", "")` gives `x`.
+priv fn flag(args: Vec<str>, name: str, other: str) -> str {
+    for a in args {
+        if a.starts_with("$name=") { return a[name.len() + 1..].clone() }
+    }
+    other.clone()
+}
+
+/// `x,y,w,h` in a picture of the desktop with the size `size`.
+priv fn area_of(text: str, size: str) -> Option<reel.ScreenArea> {
+    let n = [(std.num.parse_u64(p) ?? 0).to_u32() for p in "$text,${size.replace("x", ",")}".split(",")]
+    if n.len() != 6 { return .None }
+    .Some(reel.ScreenArea { x: n[0], y: n[1], w: n[2], h: n[3], image_w: n[4], image_h: n[5] })
+}
+
+/// Runs the engine: FOLDER [mode=video|editable|none] [area=X,Y,W,H] [size=WxH] [window=1] [format=webm] [sound=1]
+/// [max=480] [software=1] [script=...]
+pub fn run(args: Vec<str>) needs { std.sys.Env, bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bus.Error } {
+    let c = reel.Choices {
+        window: flag(args, "window", "") == "1", system_audio: flag(args, "sound", "") == "1"
+        format: if flag(args, "format", "") == "webm" { .Webm } else { .Mp4 }
+        max_size: (std.num.parse_u64(flag(args, "max", "0")) ?? 0).to_u32()
+    }
+    let pointer = match flag(args, "mode", "video") {
+        "none" => reel.PointerPlan {}
+        "editable" => reel.pointer_plan(.Editable)
+        _ => reel.pointer_plan(.Video)
+    }
+    let area = area_of(flag(args, "area", ""), flag(args, "size", "1280x720"))
+    let p = reel.Plan { choices: c, area, token: "", folder: args[0].clone(), stem: "take", control: reel.control_dir() ?? "", pointer, software: flag(args, "software", "") == "1" }
+    reel.play_engine(move p, reel.Rig {}, flag(args, "script", "1500,go,3000,stop"))?
+}

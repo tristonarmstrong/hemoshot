@@ -1,0 +1,138 @@
+/// The microphones, and the programs that play sound. The list comes from `pw-dump`, which reads
+/// PipeWire. It gives the names that a person knows, and it has no entry for a monitor.
+namespace desk
+
+/// One input device. `name` is the node name, which `pulsesrc` also accepts. `label` is for the user.
+@derive(Eq) pub struct Mic {
+    pub name: str = ""
+    pub label: str = ""
+}
+
+/// One program that plays sound. It can have more than one stream, for example one for each tab.
+@derive(Eq) pub struct SoundApp {
+    pub name: str = ""
+    /// The `object.serial` of each stream.
+    pub streams: Vec<u32> = []
+}
+
+@derive(Eq) pub struct SoundDevices {
+    pub mics: Vec<Mic> = []
+    pub apps: Vec<SoundApp> = []
+}
+
+/// The streams of the program `name`. The result is empty when it plays no sound.
+pub fn SoundDevices.streams(d: SoundDevices, name: str) -> Vec<u32> {
+    for a in d.apps {
+        if a.name == name { return a.streams.clone() }
+    }
+    []
+}
+
+/// The name for the user of the microphone `name`. `.None` when the computer does not have it.
+pub fn SoundDevices.mic_label(d: SoundDevices, name: str) -> Option<str> {
+    for m in d.mics {
+        if m.name == name { return .Some(m.label.clone()) }
+    }
+    .None
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.get_field(key)? else { return "" }
+    if v.kind()? != .Str { return "" }
+    v.as_str()?
+}
+
+priv fn serial_of(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let .Some(v) = c.get_field("object.serial")? else { return 0 }
+    if v.kind()? != .Number { return 0 }
+    std.num.min(v.as_u64()?, std.u32.MAX.to_u64()).to_u32()
+}
+
+priv fn add_node(mut out: SoundDevices, props: std.json.Cursor) fails { std.json.Bad } {
+    let class = text_of(props, "media.class")?
+    let node = text_of(props, "node.name")?
+    if class == "Audio/Source" || class == "Audio/Source/Virtual" || class == "Audio/Duplex" {
+        let label = text_of(props, "node.description")?
+        if label == "" { label = node.clone() }
+        if node != "" { out.mics.push(Mic { name: node, label }) }
+        return
+    }
+    if class != "Stream/Output/Audio" { return }
+    // The filters of the sound server have no program name.
+    let name = text_of(props, "application.name")?
+    if name == "" { name = text_of(props, "application.process.binary")? }
+    let serial = serial_of(props)?
+    if name == "" || serial == 0 { return }
+    for a in mut out.apps {
+        if a.name == name {
+            a.streams.push(serial)
+            return
+        }
+    }
+    out.apps.push(SoundApp { name, streams: [serial] })
+}
+
+/// Reads the output of `pw-dump`.
+pub fn parse_sound_devices(text: str) -> SoundDevices fails { std.json.Bad } {
+    let out = SoundDevices {}
+    let all = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    while all.next_elem()? is .Some(one) {
+        let .Some(info) = one.get_field("info")? else { continue }
+        if info.kind()? != .Object { continue }
+        let .Some(props) = info.get_field("props")? else { continue }
+        if props.kind()? != .Object { continue }
+        add_node(mut out, props)?
+    }
+    out
+}
+
+/// The devices of this computer. `.None` when `pw-dump` does not work.
+pub fn sound_devices() -> Option<SoundDevices> needs { std.sys.Process } {
+    try {
+        let got = run(["pw-dump", "--no-colors"], 3)?
+        .Some(parse_sound_devices(std.bytes.to_str(got.out.view_of()) ?? "")?)
+    } catch {
+        Error.Missing { .. } | Error.Failed { .. } | Error.File { .. } | Error.Invalid { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// The GStreamer elements that take the sound of one stream of a program, for a level meter. A recording uses
+/// `AppSound`. When the stream goes away, the sound server must not give another source, so the two `dont` properties are necessary.
+pub fn app_source(serial: u32) -> Vec<str> {
+    [
+        "pipewiresrc", "target-object=$serial", "do-timestamp=true"
+        "stream-properties=p,stream.capture.sink=true,node.dont-reconnect=true,node.dont-fallback=true"
+    ]
+}
+
+/// The command that writes the level of some sources ten times a second. Each source is a list of
+/// GStreamer elements. The program ends when this process ends.
+pub fn meter_argv(sources: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = ["setpriv", "--pdeathsig", "KILL", "gst-launch-1.0", "-m"]
+    let meter: Vec<str> = ["!", "audioconvert", "!", "level", "interval=100000000", "!", "fakesink", "sync=false"]
+    if sources.len() != 1 {
+        out.push("audiomixer")
+        out.push("name=mix")
+        for w in meter { out.push(w.clone()) }
+    }
+    for source in sources {
+        for w in source { out.push(w.clone()) }
+        if sources.len() == 1 {
+            for w in meter { out.push(w.clone()) }
+        } else {
+            for w in ["!", "audioconvert", "!", "audio/x-raw,rate=48000,channels=2", "!", "mix."] { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+/// The level in a message of the `level` element, from 0 (60 dB under the maximum, or less) to 1.
+pub fn parse_level(line: str) -> Option<f32> {
+    let key = "peak=(GValueArray)< "
+    let from = (line.find(key) ?? return .None) + key.len()
+    let to = from
+    while to < line.len() && line.byte(to) != ',' && line.byte(to) != ' ' && line.byte(to) != '>' { to += 1 }
+    let db = std.num.parse_f64(line[from..to]) catch { std.Malformed { .. } => return .None }
+    .Some(std.num.clamp((db + 60.0) / 60.0, 0.0, 1.0).to_f32())
+}

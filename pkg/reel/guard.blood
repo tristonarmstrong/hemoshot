@@ -1,0 +1,49 @@
+/// What a recording checks before its start and while it runs: the disk and the sound devices.
+namespace reel
+
+/// With less free space than this, a recording does not start, and a running one stops and saves.
+priv const MIN_FREE_MB: u64 = 512
+
+const DISK_FULL: str = "Less than 512 MB is free on the disk of the recording folder."
+
+/// `test_file` is for tests only: it has the free space in MB and takes the place of the disk.
+fn disk_full(folder: str, test_file: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let free: Option<u64> = if test_file == "" { desk.free_mb(folder) } else {
+        try {
+            .Some(std.num.parse_u64(std.sys.Fs.read_text(test_file)?.trim())?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    if free is .Some(mb) { mb < MIN_FREE_MB } else { false }
+}
+
+fn silent_app(app: str) -> str { "$app does not play sound now. Start its sound again, or choose \"All apps\"." }
+
+/// Sets the sound devices of `spec`. It fails when the chosen program plays no sound.
+/// `notes` gets a sentence when a device is not there.
+fn choose_sound(mut spec: desk.Recording, sound: SoundChoice, mut notes: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let wants_mic = spec.mic && sound.mic != ""
+    let wants_app = spec.system_audio && sound.app != ""
+    if !wants_mic && !wants_app { return }
+    let found = desk.sound_devices()
+    if wants_mic {
+        if found is .Some(d) && d.mic_label(sound.mic).is_none() {
+            notes.push("The chosen microphone is not connected. The recording has the default microphone.")
+        } else {
+            spec.mic_device = sound.mic.clone()
+        }
+    }
+    if wants_app {
+        let streams: Vec<u32> = if found is .Some(d) { d.streams(sound.app) } else { [] }
+        if streams.len() == 0 { fail .Failed(silent_app(sound.app)) }
+        // A name that no other recording has.
+        spec.hub = "bloodshot-hub-${std.sys.Clock.now()}"
+    }
+}
+
+/// Whether the chosen program plays no sound, so that a recording cannot start.
+fn app_is_silent(c: Choices, sound: SoundChoice) -> bool needs { std.sys.Process } {
+    if !c.system_audio || sound.app == "" { return false }
+    if desk.sound_devices() is .Some(d) { d.streams(sound.app).len() == 0 } else { true }
+}

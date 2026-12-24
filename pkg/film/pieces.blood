@@ -1,0 +1,116 @@
+/// The changes of the pieces. Each function leaves a correct project, and says whether it changed something.
+namespace film
+
+priv fn Project.index_of(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.pieces.len() { if p.pieces[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Put a piece at a position. A position after the end is the end.
+priv fn put_in(mut all: Vec<Piece>, at: u64, a: Piece) {
+    all.push(a)
+    let i = all.len() - 1
+    while i > at {
+        all.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// A copy of a piece. Keep it to paste it later.
+pub fn Project.piece(p: Project, id: u64) -> Option<Piece> {
+    let .Some(i) = p.index_of(id) else { return .None }
+    .Some(p.pieces[i])
+}
+
+/// Cut the piece at an output time. The second part starts with the frame that shows at this time.
+/// Gives the id of the second part. `None` in a gap, in a freeze, or if a part becomes too short.
+pub fn Project.split(mut p: Project, out_us: u64) -> Option<u64> {
+    let t = p.timeline()
+    if out_us >= t.length_us { return .None }
+    let .Some(at) = t.place(out_us) else { return .None }
+    if at.part != .Play { return .None }
+    let cut = frame_ms(t.source_frame(at), p.source.fps)
+    let a = p.pieces[at.index]
+    if cut < a.start + LEAST_PIECE_MS || cut + LEAST_PIECE_MS > a.end { return .None }
+    let id = new_id(p)
+    p.pieces[at.index] = Piece { end: cut, hold_ms: 0, ..a }
+    put_in(mut p.pieces, at.index + 1, Piece { id, start: cut, gap_before_ms: 0, ..a })
+    .Some(id)
+}
+
+/// Delete a piece. The last piece stays, because a project needs one.
+pub fn Project.delete(mut p: Project, id: u64) -> bool {
+    let .Some(i) = p.index_of(id) else { return false }
+    if p.pieces.len() < 2 { return false }
+    p.pieces.try_remove(i).is_some()
+}
+
+/// Move a piece. `to` is its position after the move.
+pub fn Project.move_to(mut p: Project, id: u64, to: u64) -> bool {
+    let .Some(i) = p.index_of(id) else { return false }
+    let at = std.num.min(to, p.pieces.len() - 1)
+    if at == i { return false }
+    let a = p.pieces[i]
+    let _ = p.pieces.try_remove(i)
+    put_in(mut p.pieces, at, a)
+    true
+}
+
+/// Put a copy of a piece at a position. Gives its new id.
+pub fn Project.paste(mut p: Project, a: Piece, at: u64) -> u64 {
+    let id = new_id(p)
+    let copy = Piece { id, ..a }
+    copy.clean(p.source.length_ms)
+    put_in(mut p.pieces, at, copy)
+    id
+}
+
+/// Copy a piece and put the copy after it.
+pub fn Project.duplicate(mut p: Project, id: u64) -> Option<u64> {
+    let .Some(i) = p.index_of(id) else { return .None }
+    let a = p.pieces[i]
+    .Some(p.paste(a, i + 1))
+}
+
+/// Move the start of a piece to a source time. It stays before the end.
+pub fn Project.trim_start(mut p: Project, id: u64, ms: u64) -> bool {
+    let least = least_piece(p.source.length_ms)
+    p.change(id) { mut a => a.start = std.num.min(ms, a.end - least) }
+}
+
+/// Move the end of a piece to a source time. It stays after the start and in the source.
+pub fn Project.trim_end(mut p: Project, id: u64, ms: u64) -> bool {
+    let length = p.source.length_ms
+    let least = least_piece(length)
+    p.change(id) { mut a => a.end = std.num.clamp(ms, a.start + least, length) }
+}
+
+pub fn Project.set_speed(mut p: Project, id: u64, speed: f64) -> bool { p.change(id) { mut a => a.speed = speed } }
+
+pub fn Project.set_mute(mut p: Project, id: u64, on: bool) -> bool { p.change(id) { mut a => a.mute = on } }
+
+pub fn Project.set_hidden(mut p: Project, id: u64, on: bool) -> bool { p.change(id) { mut a => a.hidden = on } }
+
+pub fn Project.set_hide_pointer(mut p: Project, id: u64, on: bool) -> bool { p.change(id) { mut a => a.hide_pointer = on } }
+
+/// Freeze the last frame for this time. 0 removes the freeze.
+pub fn Project.set_hold(mut p: Project, id: u64, ms: u64) -> bool { p.change(id) { mut a => a.hold_ms = ms } }
+
+/// Put an empty time before a piece. 0 removes it.
+pub fn Project.set_gap(mut p: Project, id: u64, ms: u64, gap: Gap) -> bool {
+    p.change(id) { mut a =>
+        a.gap_before_ms = ms
+        a.gap = gap
+    }
+}
+
+/// Change one piece and correct its values. True if it is different now.
+priv fn Project.change(mut p: Project, id: u64, edit: (mut Piece) -> ()) -> bool {
+    let .Some(i) = p.index_of(id) else { return false }
+    let a = p.pieces[i]
+    edit(mut a)
+    a.clean(p.source.length_ms)
+    if a == p.pieces[i] { return false }
+    p.pieces[i] = a
+    true
+}

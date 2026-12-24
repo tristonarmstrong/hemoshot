@@ -93,6 +93,11 @@ priv fn hotkeys(install: bool) needs { std.sys.Host, part.Recorder } fails { des
     if install { desk.install_hotkeys(program(), usable(base.load()).hotkeys())? } else { desk.uninstall_hotkeys()? }
 }
 
+/// `extension`: the installer says what it did.
+priv fn extension(word: str) needs { std.sys.Host } fails { desk.Error } {
+    base.say(desk.run_extension(program(), word)?)
+}
+
 priv fn plain(got: Result<(), desk.Error>) -> u8 needs { std.sys.Stdio } {
     if got is .Err(e) { base.complain(e.message()) } else { 0 }
 }
@@ -113,6 +118,7 @@ pub fn main() -> u8 {
             .Text { file } => plain(try text(file))
             .Qr { file } => plain(try qr(file))
             .Hotkeys { install } => plain(try hotkeys(install))
+            .Extension { word } => plain(try extension(word))
             .Help => { base.say(HELP); 0 }
             .Version => { base.say("bloodshot $VERSION"); 0 }
             .Bad { why } => { let _ = base.complain("$why. Try: bloodshot --help"); 2 }

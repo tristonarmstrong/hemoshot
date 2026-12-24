@@ -1,0 +1,235 @@
+namespace film
+
+test "a split keeps the output" {
+    for speed in [0.25f64, 1.0, 1.7, 8.0] {
+        let p = project(640, 360)
+        let _ = p.set_speed(1, speed)
+        let _ = p.set_hold(1, 400)
+        let _ = p.set_gap(1, 300, .Background)
+        let before = p.timeline()
+        let .Some(id) = p.split(before.length_us / 2) else { assert false; return }
+        let after = p.timeline()
+        assert p.pieces.len() == 2 && p.pieces[1].id == id
+        assert p.pieces[0].end == p.pieces[1].start
+        assert p.pieces[0].gap_before_ms == 300 && p.pieces[0].hold_ms == 0
+        assert p.pieces[1].gap_before_ms == 0 && p.pieces[1].hold_ms == 400
+        assert after.length_us + 1 >= before.length_us && after.length_us <= before.length_us + 1
+        for i in 0..50u64 {
+            let us = before.length_us * i / 50
+            let .Some(a) = before.place(us) else { assert false; return }
+            let .Some(b) = after.place(us) else { assert false; return }
+            let off = if a.source_us > b.source_us { a.source_us - b.source_us } else { b.source_us - a.source_us }
+            assert off <= 10
+        }
+    }
+}
+
+test "a split starts at the frame that shows" {
+    let p = project(640, 360)
+    let _ = p.split(3_345_678)
+    assert p.pieces[1].start == frame_ms(100, 30.0)
+    let t = p.timeline()
+    let .Some(at) = t.place(t.slots[1].play_us) else { assert false; return }
+    assert t.source_frame(at) == 100
+    let .Some(end) = t.place(t.slots[1].play_us - 1) else { assert false; return }
+    assert t.source_frame(end) == 99
+}
+
+test "a split is not possible at an edge, in a gap or in a freeze" {
+    let p = project(640, 360)
+    let _ = p.set_gap(1, 1000, .Black)
+    let _ = p.set_hold(1, 1000)
+    let old = p.clone()
+    for us in [0u64, 500_000, 1_000_000, 1_050_000, 10_950_000, 11_500_000, 12_000_000, 99_000_000] { assert p.split(us) == .None }
+    assert p == old
+}
+
+test "move, delete, copy and paste" {
+    let p = project(640, 360)
+    let .Some(b) = p.split(3_000_000) else { assert false; return }
+    let .Some(c) = p.split(6_000_000) else { assert false; return }
+    assert p.move_to(c, 0)
+    assert [a.id for a in p.pieces] == [c, 1, b]
+    assert p.move_to(c, 99) && !p.move_to(c, 2)
+    assert [a.id for a in p.pieces] == [1, b, c]
+    let .Some(copy) = p.piece(b) else { assert false; return }
+    assert p.delete(b) && !p.delete(b)
+    let d = p.paste(copy, 0)
+    assert p.pieces[0].start == 3000 && p.pieces[0].end == 6000 && p.pieces[0].id == d
+    assert d != 1 && d != c
+    let .Some(e) = p.duplicate(1) else { assert false; return }
+    assert [a.id for a in p.pieces] == [d, 1, e, c]
+    for id in [d, 1, e] { assert p.delete(id) }
+    assert !p.delete(c) && p.pieces.len() == 1
+    assert p.duplicate(77) == .None && !p.set_mute(77, true)
+}
+
+test "a trim keeps the least length" {
+    let p = project(640, 360)
+    assert p.trim_start(1, 2000) && p.trim_end(1, 5000)
+    assert p.trim_start(1, 90_000) && p.pieces[0].start == 4900
+    assert !p.trim_end(1, 0) && p.pieces[0].end == 5000
+    assert p.trim_end(1, 90_000) && p.pieces[0].end == 10_000
+    assert !p.trim_end(1, 10_000)
+}
+
+test "speeds have limits" {
+    let p = project(640, 360)
+    assert p.set_speed(1, 1000.0) && p.pieces[0].speed == 30.0
+    assert p.set_speed(1, 0.0) && p.pieces[0].speed == 0.25
+    assert p.set_speed(1, std.f64.NAN) && p.pieces[0].speed == 1.0
+    assert !p.set_speed(1, 1.0)
+}
+
+test "a video that is shorter than the least piece" {
+    let p = Project.new(Source { w: 64, h: 64, length_ms: 40, fps: 30.0 })
+    assert p.pieces == [Piece { id: 1, start: 0, end: 40 }]
+    let _ = p.trim_start(1, 30)
+    assert p.pieces[0].start == 0 && p.split(20_000) == .None
+}
+
+test "zooms never overlap" {
+    let p = project(640, 360)
+    let seed: u64 = 3
+    for _ in 0..200u32 {
+        let start = next_random(mut seed) % 11_000
+        let _ = p.add_zoom(Zoom { start, end: start + next_random(mut seed) % 4000 })
+        if !p.zooms.is_empty() {
+            let z = p.zooms[next_random(mut seed) % p.zooms.len()]
+            let _ = p.set_zoom(Zoom { start: next_random(mut seed) % 11_000, end: next_random(mut seed) % 11_000, ..z })
+            if next_random(mut seed) % 4 == 0 { assert p.remove_zoom(z.id) }
+        }
+        let from: u64 = 0
+        for z in p.zooms {
+            assert z.start >= from && z.end >= z.start + LEAST_ZOOM_MS && z.end <= 10_000
+            from = z.end
+        }
+        let same = p.clone()
+        same.clean()
+        assert same == p
+    }
+}
+
+test "regions" {
+    let p = project(640, 360)
+    let r = Region { start: 100, end: 900, x: 0.1, y: 0.1, w: 0.2, h: 0.2 }
+    let a = p.add_region(r)
+    for _ in 0..3 { let _ = p.add_region(r) }
+    assert p.regions.len() == 4
+    assert p.set_region(Region { id: a, x: 0.9, w: 0.5, ..r })
+    let .Some(got) = p.region_of(a) else { assert false; return }
+    assert got.x + got.w <= 1.0
+    assert p.remove_region(a) && !p.remove_region(a)
+}
+
+test "undo takes back a full drag" {
+    let p = project(640, 360)
+    let h = History.new(5)
+    let first = p.clone()
+    for i in 1..20u64 {
+        h.push(p, 42)
+        let _ = p.trim_start(1, i * 100)
+    }
+    let dragged = p.clone()
+    h.push(p, 0)
+    p.frame.padding = 0.1
+    let last = p.clone()
+    assert h.undo(mut p) && p == dragged
+    assert h.undo(mut p) && p == first && !h.can_undo()
+    assert !h.undo(mut p)
+    assert h.redo(mut p) && h.redo(mut p) && p == last && !h.redo(mut p)
+    for i in 0..30u64 {
+        h.push(p, 0)
+        p.sound.volume = i.to_f32() / 100.0
+    }
+    let steps: u64 = 0
+    while h.undo(mut p) { steps += 1 }
+    assert steps == 5
+}
+
+test "a push after an undo removes the redo steps" {
+    let p = project(640, 360)
+    let h = History.new(10)
+    h.push(p, 0)
+    let _ = p.set_mute(1, true)
+    assert h.undo(mut p) && h.can_redo()
+    h.push(p, 0)
+    assert !h.can_redo()
+}
+
+test "simple projects" {
+    let p = project(640, 360)
+    assert p.is_simple()
+    p.crop = .Some(Crop { x: 10, y: 10, w: 100, h: 100 })
+    assert p.trim_start(1, 500) && p.set_speed(1, 2.0) && p.set_mute(1, true) && p.is_simple()
+    let changes: Vec<Project> = []
+    for i in 0..12u32 {
+        let c = p.clone()
+        match i {
+            0 => c.pieces[0].hold_ms = 1
+            1 => c.pieces[0].gap_before_ms = 1
+            2 => { let _ = c.duplicate(1) }
+            3 => { let _ = c.add_zoom(Zoom { start: 0, end: 1000 }) }
+            4 => { let _ = c.add_region(Region { w: 1.0, h: 1.0 }) }
+            5 => c.has_pointer = true
+            6 => c.frame.padding = 0.1
+            7 => c.frame.radius = 0.1
+            8 => c.frame.aspect = .R1x1
+            9 => c.sound.music = "/a.mp3"
+            10 => c.sound.voice = .Loud
+            _ => c.pieces[0].speed = 20.0
+        }
+        changes.push(move c)
+    }
+    for c in changes { assert !c.is_simple() }
+}
+
+test "the sound follows the pieces" {
+    let p = mixed(30.0)
+    p.pieces[1].mute = true
+    let parts = p.sound_parts()
+    assert parts.len() == 4 && parts[1].mute && !parts[0].mute
+    assert parts[1].out_us == p.timeline().slots[1].play_us
+    assert parts[1].start_us == 9_000_000 && parts[1].end_us == 12_000_000 && parts[1].length_us == 12_000_000
+    let q = project(640, 360)
+    assert q.click_sounds(track_for(640, 360)).is_empty()
+    q.sound.click = .Soft
+    let _ = q.set_speed(1, 2.0)
+    assert q.click_sounds(track_for(640, 360)) == [1_500_000, 1_700_000, 3_500_000]
+}
+
+/// The source frame of each output frame.
+priv fn shown(p: Project, fps: f64) -> Vec<u64> {
+    let t = p.timeline()
+    let out: Vec<u64> = []
+    for n in 0..t.frames(fps) { if t.place(sample_us(n, fps)) is .Some(at) { out.push(t.source_frame(at)) } }
+    out
+}
+
+test "cuts and moves keep each frame exactly one time" {
+    for fps in [23.976f64, 24.0, 25.0, 29.97, 30.0, 59.94, 60.0] {
+        let frames: u64 = 400
+        let p = Project.new(Source { w: 64, h: 64, length_ms: frame_ms(frames, fps), fps })
+        let all: Vec<u64> = [n for n in 0..frames]
+        assert shown(p, fps) == all
+        // 30 cuts at frames that are not full milliseconds.
+        for i in 1..31u64 { assert p.split(sample_us(i * 13, fps)) is .Some(_) }
+        assert shown(p, fps) == all
+        // Move the second piece to the end, and delete the fourth one.
+        let ids = [a.id for a in p.pieces]
+        assert p.move_to(ids[1], 99) && p.delete(ids[3])
+        let want: Vec<u64> = [n for n in 0..13u64]
+        for n in 26u64..39 { want.push(n) }
+        for n in 52u64..frames { want.push(n) }
+        for n in 13u64..26 { want.push(n) }
+        assert shown(p, fps) == want
+    }
+}
+
+test "a frame of the output finds its piece" {
+    let p = project(640, 360)
+    let _ = p.split(sample_us(100, 30.0))
+    let t = p.timeline()
+    assert first_frame(t.slots[1].play_us, 30.0) == 100
+    assert first_frame(0, 30.0) == 0
+}

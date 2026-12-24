@@ -1,0 +1,105 @@
+namespace film
+
+/// A project with a value in each part.
+priv fn full_project() -> Project {
+    let p = mixed(59.94)
+    p.zooms = [Zoom { id: 10, start: 500, end: 3000, aim: .Fixed, x: 0.25, y: 0.75, style: ZoomStyle { level: 3.5, smooth: false, speed: 2.0, smoothness: 0.1, motion_blur: 0.7 } }]
+    p.regions = [Region { id: 11, start: 100, end: 9000, x: 0.1, y: 0.2, w: 0.3, h: 0.4, cover: .Solid, strength: 1.0, color: Color { r: 9 }, group: 3, origin: .Face }]
+    p.crop = .Some(Crop { x: 2, y: 4, w: 300, h: 200 })
+    p.frame = Frame { fill: .Gradient, padding: 0.1, radius: 0.05, shadow: 0.6, aspect: .R9x16, image: "/tmp/a \"b\" ü.png" }
+    p.has_pointer = true
+    p.pointer = PointerStyle { theme: .Dot, size: 2.0, tilt: 0.5, hide_idle: true, loop_back: true }
+    p.click = ClickStyle { effect: .Ripple, color: Color { r: 1, g: 2, b: 3, a: 4 } }
+    p.sound = Sound { volume: 0.5, voice: .Podcast, music: "/m.ogg", music_mute: true, click: .Soft }
+    p
+}
+
+test "a project comes back from JSON" {
+    let p = full_project()
+    let clean = p.clone()
+    clean.clean()
+    // The values of the test are correct, so nothing changes.
+    assert clean == p
+    assert Project.from_json(p.to_json())? == p
+    let small = project(1920, 1080)
+    assert Project.from_json(small.to_json())? == small
+}
+
+test "missing and unknown fields" {
+    let p = Project.from_json("{\"future\": {\"a\": [1, null]}, \"source\": {\"w\": 800, \"h\": 600, \"length_ms\": 5000, \"fps\": 25}, \"pieces\": [{\"start\": 1000, \"end\": 3000, \"new\": 1}]}")?
+    assert p.version == VERSION && p.source.w == 800 && p.source.fps == 25.0
+    assert p.pieces == [Piece { id: 1, start: 1000, end: 3000 }]
+    assert p.frame == Frame {} && p.pointer == PointerStyle {}
+    assert Project.from_json("{}")?.pieces.len() == 1
+}
+
+test "bad values go to their limits" {
+    let p = Project.from_json("{\"source\": {\"w\": 0, \"h\": 99999, \"length_ms\": 5000, \"fps\": 0}, \"pieces\": [{\"id\": 1, \"start\": 4990, \"end\": 9999999, \"speed\": 900}, {\"id\": 1, \"start\": 8000, \"end\": 9000}, {\"id\": 1, \"start\": 0, \"end\": 700, \"speed\": 0, \"hold_ms\": 99999999}], \"zooms\": [{\"start\": 3000, \"end\": 9000, \"style\": {\"level\": 50}}, {\"start\": 1000, \"end\": 3500, \"x\": -4}, {\"start\": 4000, \"end\": 4100}], \"regions\": [{\"start\": 900, \"end\": 100, \"x\": 0.5, \"w\": -0.2, \"h\": 7, \"strength\": -1, \"color\": {\"a\": 0}}], \"crop\": {\"x\": 5, \"w\": 5, \"h\": 5}, \"frame\": {\"padding\": 9, \"gradient\": {\"stops\": []}}, \"pointer\": {\"size\": 100}, \"sound\": {\"volume\": 3}}")?
+    assert p.source.w == 1 && p.source.h == MOST_SIDE && p.source.fps == 30.0
+    assert p.pieces.len() == 2
+    assert p.pieces[0].start == 4900 && p.pieces[0].end == 5000 && p.pieces[0].speed == 30.0
+    assert p.pieces[1].speed == 0.25 && p.pieces[1].hold_ms == MOST_STILL_MS && p.pieces[1].id != p.pieces[0].id
+    assert p.zooms.len() == 2 && p.zooms[0].x == 0.0 && p.zooms[1].start == 3500 && p.zooms[1].end == 5000 && p.zooms[1].style.level == 5.0
+    let r = p.regions[0]
+    assert r.start == 100 && r.end == 900 && r.w > 0.19 && r.h == 1.0 && r.strength == 0.0 && r.color.a == 255
+    assert p.crop == .None && p.frame.padding == 0.4 && p.frame.gradient.stops.len() == 2
+    assert p.pointer.size == 3.0 && p.sound.volume == 1.0
+}
+
+priv fn load_error(text: str) -> Option<Error> {
+    let r = try Project.from_json(text)
+    r.err()
+}
+
+test "a damaged file is an error" {
+    for text in ["", " ", "null", "[]", "7", "{", "{\"pieces\": 4}", "{\"pieces\": [{\"start\": \"x\"}]}", "{\"regions\": [{\"cover\": \"Glass\"}]}", "{} {}"] {
+        assert load_error(text) == .Some(.Broken)
+    }
+    assert load_error("{\"version\": 99, \"pieces\": \"new form\"}") == .Some(.Newer { version: 99 })
+    let good = full_project().to_json()
+    let i: u64 = 0
+    while i < good.len() {
+        if good.is_char_boundary(i) { assert load_error(good[0..i]) == .Some(.Broken) }
+        i += 7
+    }
+}
+
+test "a file with one wrong byte never stops the program" {
+    let good = std.bytes.of_str(full_project().to_json())
+    let seed: u64 = 5
+    let correct: u64 = 0
+    for _ in 0..1500u32 {
+        let bad = good.clone()
+        bad[next_random(mut seed) % bad.len()] = (32 + next_random(mut seed) % 95).to_u8()
+        let text = std.text.from_utf8_lossy(bad)
+        let got = try Project.from_json(text)
+        if got is .Ok(p) {
+            correct += 1
+            let again = p.clone()
+            again.clean()
+            assert again == p
+            let _ = p.timeline().length_us
+        }
+    }
+    assert correct > 0 && correct < 1500
+}
+
+test "a preset has only the look" {
+    let p = full_project()
+    let look = Preset.from_json(p.preset("Mine").to_json())?
+    assert look == p.preset("Mine")
+    let q = project(640, 360)
+    q.has_pointer = true
+    let pieces = q.pieces.clone()
+    q.apply(look)
+    assert q.pieces == pieces && q.zooms.is_empty() && q.has_pointer
+    assert q.frame == p.frame && q.pointer == p.pointer && q.click == p.click && q.zoom_style == p.zoom_style
+}
+
+test "a pointer track comes back from JSON" {
+    let t = track_for(640, 360)
+    t.shapes.push(CursorShape { id: 1, w: 2, h: 1, hot_x: 1.0, pixels: [1, 2, 3, 4, 5, 6, 7, 8] })
+    assert PointerTrack.from_json(t.to_json())? == t
+    t.shapes[0].h = 9
+    assert PointerTrack.from_json(t.to_json())?.shapes.is_empty()
+}

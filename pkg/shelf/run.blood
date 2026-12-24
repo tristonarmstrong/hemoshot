@@ -228,6 +228,7 @@ pub fn settings(o: SettingsOptions, act: |Change| -> Report) needs { ui.WindowHo
 priv fn run_change(mut s: Prefs, change: Change, act: |Change| -> Report) -> bool {
     let saving = if change is .Save { .. } { true } else { false }
     let replacing = if change is .ReplaceBroken { .. } { true } else { false }
+    let installing = if change is .InstallExtension { true } else { false }
     let report = act(change)
     if report.failed {
         // A broken file shows in the page itself, not in a note.
@@ -238,6 +239,7 @@ priv fn run_change(mut s: Prefs, change: Change, act: |Change| -> Report) -> boo
             s.saved = true
             s.broken = ""
         }
+        if installing { s.extension = .Stopped }
         if report.text != "" { s.say(report.text, false) }
     }
     report.close

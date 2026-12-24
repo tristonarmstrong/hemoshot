@@ -1,0 +1,124 @@
+/// What the workers tell the video editor.
+namespace reel
+
+/// True if the window must draw again.
+fn take_news(mut r: ui.app.Runner<ui.app.Main, CutMsg>, mut s: CutterState, mut sent: Sent, mut keep: Saver, news: std.sync.Channel<Media>, sounds: std.sync.Channel<SoundAsk>) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let items: Vec<Media> = []
+    if news.drain(mut items) == 0 { return false }
+    // Only the newest picture goes to the GPU.
+    let show: Option<image.Image> = .None
+    for n in items {
+        match n {
+            .Opened { clip, turn } => if turn == sent.file {
+                s.open(clip)
+                sent = Sent { file: sent.file, still_turn: sent.still_turn, play: sent.play + 1 }
+                let old = std.mem.replace(mut s.thumbs, Map.new())
+                r.with_window(ui.app.MAIN) { mut win => for t in old.values_view() { win.release_image(t) } }
+                if clip.sound { let _ = sounds.try_send(SoundAsk.Wave { clip: clip.clone(), turn }) }
+                keep.restore(mut s)
+                if s.project.sound.music != "" { let _ = sounds.try_send(SoundAsk.Music { path: s.project.sound.music.clone() }) }
+            }
+            .Track { turn, track, apart } => if turn == sent.file { s.set_track(track, apart) }
+            .Broken { path, why, turn } => if turn == sent.file {
+                s.scene = .Broken
+                s.bad_path = path.clone()
+                s.why = why.clone()
+            }
+            .Still { turn, picture, why } => {
+                if turn != sent.still_turn { continue }
+                sent.still_waits = false
+                if why != "" { tell_user(mut s, "The picture is missing. $why", true) } else if !s.playing { show = .Some(picture.clone()) }
+            }
+            .Played { turn, at, picture } => if turn == sent.play && s.playing {
+                s.at = std.num.min(at, std.num.max(s.frames(), 1) - 1)
+                s.follow()
+                show = .Some(picture.clone())
+            }
+            .PlayEnd { turn, why } => if turn == sent.play && s.playing {
+                s.playing = false
+                if why == "" { s.at = std.num.max(s.frames(), 1) - 1 } else { tell_user(mut s, why, true) }
+            }
+            .Thumb { key, turn, picture } => if turn == sent.file {
+                let id = s.thumbs.get_cloned(key) ?? ui.ImageId { raw: 0 }
+                r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64()) }
+                let _ = s.thumbs.put(key, id)
+                drop_thumbs(mut r, mut s)
+            }
+            .Wall { path, picture } => {
+                let id = if picture.w == 0 { ui.ImageId { raw: 0 } } else { send_picture(mut r, ui.ImageId { raw: 0 }, picture) }
+                let _ = s.tiles.walls.put(path.clone(), id)
+                if s.wall_missing() && path == s.project.frame.image { tell_user(mut s, "The background picture does not open: ${base_name(path)}", true) }
+            }
+            .Wave { turn, peaks } => if turn == sent.file { s.wave = peaks.clone() }
+            .Music { path, ms } => if path == s.project.sound.music {
+                s.music_ms = ms
+                if ms == 0 { tell_user(mut s, "The music file does not open, or it has no sound: ${base_name(path)}", true) }
+            }
+            .Encoders { found } => s.found(desk.Encoders.copy_of(found))
+            .Progress { permille, attempt } => s.advance(permille, attempt, std.sys.Clock.now())
+            .Exported { done, said, bad } => {
+                s.made.push(done.path.clone())
+                s.end_export()
+                s.card = .Some(Made { path: done.path.clone(), size: done.size, w: done.w, h: done.h, note: done.note.clone(), said: said.clone(), bad })
+            }
+            .ExportStopped => s.end_export()
+            .ExportFailed { why } => {
+                s.end_export()
+                tell_user(mut s, "The export failed. $why", true)
+            }
+            .Shared { path, said, bad } => if s.card is .Some(c) && c.path == path {
+                let next = copy_made(c)
+                next.busy = false
+                next.said = said.clone()
+                next.bad = bad
+                s.card = .Some(move next)
+            }
+        }
+    }
+    if show is .Some(p) {
+        let id = s.shot
+        r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+        s.shot = id
+    }
+    true
+}
+
+/// Keeps the number of small pictures small. The ones in the window stay.
+priv fn drop_thumbs(mut r: ui.app.Runner<ui.app.Main, CutMsg>, mut s: CutterState) needs { ui.WindowHost } {
+    if s.thumbs.len() <= MOST_THUMBS { return }
+    let keep: Set<u64> = Set.new()
+    for t in s.wanted_thumbs() { let _ = keep.insert(t.key) }
+    let old: Vec<ui.ImageId> = []
+    for (key, id) in s.thumbs.entries() { if !keep.contains(key) { old.push(id) } }
+    s.thumbs.retain() { key, _id => keep.contains(key) }
+    let _ = r.with_window(ui.app.MAIN) { mut win => for t in old { win.release_image(t) } }
+}
+
+/// Takes the result of the trials.
+priv fn CutterState.found(mut s: CutterState, move e: desk.Encoders) {
+    s.encoders = move e
+    s.tried = true
+    if s.choices.format == .Hevc && s.encoders.no_hevc() != "" { s.choices.format = .Mp4 }
+}
+
+/// Takes a report of the progress, and guesses the time that is left in this try.
+fn CutterState.advance(mut s: CutterState, permille: u32, attempt: u32, now: u64) {
+    if s.progress is .None { return }
+    s.progress = .Some(permille)
+    if attempt != s.attempt || s.timed is .None {
+        s.attempt = attempt
+        s.timed = .Some((now, permille))
+        s.left_s = 0
+        return
+    }
+    if s.timed is .Some((start, from)) && permille >= from + 40 && now > start + 1_500_000_000 {
+        let (_, end) = desk.progress_slot(attempt, s.choices.limit_bytes() != 0)
+        let rest = if end > permille { end - permille } else { 0 }
+        s.left_s = ((now - start) / 1000 * rest.to_u64() / (permille - from).to_u64() + 500_000) / 1_000_000
+    }
+}
+
+priv fn CutterState.end_export(mut s: CutterState) {
+    s.progress = .None
+    s.ask_close = false
+}

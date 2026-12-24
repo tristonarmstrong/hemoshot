@@ -1,0 +1,87 @@
+/// Automatic zooms from the pointer data.
+namespace film
+
+/// Clicks with a smaller distance in time are one zoom.
+priv const GROUP_MS: u64 = 3000
+/// A zoom starts before its first click and stays after its last click.
+priv const BEFORE_MS: u64 = 800
+priv const AFTER_MS: u64 = 1500
+/// Without clicks, a rest of this length after a motion gives a zoom.
+priv const PAUSE_MS: u64 = 900
+priv const LONGEST_PAUSE_MS: u64 = 4000
+/// If two zooms have less time between them, they become one.
+priv const LEAST_REST_MS: u64 = 1200
+
+/// The zooms for the clicks, or for the rests of the pointer if there are no clicks.
+/// They have the style of the project with level 2, and they do not overlap.
+pub fn Project.auto_zooms(p: Project, track: PointerTrack) -> Vec<Zoom> {
+    let length = p.source.length_ms
+    let found = if track.clicks.is_empty() { from_pauses(p, track) } else { from_clicks(p, track) }
+    let out: Vec<Zoom> = []
+    for f in found {
+        let z = Zoom { end: std.num.min(f.end, length), ..f }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if z.start < out[last].end + LEAST_REST_MS {
+                out[last].end = std.num.max(out[last].end, z.end)
+                continue
+            }
+        }
+        if z.end >= z.start + least_zoom(length) { out.push(z) }
+    }
+    for i in 0..out.len() { out[i].id = i + 1 }
+    out
+}
+
+priv fn zoom_at(p: Project, start: u64, end: u64, x: f32, y: f32) -> Zoom {
+    Zoom {
+        start, end, aim: .Follow,
+        x: within(x / p.source.w.to_f32(), 0.0, 1.0, 0.5),
+        y: within(y / p.source.h.to_f32(), 0.0, 1.0, 0.5),
+        style: ZoomStyle { level: 2.0, ..p.zoom_style },
+    }
+}
+
+priv fn from_clicks(p: Project, track: PointerTrack) -> Vec<Zoom> {
+    let out: Vec<Zoom> = []
+    let last_click: u64 = 0
+    for c in track.clicks {
+        if c.at >= p.source.length_ms { break }
+        if !out.is_empty() && c.at <= last_click + GROUP_MS {
+            let i = out.len() - 1
+            out[i].end = c.at + AFTER_MS
+        } else {
+            out.push(zoom_at(p, c.at.saturating_sub(BEFORE_MS), c.at + AFTER_MS, c.x, c.y))
+        }
+        last_click = c.at
+    }
+    out
+}
+
+/// A rest counts only after a motion, so a video without motion has no zooms.
+priv fn from_pauses(p: Project, track: PointerTrack) -> Vec<Zoom> {
+    let out: Vec<Zoom> = []
+    if track.samples.is_empty() { return out }
+    let near = 12.0 * p.source.unit()
+    let far = 0.06 * p.source.w.to_f64()
+    let rest = track.samples[0]
+    let from = Spot { x: rest.x.to_f64(), y: rest.y.to_f64() }
+    for i in 1..=track.samples.len() {
+        let done = i == track.samples.len()
+        let at = if done { p.source.length_ms } else { track.samples[i].at }
+        let here = Spot { x: rest.x.to_f64(), y: rest.y.to_f64() }
+        if !done {
+            let s = track.samples[i]
+            if here.distance(Spot { x: s.x.to_f64(), y: s.y.to_f64() }) <= near { continue }
+        }
+        if at >= rest.at + PAUSE_MS {
+            if from.distance(here) > far {
+                let start = rest.at.saturating_sub(BEFORE_MS / 2)
+                out.push(zoom_at(p, start, std.num.min(at, rest.at + LONGEST_PAUSE_MS), rest.x, rest.y))
+            }
+            from = here
+        }
+        if !done { rest = track.samples[i] }
+    }
+    out
+}

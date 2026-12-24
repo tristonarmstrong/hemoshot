@@ -1,7 +1,7 @@
 namespace reel
 
 test "control words" {
-    for c in [Control.Stop, .Pause, .Discard] { assert parse_control("${c.word()}\n") == .Some(c) }
+    for c in [Control.Stop, .Pause, .Restart, .Discard] { assert parse_control("${c.word()}\n") == .Some(c) }
     assert parse_control("").is_none()
     assert parse_control("stop now").is_none()
 }

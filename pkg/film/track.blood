@@ -1,0 +1,65 @@
+/// The pointer data of a recording: where it was, how it looked, and the clicks.
+namespace film
+
+/// Positions are pixels of the source.
+@derive(Copy, Eq, Show, std.Json) pub struct Sample {
+    pub at: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub visible: bool = true
+    /// The id of a `CursorShape`. 0 is no shape.
+    pub shape: u32 = 0
+}
+
+/// `button` 1 is the left button.
+@derive(Copy, Eq, Show, std.Json) pub struct Click { pub at: u64 = 0, pub x: f32 = 0.0, pub y: f32 = 0.0, pub button: u8 = 1 }
+
+/// A pointer picture as the system drew it. The pixels are RGBA, and the hot spot is the point that clicks.
+@derive(Eq, Show, std.Json) pub struct CursorShape {
+    pub id: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub hot_x: f32 = 0.0
+    pub hot_y: f32 = 0.0
+    pub pixels: Vec<u8> = []
+}
+
+@derive(Eq, Show, std.Json) pub struct PointerTrack {
+    pub samples: Vec<Sample> = []
+    pub clicks: Vec<Click> = []
+    pub shapes: Vec<CursorShape> = []
+}
+
+/// The largest side of a pointer picture.
+priv const MOST_CURSOR: u32 = 512
+
+/// Put the data in the order of time, and remove what is not usable.
+pub fn PointerTrack.clean(mut t: PointerTrack) {
+    t.samples.retain { s => s.x.is_finite() && s.y.is_finite() && s.at <= MOST_MS }
+    t.clicks.retain { c => c.x.is_finite() && c.y.is_finite() && c.at <= MOST_MS }
+    t.samples.sort_by { a, b => a.at.cmp(b.at) }
+    t.clicks.sort_by { a, b => a.at.cmp(b.at) }
+    t.shapes.retain { s =>
+        s.w > 0 && s.h > 0 && s.w <= MOST_CURSOR && s.h <= MOST_CURSOR && s.hot_x.is_finite() && s.hot_y.is_finite()
+            && s.pixels.len() == s.w.to_u64() * s.h.to_u64() * 4
+    }
+}
+
+pub fn PointerTrack.to_json(t: PointerTrack) -> str { std.json.encode(t) }
+
+pub fn PointerTrack.from_json(text: str) -> PointerTrack fails { Error } {
+    let t = std.json.decode<PointerTrack>(text) catch { std.json.Bad { .. } => fail .Broken }
+    t.clean()
+    t
+}
+
+/// The last sample at a time or before it. The first sample for an earlier time.
+fn PointerTrack.sample_at(t: PointerTrack, ms: u64) -> Option<Sample> {
+    if t.samples.is_empty() { return .None }
+    let (lo, hi) = (0u64, t.samples.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if t.samples[mid].at <= ms { lo = mid } else { hi = mid - 1 }
+    }
+    .Some(t.samples[lo])
+}

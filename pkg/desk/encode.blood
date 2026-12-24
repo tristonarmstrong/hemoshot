@@ -1,0 +1,251 @@
+/// The encoder part of an ffmpeg command: codec, quality, sound and container. The input and the
+/// filters are the caller's part, so a file and a pipe of raw frames can use the same settings.
+namespace desk
+
+/// The encoder names to use. An empty name means that ffmpeg has none.
+/// `hevc` and the `hw_` names are only set after a trial that worked.
+@derive(Eq) pub struct Encoders {
+    pub h264: str = "libopenh264"
+    pub aac: str = "aac"
+    pub vp9: str = "libvpx-vp9"
+    pub opus: str = "libopus"
+    /// The software HEVC encoder.
+    pub hevc: str = ""
+    pub hw_h264: str = ""
+    pub hw_hevc: str = ""
+    /// The render device for VAAPI.
+    pub device: str = ""
+}
+
+pub fn Encoders.copy_of(e: Encoders) -> Encoders {
+    Encoders {
+        h264: e.h264.clone(), aac: e.aac.clone(), vp9: e.vp9.clone(), opus: e.opus.clone()
+        hevc: e.hevc.clone(), hw_h264: e.hw_h264.clone(), hw_hevc: e.hw_hevc.clone(), device: e.device.clone()
+    }
+}
+
+/// Why HEVC is not possible, or an empty text.
+pub fn Encoders.no_hevc(e: Encoders) -> str {
+    if e.hevc == "" && e.hw_hevc == "" { "No HEVC encoder works on this computer" } else { "" }
+}
+
+priv fn first_of(have: Vec<str>, wanted: [str]) -> str {
+    for w in wanted {
+        if have.contains(w.clone()) { return w.clone() }
+    }
+    ""
+}
+
+/// The names in the output of `ffmpeg -encoders`.
+priv fn encoder_names(text: str) -> Vec<str> {
+    let have: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() >= 2 && parts[0].len() == 6 { have.push(parts[1].clone()) }
+    }
+    have
+}
+
+/// Reads the output of `ffmpeg -encoders`. It does not try any of them.
+pub fn parse_encoders(text: str) -> Encoders {
+    let have = encoder_names(text)
+    Encoders {
+        h264: first_of(have, ["libx264", "libopenh264", "mpeg4"]),
+        aac: first_of(have, ["aac", "libfdk_aac"]),
+        vp9: first_of(have, ["libvpx-vp9", "libvpx"]),
+        opus: first_of(have, ["libopus", "libvorbis"]),
+    }
+}
+
+priv const TRIAL_SECONDS: u64 = 10
+
+/// Encodes a few frames of a test picture and throws the result away.
+priv fn trial_argv(codec: str, device: str) -> Vec<str> {
+    let out: Vec<str> = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error"]
+    if device != "" { words(mut out, ["-vaapi_device", device.clone()]) }
+    let filter = if device != "" { "format=nv12,hwupload" } else { "format=yuv420p" }
+    words(mut out, ["-f", "lavfi", "-i", "testsrc=size=640x480:rate=30", "-frames:v", "5", "-vf", filter, "-c:v", codec.clone(), "-b:v", "1M", "-f", "null", "-"])
+    out
+}
+
+priv fn works(codec: str, device: str) -> bool needs { std.sys.Process } {
+    let got = try run(trial_argv(codec, device), TRIAL_SECONDS)
+    got.is_ok()
+}
+
+/// The first hardware encoder of `wanted` that works, and its VAAPI device.
+priv fn hardware(have: Vec<str>, wanted: [str]) -> (str, str) needs { std.sys.Process } {
+    for w in wanted {
+        if !have.contains(w.clone()) { continue }
+        if !w.ends_with("_vaapi") {
+            if works(w, "") { return (w.clone(), "") }
+            continue
+        }
+        for device in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+            if works(w, device) { return (w.clone(), device.clone()) }
+        }
+    }
+    ("", "")
+}
+
+/// The encoders of this computer. It runs short trials, so call it once and keep the result.
+pub fn detect_encoders() -> Encoders needs { std.sys.Process } fails { Error } {
+    let r = run(["ffmpeg", "-hide_banner", "-encoders"], 30)?
+    let text = std.bytes.to_str(r.out.view_of()) ?? ""
+    let enc = parse_encoders(text)
+    let have = encoder_names(text)
+    if have.contains("libx265") && works("libx265", "") { enc.hevc = "libx265" }
+    let (h264, d1) = hardware(have, ["h264_vaapi", "h264_nvenc", "h264_v4l2m2m"])
+    let (hevc, d2) = hardware(have, ["hevc_vaapi", "hevc_nvenc", "hevc_v4l2m2m"])
+    enc.hw_h264 = h264
+    enc.hw_hevc = hevc
+    enc.device = if d1 != "" { d1 } else { d2 }
+    enc
+}
+
+/// The settings of one encoder run.
+pub struct Encode {
+    pub format: ExportFormat = .Mp4
+    pub codec: str = ""
+    /// The constant quality value. Without one, `bps` sets the bitrate.
+    pub crf: Option<u32> = .None
+    pub bps: u64 = 0
+    /// The VAAPI render device, for a VAAPI encoder.
+    pub device: str = ""
+    pub audio: str = ""
+    pub audio_bps: u64 = 0
+    /// The lowest quantizer of libopenh264. 0 leaves it free.
+    pub qmin: u32 = 0
+    /// Hold the bitrate closely, for a limit of the file size.
+    pub capped: bool = false
+    /// 1 or 2 for two passes, 0 for one.
+    pub pass: u32 = 0
+    /// The start of the names of the files that the first pass leaves for the second one.
+    pub passlog: str = ""
+}
+
+pub fn Encode.uses_hardware(x: Encode) -> bool {
+    x.codec.ends_with("_vaapi") || x.codec.ends_with("_nvenc") || x.codec.ends_with("_v4l2m2m")
+}
+
+pub fn Encode.has_two_passes(x: Encode) -> bool { x.codec == "libx264" || x.codec == "libx265" || x.codec == "libvpx-vp9" || x.codec == "libvpx" }
+
+/// The number of runs. A limit of the file size needs a second one, if the encoder can use it. A GIF always has two:
+/// the first run finds the colors. One run for both would keep all pictures in memory.
+pub fn Encode.passes(x: Encode, limited: bool) -> u32 {
+    if x.format == .Gif || (limited && x.has_two_passes()) { 2 } else { 1 }
+}
+
+/// The picture with the colors of a GIF.
+priv fn Encode.palette(x: Encode) -> str { media_path("${x.passlog}.png") }
+
+/// The encoder for the choices and the plan. A limit of the file size needs a bitrate.
+pub fn choose_encode(enc: Encoders, c: ExportChoices, p: Plan) -> Encode fails { Error } {
+    let x = Encode { format: c.format, bps: p.video_bps, capped: p.bound, audio_bps: p.audio_bps }
+    match c.format {
+        .Mp4 => {
+            x.codec = if c.hardware && enc.hw_h264 != "" { enc.hw_h264.clone() } else { enc.h264.clone() }
+            x.audio = enc.aac.clone()
+        }
+        .Hevc => {
+            x.codec = if enc.hevc != "" && !(c.hardware && enc.hw_hevc != "") { enc.hevc.clone() } else { enc.hw_hevc.clone() }
+            x.audio = enc.aac.clone()
+        }
+        .Webm => {
+            x.codec = enc.vp9.clone()
+            x.audio = enc.opus.clone()
+        }
+        .Gif => x.codec = "gif"
+    }
+    if x.codec == "" { fail .Failed { program: "ffmpeg", message: "no video encoder for this format" } }
+    if x.codec.ends_with("_vaapi") { x.device = enc.device.clone() }
+    let constant = x.codec == "libx264" || x.codec == "libx265" || x.codec == "libvpx-vp9"
+    if constant && c.limit_bytes() == 0 { x.crf = .Some(crf_of(c.quality, x.codec)) }
+    x
+}
+
+/// Options that come before the inputs.
+pub fn encoder_device_argv(x: Encode) -> Vec<str> {
+    if x.device == "" { return [] }
+    ["-vaapi_device", x.device.clone()]
+}
+
+/// Options that come after the inputs of the caller. A GIF reads its colors from one more input.
+pub fn encoder_input_argv(x: Encode) -> Vec<str> { if x.format == .Gif && x.pass == 2 { ["-i", x.palette()] } else { [] } }
+
+/// The last filters, which give the frames the form that the encoder takes.
+priv fn encoder_filter(x: Encode) -> str {
+    if x.format == .Gif { return "palettegen=stats_mode=diff" }
+    let even = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    if x.device != "" { return "$even,format=nv12,hwupload" }
+    "$even,format=yuv420p"
+}
+
+/// The filter option of the first input: `chain` and then the filters of the encoder. `chain` can be empty.
+/// `inputs` is the number of inputs of the caller.
+pub fn encoder_graph_argv(x: Encode, chain: str, inputs: u32) -> Vec<str> {
+    if x.format == .Gif && x.pass == 2 {
+        let use_colors = "paletteuse=dither=bayer:bayer_scale=3"
+        return ["-filter_complex", if chain == "" { "[0:v][$inputs:v]$use_colors" } else { "[0:v]$chain[a];[a][$inputs:v]$use_colors" }]
+    }
+    ["-vf", if chain == "" { encoder_filter(x) } else { "$chain,${encoder_filter(x)}" }]
+}
+
+/// The output of one run, after all its options. The first pass of a video writes no file.
+pub fn encoder_output(x: Encode, path: str) -> str {
+    if x.pass == 1 { if x.format == .Gif { x.palette() } else { "-" } } else { media_path(path) }
+}
+
+priv fn add_video(mut out: Vec<str>, x: Encode) {
+    words(mut out, ["-c:v", x.codec.clone()])
+    if x.codec == "libvpx-vp9" || x.codec == "libvpx" { words(mut out, ["-deadline", "good", "-cpu-used", "4", "-row-mt", "1"]) }
+    if x.crf is .Some(q) {
+        words(mut out, ["-crf", "$q"])
+        if x.codec == "libvpx-vp9" { words(mut out, ["-b:v", "0"]) }
+    } else {
+        words(mut out, ["-b:v", "${x.bps}"])
+        if x.capped && x.codec != "libvpx" { words(mut out, ["-maxrate", "${if x.codec == "libvpx-vp9" { x.bps * 3 / 2 } else { x.bps }}", "-bufsize", "${x.bps * 2}"]) }
+    }
+    if x.codec == "libopenh264" {
+        if x.capped { words(mut out, ["-rc_mode", "bitrate"]) }
+        if x.qmin != 0 { words(mut out, ["-qmin", "${x.qmin}", "-qmax", "51"]) }
+    }
+    if x.pass != 0 {
+        if x.codec == "libx265" { words(mut out, ["-x265-params", "pass=${x.pass}:stats=${x.passlog}"]) }
+        else { words(mut out, ["-pass", "${x.pass}", "-passlogfile", x.passlog.clone()]) }
+    }
+    if x.format == .Hevc { words(mut out, ["-tag:v", "hvc1"]) }
+}
+
+priv fn add_sound(mut out: Vec<str>, x: Encode, has_sound: bool) fails { Error } {
+    if !has_sound {
+        out.push("-an")
+        return
+    }
+    if x.audio == "" { fail .Failed { program: "ffmpeg", message: "no audio encoder" } }
+    words(mut out, ["-c:a", x.audio.clone(), "-b:a", "${x.audio_bps}"])
+    // Many players take only the low complexity profile of AAC.
+    if x.audio == "aac" || x.audio == "libfdk_aac" { words(mut out, ["-profile:a", "aac_low"]) }
+    // The native opus and vorbis encoders need this flag. It does not change the others.
+    words(mut out, ["-strict", "-2"])
+}
+
+/// The output options of one run: codec, quality, sound and container. The caller adds its `-map`
+/// options before them and the output path after them.
+pub fn encoder_argv(x: Encode, has_sound: bool) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if x.format == .Gif {
+        if x.pass == 1 { words(mut out, ["-an", "-frames:v", "1", "-update", "1", "-f", "image2", "-c:v", "png"]) } else { words(mut out, ["-an", "-loop", "0", "-f", "gif"]) }
+        return out
+    }
+    add_video(mut out, x)
+    // The first pass only measures the pictures.
+    if x.pass == 1 {
+        words(mut out, ["-an", "-f", "null"])
+        return out
+    }
+    add_sound(mut out, x, has_sound)?
+    if x.format == .Webm { words(mut out, ["-f", "webm"]) }
+    else { words(mut out, ["-movflags", "+faststart", "-f", "mp4"]) }
+    out
+}

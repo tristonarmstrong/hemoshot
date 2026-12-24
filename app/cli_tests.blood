@@ -5,7 +5,11 @@ test "commands parse" {
     assert parse(["screen"]) == Command.Screen { delay: .None }
     assert parse(["area", "--delay", "3"]) == Command.Area { delay: .Some(3) }
     assert parse(["record", "stop"]) == Command.Record { control: "stop" }
+    assert parse(["record", "restart"]) == Command.Record { control: "restart" }
     assert parse(["edit"]) == Command.Edit { file: "" }
+    assert parse(["extension", "status"]) == Command.Extension { word: "status" }
+    assert parse(["extension"]) is .Bad { .. }
+    assert parse(["extension", "enable"]) is .Bad { .. }
 }
 
 test "wrong commands say why" {

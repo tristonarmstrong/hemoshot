@@ -1,0 +1,55 @@
+/// Curves and filters for motion.
+namespace film
+
+@derive(Copy, Eq, Show) pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+fn Spot.toward(a: Spot, b: Spot, k: f64) -> Spot { Spot { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k } }
+
+fn Spot.distance(a: Spot, b: Spot) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// From 0 to 1 with a soft start and a soft end. `soft` is 0 to 1.
+priv fn ease(at: f64, soft: f64) -> f64 {
+    let u = std.f64.clamp(at, 0.0, 1.0)
+    let normal = u * u * (3.0 - 2.0 * u)
+    let softer = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    normal + (softer - normal) * soft
+}
+
+/// Make a path smooth. The result has no delay, because the filter reads the same time before and after each point.
+/// Three averages in sequence are near to a bell curve. `reach` is about its width in steps.
+priv fn smooth(mut path: Vec<Spot>, reach: u64) {
+    if reach == 0 || path.len() < 3 { return }
+    let copy: Vec<Spot> = []
+    for _ in 0..3u32 {
+        copy = path.clone()
+        average(copy, mut path, reach)
+    }
+}
+
+/// Each point becomes the average of the points at a distance of `reach` or less. The ends repeat.
+priv fn average(from: Vec<Spot>, mut to: Vec<Spot>, reach: u64) {
+    let last = from.len() - 1
+    let count = (reach * 2 + 1).to_f64()
+    let sum = Spot { x: from[0].x * reach.to_f64(), y: from[0].y * reach.to_f64() }
+    for i in 0..=reach {
+        let p = from[std.num.min(i, last)]
+        sum = Spot { x: sum.x + p.x, y: sum.y + p.y }
+    }
+    for i in 0..=last {
+        to[i] = Spot { x: sum.x / count, y: sum.y / count }
+        let old = from[i.saturating_sub(reach)]
+        let new = from[std.num.min(i + reach + 1, last)]
+        sum = Spot { x: sum.x + new.x - old.x, y: sum.y + new.y - old.y }
+    }
+}
+
+/// Follow the path only when it goes more than `slack` away. Small shakes disappear.
+priv fn pull(mut path: Vec<Spot>, slack: f64) {
+    if path.is_empty() { return }
+    let at = path[0]
+    for p in mut path {
+        let d = at.distance(p)
+        if d > slack { at = at.toward(p, (d - slack) / d) }
+        p = at
+    }
+}

@@ -1,0 +1,15 @@
+/// The video project and its renderer: a decoded frame, a project and a time in, a finished frame out.
+/// It has no files, no processes and no clock. `c/loops.c` holds the inner pixel loops.
+Package {
+    name: "film"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    deps: [Dep { name: "image" }]
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodshot_film_*"]
+        linux: Link {
+            c_sources: ["c/loops.c"]
+            c_flags: ["-std=c23", "-O3"]
+        }
+    } }
+}

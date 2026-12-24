@@ -7,7 +7,13 @@ priv const REST_MS: u64 = 60
 priv fn open_job(s: RecorderState, o: RecordOptions) -> Job needs { bus.Sys } fails { bus.Error } {
     let c = s.choices
     c.window = s.source() == .Window
-    let plan = Plan { choices: c, area: s.area, token: s.token.clone(), folder: o.folder.clone(), stem: o.stem.clone(), control: control_dir() ?? "" }
+    let plan = Plan {
+        choices: c, area: s.area, token: s.token.clone(), folder: o.folder.clone(), stem: o.stem.clone(), control: control_dir() ?? ""
+        sound: s.sound.clone(), state_dir: o.state_dir.clone()
+        software: (std.sys.Env.var("BLOODSHOT_ENCODER") ?? "") == "software"
+        free_file: std.sys.Env.var("BLOODSHOT_FREE_FILE") ?? ""
+        pointer: pointer_plan(if c.apart { .Editable } else { .Video })
+    }
     Job { conn: bus.connect()?, plan: move plan }
 }
 
@@ -43,7 +49,11 @@ pub fn record(o: RecordOptions) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys
 @inline
 fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, headless: bool, watch: |mut ui.app.Runner<Win, Msg>, RecorderState| -> ()) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
     if o.folder == "" { fail .Failed("there is no folder for the recording") }
-    let s = RecorderState { choices: o.choices, area: o.area, token: o.restore_token.clone(), controlled: control_dir().is_some() }
+    let s = RecorderState { choices: o.choices, sound: o.sound.clone(), area: o.area, token: o.restore_token.clone(), controlled: control_dir().is_some() }
+    s.refresh = !o.start_now
+    let mic_meter = Meter {}
+    let system_meter = Meter {}
+    let monitor = ""
     if o.start_now { s.update(.Start) }
     // Open the watcher first. The threads of the worker must not get these signals.
     let watcher = try std.sys.Signals.open([.Int, .Term, .Hup])
@@ -73,11 +83,31 @@ fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, he
                     .Err(_) => break
                 }
             }
-            if old == .Asking && s.phase == .Counting && s.will_hide() { note = announce(o, s.choices.countdown) }
+            if old == .Asking && s.phase == .Counting && s.will_hide() {
+                note = announce(o, s.choices.countdown)
+                s.reading = note != 0
+            }
             s.tick(std.sys.Clock.now())
-            if s.phase == .Hiding && s.choices.countdown > 0 {
+            // The notification must be gone before the recording starts.
+            if s.phase == .Hiding && s.until_ns - std.num.min(s.now_ns, s.until_ns) <= HIDE_NS {
                 withdraw(note)
                 note = 0
+            }
+            if s.refresh {
+                s.refresh = false
+                if rig.fake is .Some(f) {
+                    s.devices = f.devices.clone()
+                } else {
+                    if desk.sound_devices() is .Some(d) { s.devices = d.clone() }
+                }
+                r.invalidate_all()
+            }
+            if rig.fake is .Some(f) {
+                s.mic_level = f.mic_level
+                s.system_level = f.system_level
+            } else {
+                if s.phase == .Setup && s.choices.system_audio && monitor == "" { monitor = desk.default_monitor() }
+                if run_meters(mut s, mut mic_meter, mut system_meter, monitor) { r.invalidate_all() }
             }
             if watcher is .Ok(w) && caught(w) { s.cancel() }
             if s.start {
@@ -100,6 +130,10 @@ fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, he
             watch(mut r, s)
             if s.phase == .Over { break }
         }
+        mic_meter.close()
+        system_meter.close()
+        // A cancel can leave the notification on the screen.
+        withdraw(note)
         // The window is gone, but the engine can still have a recording. It stops and saves.
         orders.close()
         jobs.close()
@@ -115,7 +149,28 @@ fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, he
         .Err(_) => {}
     }
     if failed { fail .NoWindow }
-    Recorded { path: s.path.clone(), restore_token: s.token.clone(), choices: s.choices, warning: s.warning.clone() }
+    Recorded { path: s.path.clone(), restore_token: s.token.clone(), choices: s.choices, sound: s.sound.clone(), warning: s.warning.clone() }
+}
+
+/// Starts, stops and reads the meters. True when a level changed.
+priv fn run_meters(mut s: RecorderState, mut mic: Meter, mut system: Meter, monitor: str) -> bool needs { std.sys.Process } {
+    let open = s.phase == .Setup
+    mic.aim("mic:${s.sound.mic}", if open && s.choices.mic { mic_sources(s) } else { [] })
+    let streams = ""
+    for serial in s.devices.streams(s.sound.app) { streams.push(" $serial") }
+    system.aim("app:${s.sound.app}$streams", if open && s.choices.system_audio { system_sources(s, monitor) } else { [] })
+    let changed = false
+    let a: Option<f32> = if mic.key == "" { .Some(0.0f32) } else { mic.read() }
+    if a is .Some(l) && l != s.mic_level {
+        s.mic_level = l
+        changed = true
+    }
+    let b: Option<f32> = if system.key == "" { .Some(0.0f32) } else { system.read() }
+    if b is .Some(l) && l != s.system_level {
+        s.system_level = l
+        changed = true
+    }
+    changed
 }
 
 priv fn send_orders(mut s: RecorderState, orders: std.sync.Channel<Order>) {
@@ -142,7 +197,7 @@ priv fn declare_windows(s: RecorderState, mut sh: ui.app.Shell<Win, Msg>) {
                 close: .Ask
                 visible: s.phase != .Leaving
             }
-            capacity: 512
+            capacity: 1024
         })
     } else {
         sh.window_with(.Bar, "Recording", ui.app.WindowSpec {

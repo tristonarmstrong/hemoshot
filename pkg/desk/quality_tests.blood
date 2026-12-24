@@ -1,0 +1,89 @@
+namespace desk
+
+priv fn screen() -> Source { Source { w: 1388, h: 996, fps: 30.0, seconds: 37.5, sound: true } }
+
+test "sizes keep the shape and never grow" {
+    assert scale_to(1920, 1080, 720) == (1280u32, 720u32)
+    assert scale_to(1080, 1920, 480) == (480u32, 854u32)
+    assert scale_to(1280, 720, 1080) == (1280u32, 720u32)
+    assert scale_to(641, 481, 0) == (640u32, 480u32)
+}
+
+test "a limit sets the bitrate, and makes the picture smaller only when it must" {
+    let free = plan_export(screen(), ExportChoices {})
+    assert free.w == 1388 && free.h == 996 && !free.bound
+    let five = plan_export(screen(), ExportChoices { limit: 5 * MB })
+    assert five.bound && five.fits && !five.shrunk
+    assert estimate_bytes(five, 37.5) <= 5 * MB
+    let tiny = plan_export(screen(), ExportChoices { custom: true, custom_mb: "1" })
+    assert tiny.shrunk && tiny.h < 996
+    assert estimate_bytes(tiny, 37.5) <= MB
+    let none = plan_export(screen(), ExportChoices { custom: true, custom_mb: "0.1" })
+    assert !none.fits
+    // A large limit does not make a large file.
+    let fifty = plan_export(screen(), ExportChoices { limit: 50 * MB })
+    assert fifty.video_bps == free.video_bps && !fifty.bound
+}
+
+test "a retry asks for less" {
+    let c = ExportChoices { limit: 5 * MB }
+    let first = plan_export(screen(), c)
+    let near = retry_plan(first, screen(), .Mp4, c.limit, 5 * MB + 100_000)
+    assert near.video_bps < first.video_bps && near.w == first.w
+    let far = retry_plan(first, screen(), .Mp4, c.limit, 18 * MB)
+    assert far.w < first.w && far.video_bps <= first.video_bps
+    // The encoder missed its own target, so the size does the work and the bitrate stays.
+    let free = plan_export(screen(), ExportChoices {})
+    let ignored = retry_plan(free, screen(), .Mp4, 20 * MB, 60 * MB)
+    assert ignored.w < free.w && ignored.video_bps == std.num.min(free.video_bps, ignored.video_bps)
+}
+
+test "qualities and frame rates" {
+    let max = plan_export(screen(), ExportChoices { quality: .Maximum })
+    let low = plan_export(screen(), ExportChoices { quality: .Compact, fps: 15 })
+    assert max.video_bps > low.video_bps && low.fps == 15.0
+    assert plan_export(screen(), ExportChoices { fps: 60 }).fps == 30.0
+    assert plan_export(screen(), ExportChoices { format: .Gif, gif_fps: 20, limit: MB }).bound == false
+    assert crf_of(.High, "libx264") == 23 && crf_of(.Compact, "libvpx-vp9") == 43
+}
+
+test "the typed limit" {
+    assert parse_mb("4.5") == .Some(4_500_000)
+    assert parse_mb(" 8,25 ") == .Some(8_250_000)
+    for bad in ["", "x", "-1", "0", "nan", "1e99"] { assert parse_mb(bad) is .None }
+    assert ExportChoices { custom: true }.bad_limit()
+    assert limit_text(5_000_000) == "5 MB" && limit_text(4_500_000) == "4.5 MB"
+}
+
+test "the choices come back, and a bad file gives none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("desk")?
+        let dir = tmp.path().clone()
+        defer tmp.close_quiet()
+        let path = "$dir/state/export.json"
+        assert load_choices(path) is .None
+        save_choices(path, ExportChoices { format: .Webm, side: 720, limit: 10 * MB })?
+        let .Some(got) = load_choices(path) else { assert false; return }
+        assert got.format == .Webm && got.side == 720 && got.limit == 10 * MB
+        std.sys.write_text(path, "{\"side\":7,\"gif_fps\":99}")?
+        let .Some(tidy) = load_choices(path) else { assert false; return }
+        assert tidy.side == 0 && tidy.gif_fps == 15
+        std.sys.write_text(path, "not json")?
+        assert load_choices(path) is .None
+    }
+}
+
+test "encoder arguments" {
+    let p = Plan { video_bps: 900_000, audio_bps: 96_000, bound: true }
+    let hw = Encoders { hw_hevc: "hevc_vaapi", device: "/dev/dri/renderD128" }
+    let x = choose_encode(hw, ExportChoices { format: .Hevc }, p)?
+    assert x.codec == "hevc_vaapi" && encoder_filter(x).ends_with("hwupload")
+    assert encoder_device_argv(x).len() == 2
+    assert encoder_argv(x, true)?.contains("hvc1")
+    let soft = Encoders { h264: "libx264" }
+    assert choose_encode(soft, ExportChoices {}, p)?.crf == .Some(23u32)
+    assert choose_encode(soft, ExportChoices { limit: MB }, p)?.crf is .None
+    let refused = try { choose_encode(Encoders {}, ExportChoices { format: .Hevc }, p)?; "" } catch { e => e.message() }
+    assert refused != ""
+    assert Encoders {}.no_hevc() != "" && hw.no_hevc() == ""
+}

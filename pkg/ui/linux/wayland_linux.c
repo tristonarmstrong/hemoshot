@@ -444,14 +444,114 @@ static const struct wl_keyboard_listener kbd_l = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+#if UI_LINUX_HAS_WL_CURSOR
+// The theme names of each UI_CURSOR_*: the CSS name, then the old X name.
+static const char *const cursor_names[][2] = {
+    [UI_CURSOR_DEFAULT]   = { "default", "left_ptr" },
+    [UI_CURSOR_POINTER]   = { "pointer", "hand2" },
+    [UI_CURSOR_TEXT]      = { "text", "xterm" },
+    [UI_CURSOR_RESIZE_EW] = { "ew-resize", "sb_h_double_arrow" },
+    [UI_CURSOR_RESIZE_NS] = { "ns-resize", "sb_v_double_arrow" },
+};
+
+static void cursor_theme_drop(LinuxShell *s) {
+    if (!s->cursor_theme) return;
+    void (*destroy)(struct wl_cursor_theme *) = (void (*)(struct wl_cursor_theme *))dlsym(s->cursor_lib, "wl_cursor_theme_destroy");
+    if (destroy) destroy(s->cursor_theme);
+    s->cursor_theme = NULL;
+}
+
+// Draws the shape from the cursor theme. With no library, theme or name, the compositor keeps its shape.
+static void cursor_apply_theme(LinuxShell *s) {
+    if (!s->wl_shm) return;
+    if (!s->cursor_lib) s->cursor_lib = dlopen("libwayland-cursor.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!s->cursor_lib) return;
+    struct wl_cursor_theme *(*load)(const char *, int, struct wl_shm *) =
+        (struct wl_cursor_theme *(*)(const char *, int, struct wl_shm *))dlsym(s->cursor_lib, "wl_cursor_theme_load");
+    struct wl_cursor *(*get)(struct wl_cursor_theme *, const char *) =
+        (struct wl_cursor *(*)(struct wl_cursor_theme *, const char *))dlsym(s->cursor_lib, "wl_cursor_theme_get_cursor");
+    struct wl_buffer *(*buffer_of)(struct wl_cursor_image *) =
+        (struct wl_buffer *(*)(struct wl_cursor_image *))dlsym(s->cursor_lib, "wl_cursor_image_get_buffer");
+    if (!load || !get || !buffer_of) return;
+    int sc = s->wl_comp_ver >= 3u && s->scale >= 2.0f ? (int)s->scale : 1;
+    if (s->cursor_theme && s->cursor_theme_scale != sc) cursor_theme_drop(s);
+    if (!s->cursor_theme) {
+        const char *env = getenv("XCURSOR_SIZE");
+        long size = env ? strtol(env, NULL, 10) : 0;
+        if (size <= 0 || size > 256) size = 24;
+        s->cursor_theme = load(getenv("XCURSOR_THEME"), (int)size * sc, s->wl_shm);
+        s->cursor_theme_scale = sc;
+        if (!s->cursor_theme) return;
+    }
+    struct wl_cursor *c = get(s->cursor_theme, cursor_names[s->cursor_kind][0]);
+    if (!c) c = get(s->cursor_theme, cursor_names[s->cursor_kind][1]);
+    if (!c || c->image_count == 0u) return;
+    struct wl_cursor_image *img = c->images[0];
+    struct wl_buffer *buf = buffer_of(img);
+    if (!buf) return;
+    if (!s->cursor_surf) s->cursor_surf = wl_compositor_create_surface(s->wl_comp);
+    if (!s->cursor_surf) return;
+    // A buffer size that the scale does not divide is a protocol error.
+    if (img->width % (uint32_t)sc != 0u || img->height % (uint32_t)sc != 0u) sc = 1;
+    if (s->wl_comp_ver >= 3u) wl_surface_set_buffer_scale(s->cursor_surf, sc);
+    wl_pointer_set_cursor(s->wl_ptr, s->ptr_serial, s->cursor_surf, (int32_t)img->hotspot_x / sc, (int32_t)img->hotspot_y / sc);
+    wl_surface_attach(s->cursor_surf, buf, 0, 0);
+    wl_surface_damage(s->cursor_surf, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_commit(s->cursor_surf);
+}
+#endif
+
+// Sends the current shape with the serial of the last enter. The caller holds s->mu.
+static void cursor_apply(LinuxShell *s) {
+    if (!s->wl_ptr || !s->ptr_in) return;
+    if (!s->shape_dev && s->shape_mgr) s->shape_dev = wp_cursor_shape_manager_v1_get_pointer(s->shape_mgr, s->wl_ptr);
+    if (s->shape_dev) {
+        static const uint32_t shapes[] = {
+            [UI_CURSOR_DEFAULT]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+            [UI_CURSOR_POINTER]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+            [UI_CURSOR_TEXT]      = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+            [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+            [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        };
+        wp_cursor_shape_device_v1_set_shape(s->shape_dev, s->ptr_serial, shapes[s->cursor_kind]);
+        return;
+    }
+#if UI_LINUX_HAS_WL_CURSOR
+    cursor_apply_theme(s);
+#endif
+}
+
+UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
+    pthread_mutex_lock(&s->mu);
+    s->cursor_kind = kind;
+    cursor_apply(s);
+    pthread_mutex_unlock(&s->mu);
+    if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
+    return 1u;
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p;
     LinuxShell *s = d;
+    // The shape is undefined after each enter, so set it again.
+    if (sf == s->wl_surf) {
+        pthread_mutex_lock(&s->mu);
+        s->ptr_in = true;
+        s->ptr_serial = ser;
+        cursor_apply(s);
+        pthread_mutex_unlock(&s->mu);
+    }
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+    (void)p; (void)ser; (void)sf;
+    LinuxShell *s = d;
+    pthread_mutex_lock(&s->mu);
+    s->ptr_in = false;
+    pthread_mutex_unlock(&s->mu);
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
     LinuxShell *s = d;
@@ -500,9 +600,13 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     if (!s->wl_ptr) return;
+    pthread_mutex_lock(&s->mu);
+    if (s->shape_dev) { wp_cursor_shape_device_v1_destroy(s->shape_dev); s->shape_dev = NULL; }
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
     s->wl_ptr = NULL;
+    s->ptr_in = false;
+    pthread_mutex_unlock(&s->mu);
 }
 
 static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
@@ -748,6 +852,10 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
 #endif
+    } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->shape_mgr) {
+        s->shape_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+    } else if (strcmp(iface, wl_shm_interface.name) == 0 && !s->wl_shm) {
+        s->wl_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
         if (cs && !cs->mgr) {
@@ -813,6 +921,13 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
         s->wl_seat = NULL;
     }
     s->wl_seat_ver = 0u;
+    if (s->shape_mgr) { wp_cursor_shape_manager_v1_destroy(s->shape_mgr); s->shape_mgr = NULL; }
+#if UI_LINUX_HAS_WL_CURSOR
+    cursor_theme_drop(s);
+    if (s->cursor_lib) { dlclose(s->cursor_lib); s->cursor_lib = NULL; }
+#endif
+    if (s->cursor_surf) { wl_surface_destroy(s->cursor_surf); s->cursor_surf = NULL; }
+    if (s->wl_shm) { wl_shm_destroy(s->wl_shm); s->wl_shm = NULL; }
     for (uint32_t i = 0; i < s->out_n; i++) {
         if (s->xdg_out[i]) zxdg_output_v1_destroy(s->xdg_out[i]);
         s->xdg_out[i] = NULL;

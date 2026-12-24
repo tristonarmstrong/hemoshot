@@ -1,0 +1,35 @@
+/// Our GNOME Shell extension, and the program that installs it: `tools/extension.sh`.
+/// The CLI and the settings window use the same one.
+namespace desk
+
+pub const EXTENSION_UUID: str = "bloodshot@klectr.dev"
+
+/// The installer of the program `program`, a full path. It is beside the installed program.
+/// A program that runs from `build/` uses the one of the repository. No other path counts.
+pub fn extension_script(program: str) -> Option<str> needs { std.sys.Fs } {
+    if !program.starts_with("/") { return .None }
+    let folder = std.path.parent(program) ?? return .None
+    let beside = std.path.join(folder, "tools/extension.sh")
+    if is_there(beside) { return .Some(beside) }
+    if !folder.ends_with("/build") { return .None }
+    let source = std.path.join(std.path.parent(folder) ?? return .None, "tools/extension.sh")
+    if is_there(source) { .Some(source) } else { .None }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs the installer with `install`, `remove` or `status`, and gives its words.
+pub fn run_extension(program: str, word: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let .Some(script) = extension_script(program) else { fail .Invalid { message: "the extension installer is not beside this program" } }
+    let got = run([script, word.clone()], 30)?
+    (std.bytes.to_str(got.out.view_of()) ?? "").trim().clone()
+}
+
+/// Whether the files of the extension are there for this user. It does not tell that GNOME runs it.
+pub fn extension_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data == "" { data = std.path.join(home_dir(), ".local/share") }
+    is_there(std.path.join(data, "gnome-shell/extensions/$EXTENSION_UUID/metadata.json"))
+}

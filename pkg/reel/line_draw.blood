@@ -1,0 +1,277 @@
+/// The view of the timeline: the ruler, the pieces with their pictures and their sound, and the play head.
+/// `lane.blood` has the geometry. To add a lane: its height in `line_h`, and a function here.
+namespace reel
+
+priv const TEAL: u32 = 0x4a9ea8
+priv const VIOLET: u32 = 0x8c78e0
+
+fn timeline(s: CutterState, mut v: ui.View<CutMsg>) {
+    let l = s.lane()
+    // The node starts at the window edge, so that the handles get the pointer too.
+    v.stack("line", ui.Box { w: .Fill, h: .Fixed(s.line_h()), style: v.style(ui.Style { clip_children: true, ..paint_box(CHROME, 1.0) }) }) { mut v =>
+        ruler(s, l, mut v)
+        if s.sole() is .Some(a) { removed_parts(s, l, a, mut v) }
+        for a in s.line.slots { piece(s, l, a, mut v) }
+        span_lanes(s, l, mut v)
+        frame_of_target(s, l, mut v)
+        for (id, r) in s.chips(l) { chip(s, id, r, mut v) }
+        if s.drag is .Piece { id, x, moves, .. } && moves { moving(s, id, x, mut v) }
+        play_head(s, l, mut v)
+        if s.bar() is .Some((x, w)) {
+            put(mut v, "bar", Spot { x: TRACK_PAD + x, y: s.line_h() - 8.0, w, h: 4.0 }, ui.Style { radius: 2.0, ..paint_box(0xffffff, 0.22) })
+        }
+    }
+    v.on_input() { move e =>
+        let x = e.x - TRACK_PAD
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(CutMsg.LineDown { x, y: e.y })
+            .Down { button: .Right, .. } => .Send(CutMsg.LineMenu { x, y: e.y })
+            .Down { .. } => .Take
+            .Move => .Send(CutMsg.LineMove { x })
+            .Up { .. } | .Cancel => .Send(CutMsg.Up)
+            .Wheel { dx, dy, .. } => .Send(CutMsg.LineWheel { x, by: if dy.abs() > dx.abs() { dy } else { dx }, zoom: e.mods.cmd })
+            _ => .Pass
+        }
+    }
+}
+
+/// True if a part of the track is in the window.
+priv fn CutterState.sees(s: CutterState, x: f32, w: f32) -> bool { x + w > -TRACK_PAD && x < s.track_w() + TRACK_PAD }
+
+/// `0:05`, or `0:05.5` for small steps.
+priv fn ruler_text(us: u64, step: u64) -> str {
+    let text = clock_text(us / 1000)
+    if step >= 1_000_000 { text } else { "$text.${us / 100_000 % 10}" }
+}
+
+priv fn ruler(s: CutterState, l: Lane, mut v: ui.View<CutMsg>) {
+    let step = ruler_step(l.scale)
+    let w = s.track_w()
+    let first = std.f64.max(l.us(-TRACK_PAD), 0.0).to_u64() / step
+    let marks: Vec<u64> = []
+    let n = first
+    while n * step <= s.line.length_us && l.x_of(n * step) < w + TRACK_PAD && marks.len() < 60 {
+        marks.push(n * step)
+        n += 1
+    }
+    v.stack("ruler", ui.Box { w: .Fill, h: .Fixed(LANE_Y) }) { mut v =>
+        // Small lines need no nodes.
+        for us in marks {
+            for part in 0u64..5 {
+                let x = TRACK_PAD + l.x_of(us + step * part / 5)
+                if us + step * part / 5 > s.line.length_us { break }
+                let h: f32 = if part == 0 { 7.0 } else { 4.0 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 20.0 - h, 1.0, h), fill: rgb(0xffffff, if part == 0 { 0.3 } else { 0.14 }) })
+            }
+        }
+        for us in marks {
+            let x = TRACK_PAD + l.x_of(us) + 4.0
+            if x < 0.0 || x > s.w - 30.0 { continue }
+            v.stack("t$us", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: 4.0 } }) { mut v => write(mut v, "text", ruler_text(us, step), words(FAINT, 10.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+/// The small pictures. `x0` is the left end of the box around them.
+priv fn pictures(s: CutterState, cells: Vec<Cell>, x0: f32, mut v: ui.View<CutMsg>) {
+    let full = s.cell_w()
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let id = s.thumb(c)
+        if id.raw == 0 { continue }
+        let r = Spot { x: c.x - x0, y: 0.0, w: c.w, h: s.thumb_h() }
+        panel(mut v, "cell$i", r, ui.Style { clip_children: true, ..paint_box(0x000000, 0.0) }) { mut v => v.image("thumb", ui.Size { w: full, h: s.thumb_h() }, id) }
+    }
+}
+
+/// The loudness of a part of the recording, as thin bars.
+priv fn wave(s: CutterState, l: Lane, from: f32, to: f32, source_us: f64, speed: f64, quiet: bool, mut v: ui.View<CutMsg>) {
+    if s.wave.is_empty() { return }
+    let each = 3.0 / l.scale * speed / 1_000_000.0 * WAVE_RATE.to_f64()
+    let i = std.f32.max(((-TRACK_PAD - from) / 3.0).floor(), 0.0).to_u64()
+    let start = source_us / 1_000_000.0 * WAVE_RATE.to_f64()
+    loop {
+        let x = i.to_f32() * 3.0
+        if from + x + 2.0 > to || from + x > s.track_w() + TRACK_PAD { return }
+        let a = (start + i.to_f64() * each).to_u64()
+        let b = std.num.max((start + (i + 1).to_f64() * each).to_u64(), a + 1)
+        let most: u8 = 0
+        // Long parts need only some of their values.
+        let skip = std.num.max((b - a) / 24, 1)
+        let k = a
+        while k < b && k < s.wave.len() {
+            most = std.num.max(most, s.wave[k])
+            k += skip
+        }
+        let h = std.f32.max(most.to_f32() / 255.0 * (WAVE_H - 4.0), 1.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, s.thumb_h() + WAVE_H - 2.0 - h, 2.0, h), fill: rgb(if quiet { DEAD } else { TEAL }, 1.0) })
+        i += 1
+    }
+}
+
+/// What the trim removed from the only piece. It is dark, and a handle can bring it back.
+priv fn removed_parts(s: CutterState, l: Lane, a: film.Slot, mut v: ui.View<CutMsg>) {
+    let (lead, tail) = s.removed()
+    for (key, from, to) in [("before", a.play_us.to_f64() - lead, a.play_us.to_f64()), ("after", a.end_us.to_f64(), a.end_us.to_f64() + tail)] {
+        let (x, end) = (l.x(from), l.x(to))
+        if end - x < 1.0 || !s.sees(x, end - x) { continue }
+        let left = std.f32.max(x, -TRACK_PAD)
+        let r = Spot { x: TRACK_PAD + left, y: LANE_Y, w: std.f32.min(end, s.track_w() + TRACK_PAD) - left, h: s.lane_h() }
+        panel(mut v, key, r, ui.Style { clip_children: true, ..paint_box(RAISED, 1.0) }) { mut v =>
+            let cells = s.cells(l, x, end, if key == "before" { 0.0 } else { a.source_end_us.to_f64() }, a.speed)
+            pictures(s, cells, left, mut v)
+            put(mut v, "shade", Spot { w: r.w, h: r.h }, paint_box(CHROME, 0.78))
+        }
+    }
+}
+
+/// One piece: the gap before it, its pictures and its sound, and its freeze.
+priv fn piece(s: CutterState, l: Lane, a: film.Slot, mut v: ui.View<CutMsg>) {
+    let from = l.x_of(a.from_us)
+    let (x, still, end) = (l.x_of(a.play_us), l.x_of(a.hold_us), l.x_of(a.end_us))
+    if !s.sees(from, end - from) { return }
+    let p = s.project.pieces[a.index]
+    v.stack("piece${a.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if a.play_us > a.from_us { still_part(s, "gap", "Black", from, x, a.play_us - a.from_us, 0x000000, mut v) }
+        // A long piece draws only the part in the window.
+        let left = std.f32.max(x, -TRACK_PAD)
+        let right = std.f32.min(still, s.track_w() + TRACK_PAD)
+        // A thin line between two pieces shows the cut.
+        let space: f32 = if s.line.slots.len() > 1 { 1.0 } else { 0.0 }
+        if right - left > 0.5 {
+            let r = Spot { x: TRACK_PAD + left + (if left == x { space } else { 0.0 }), y: LANE_Y, w: std.f32.max(right - left - space * 2.0, 1.0), h: s.lane_h() }
+            panel(mut v, "body", r, ui.Style { clip_children: true, radius: 3.0, ..paint_box(RAISED, 1.0) }) { mut v =>
+                if s.clip.sound { wave_box(s, l, a, x, still, left, p.mute, mut v) }
+                pictures(s, s.piece_cells(l, a), left, mut v)
+                labels(s, p, r.w, mut v)
+            }
+        }
+        if end > still { still_part(s, "hold", "Freeze", still, end, a.end_us - a.hold_us, 0x2c3e50, mut v) }
+    }
+}
+
+priv fn wave_box(s: CutterState, l: Lane, a: film.Slot, x: f32, still: f32, left: f32, quiet: bool, mut v: ui.View<CutMsg>) {
+    let skipped = (((left - x) / 3.0).floor() * 3.0).to_f64()
+    let from = x + skipped.to_f32()
+    v.stack("wave", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        wave(s, l, from, still, a.source_from_us.to_f64() + skipped / l.scale * a.speed, a.speed, quiet, mut v)
+    }
+}
+
+/// The marks for the speed and the sound of a piece.
+priv fn labels(s: CutterState, p: film.Piece, w: f32, mut v: ui.View<CutMsg>) {
+    if w < 44.0 || (p.speed == 1.0 && !p.mute) { return }
+    v.row("labels", ui.Box { w: .Fill, h: .Fixed(s.thumb_h()), gap: 4.0, align: .End, pad: ui.Insets { left: if s.line.slots.len() > 1 { 16.0 } else { 6.0 }, right: 0.0, top: 0.0, bottom: 4.0 } }) { mut v =>
+        let look = v.style(ui.Style { radius: 4.0, ..paint_box(0x000000, 0.7) })
+        if p.speed != 1.0 {
+            v.row("speed", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, pad: ui.Insets { left: 5.0, right: 5.0, top: 0.0, bottom: 0.0 }, style: look }) { mut v => write(mut v, "text", speed_text(p.speed), words(INK, 10.0, ui.FACE_MEDIUM)) }
+        }
+        if p.mute && w > 72.0 {
+            v.row("mute", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, pad: ui.Insets { left: 5.0, right: 5.0, top: 0.0, bottom: 0.0 }, style: look }) { mut v => write(mut v, "text", "Muted", words(INK, 10.0, ui.FACE_MEDIUM)) }
+        }
+    }
+}
+
+/// A gap or a freeze.
+priv fn still_part(s: CutterState, key: str, name: str, from: f32, to: f32, us: u64, color: u32, mut v: ui.View<CutMsg>) {
+    let r = Spot { x: TRACK_PAD + from, y: LANE_Y, w: to - from, h: s.lane_h() }
+    panel(mut v, key, r, ui.Style { clip_children: true, radius: 3.0, border_w: 1.0, border: .Some(rgb(0xffffff, 0.14)), ..paint_box(color, 1.0) }) { mut v =>
+        if r.w < 40.0 { return }
+        v.col("text", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            write(mut v, "name", name, words(SOFT, 11.0, ui.FACE_MEDIUM))
+            write(mut v, "long", "${decimals(us.to_f64() / 1_000_000.0, 1)} s", words(FAINT, 10.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn chip(s: CutterState, id: u64, r: Spot, mut v: ui.View<CutMsg>) {
+    let on = s.selected == id
+    panel(mut v, "chip$id", Spot { x: TRACK_PAD + r.x, ..r }, ui.Style { radius: 5.0, border_w: 1.0, border: .Some(rgb(if on { ACCENT } else { 0xffffff }, if on { 1.0 } else { 0.25 })), ..paint_box(RAISED, 1.0) }) { mut v =>
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", .EyeOff, rgb(SOFT, 1.0)) }
+    }
+}
+
+/// The red frame and the handles of the piece that the user trims.
+priv fn frame_of_target(s: CutterState, l: Lane, mut v: ui.View<CutMsg>) {
+    let .Some(p) = s.target() else { return }
+    for a in s.line.slots {
+        if a.id != p.id { continue }
+        let r = s.slot_spot(l, a)
+        if !s.sees(r.x - HANDLE_W, r.w + HANDLE_W * 2.0) { return }
+        let red = paint_box(ACCENT, 1.0)
+        let x = std.f32.max(r.x, -TRACK_PAD)
+        let w = std.f32.min(r.x + r.w, s.track_w() + TRACK_PAD) - x
+        put(mut v, "top", Spot { x: TRACK_PAD + x, y: r.y - 2.0, w, h: 2.0 }, red)
+        put(mut v, "low", Spot { x: TRACK_PAD + x, y: r.y + r.h, w, h: 2.0 }, red)
+        let (left, right) = s.handles(l, a)
+        for (key, h) in [("hold-a", left), ("hold-b", right)] {
+            panel(mut v, key, Spot { x: TRACK_PAD + h.x, ..h }, ui.Style { radius: 4.0, ..red }) { mut v =>
+                put(mut v, "grip", Spot { x: 5.0, y: h.h / 2.0 - 8.0, w: 2.0, h: 16.0 }, ui.Style { radius: 1.0, ..paint_box(0xffffff, 0.9) })
+            }
+        }
+    }
+}
+
+/// A piece that the pointer moves: its picture at the pointer, and a line at its new place.
+priv fn moving(s: CutterState, id: u64, x: f32, mut v: ui.View<CutMsg>) {
+    let (_, mark) = s.drop_at(id, x)
+    put(mut v, "drop", Spot { x: TRACK_PAD + mark - 1.5, y: LANE_Y - 5.0, w: 3.0, h: s.lane_h() + 10.0 }, ui.Style { radius: 1.5, ..paint_box(0xffffff, 1.0) })
+    for a in s.line.slots {
+        if a.id != id { continue }
+        let c = Cell { x: 0.0, w: s.cell_w(), level: 0, frame: film.frame_at(a.source_from_us, s.clip.fps) }
+        let r = Spot { x: TRACK_PAD + x - c.w / 2.0, y: LANE_Y + 6.0, w: c.w, h: s.thumb_h() }
+        panel(mut v, "ghost", r, ui.Style { opacity: 0.85, clip_children: true, border_w: 2.0, ..ui.Style { border: .Some(rgb(ACCENT, 1.0)), ..paint_box(RAISED, 1.0) } }) { mut v =>
+            if s.thumb(c).raw != 0 { v.image("thumb", ui.Size { w: c.w, h: r.h }, s.thumb(c)) }
+        }
+    }
+}
+
+priv fn play_head(s: CutterState, l: Lane, mut v: ui.View<CutMsg>) {
+    let x = l.x_of(s.now_us())
+    if s.frames() == 0 || !s.sees(x, 1.0) { return }
+    let p = TRACK_PAD + x
+    let h = s.lane_h()
+    put(mut v, "head-shade", Spot { x: p - 2.0, y: LANE_Y - 4.0, w: 4.0, h: h + 8.0 }, paint_box(0x000000, 0.45))
+    put(mut v, "head", Spot { x: p - 1.0, y: LANE_Y - 8.0, w: 2.0, h: h + 13.0 }, paint_box(0xffffff, 1.0))
+    put(mut v, "knob", Spot { x: p - 5.0, y: LANE_Y - 12.0, w: 10.0, h: 10.0 }, ui.Style { corners: .Circle, ..paint_box(0xffffff, 1.0) })
+}
+
+// ---- The lanes for the zooms and the hidden areas
+
+priv fn span_lanes(s: CutterState, l: Lane, mut v: ui.View<CutMsg>) {
+    if s.zooms_y() is .Some(y) { empty_lane(mut v, "zooms", y, s.track_w(), EXTRA_H, if s.project.zooms.is_empty() { "Zooms" } else { "" }) }
+    if s.regions_y() is .Some(y) { empty_lane(mut v, "regions", y, s.track_w(), s.regions_h(), if s.project.regions.is_empty() { "Hidden areas" } else { "" }) }
+    let all = s.blocks(l)
+    // The selected one is on top.
+    for on in [false, true] {
+        for i in 0..all.len() {
+            let b = all[i]
+            if (b.what == s.picked) != on || !s.sees(b.at.x, b.at.w) { continue }
+            block(s, i, b, on, mut v)
+        }
+    }
+}
+
+/// The ground of a lane, with its name while there is nothing on it.
+priv fn empty_lane(mut v: ui.View<CutMsg>, key: str, y: f32, w: f32, h: f32, name: str) {
+    panel(mut v, key, Spot { x: TRACK_PAD, y, w, h }, ui.Style { radius: 5.0, ..paint_box(0xffffff, 0.03) }) { mut v =>
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => write(mut v, "name", name, words(FAINT, 11.0, ui.FACE_REGULAR)) }
+    }
+}
+
+priv fn block(s: CutterState, i: u64, b: Block, on: bool, mut v: ui.View<CutMsg>) {
+    let zoom = b.what is .Zoom { .. }
+    let color = if zoom { VIOLET } else { TEAL }
+    let name = if b.what is .Zoom { id } && s.project.zoom(id) is .Some(z) { "Zoom ${speed_text(z.style.level.to_f64())}" }
+        else if b.what is .Region { id } && s.project.region_of(id) is .Some(r) { match r.cover { .Solid => "Hidden", .Blur => "Blurred", .Pixelate => "Pixelated" } }
+        else { "" }
+    let r = Spot { x: TRACK_PAD + b.at.x, ..b.at }
+    let look = ui.Style { clip_children: true, radius: 5.0, border_w: if on { 1.5 } else { 1.0 }, border: .Some(if on { rgb(0xffffff, 0.95) } else { rgb(color, 0.9) }), ..paint_box(color, if on { 0.6 } else { 0.32 }) }
+    panel(mut v, "span$i", r, look) { mut v =>
+        if on && r.w > 24.0 {
+            for x in [4.0f32, r.w - 6.0] { put(mut v, "grip${x.to_u32()}", Spot { x, y: r.h / 2.0 - 4.0, w: 2.0, h: 8.0 }, ui.Style { radius: 1.0, ..paint_box(0xffffff, 0.8) }) }
+        }
+        if r.w < 60.0 { return }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 11.0, right: 4.0, top: 0.0, bottom: 0.0 } }) { mut v => write(mut v, "name", name, words(INK, if r.h < EXTRA_H { 10.0 } else { 11.0 }, ui.FACE_MEDIUM)) }
+    }
+}

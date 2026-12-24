@@ -3,9 +3,11 @@
 
 usage: run.py MODE tools/headless/drive.py [--size WxH] SCRIPT -- PROGRAM ARGS...
 SCRIPT is steps with commas: "wait 1, move 100 100, down, move 500 400, up, key Return, click 20 20, rclick, type abc, combo Control_L+s"
+"until Return bloodshot/record.lock" presses the key each second until the file is in XDG_RUNTIME_DIR.
 It must run inside tools/mock-portal/run.py, which gives a private session bus.
+MOCK_COMPOSITOR="gnome-shell --unsafe-mode" takes the place of `mutter`. MOCK_GSETTINGS=keyfile gives it settings from XDG_CONFIG_HOME.
 """
-import os, subprocess, sys, tempfile, time
+import os, shlex, subprocess, sys, tempfile, time
 from gi.repository import Gio, GLib
 
 if not os.environ.get("BLOODSHOT_MOCK"):
@@ -20,7 +22,7 @@ KEYS = {"Return": 0xFF0D, "Escape": 0xFF1B, "Tab": 0xFF09, "BackSpace": 0xFF08, 
 status = 1
 with tempfile.TemporaryDirectory(prefix="bloodshot-") as run:
     os.chmod(run, 0o700)
-    env = dict(os.environ, XDG_RUNTIME_DIR=run, GSETTINGS_BACKEND="memory", NO_AT_BRIDGE="1")
+    env = dict(os.environ, XDG_RUNTIME_DIR=run, GSETTINGS_BACKEND=os.environ.get("MOCK_GSETTINGS", "memory"), NO_AT_BRIDGE="1")
     env.pop("WAYLAND_DISPLAY", None); env.pop("DISPLAY", None)
     log = open(os.path.join(run, "mutter.log"), "w")
     helpers = []
@@ -44,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="bloodshot-") as run:
         nodes = subprocess.run(["pw-dump"], env=env, capture_output=True, text=True).stdout
         if "api.alsa" in nodes or "RawSpeakers" in nodes: sys.exit("the private sound server has a real device; stopping")
         if not os.environ.get("MOCK_SILENT"): helpers.append(subprocess.Popen(["gst-launch-1.0", "-q", "audiotestsrc", "is-live=true", "freq=440", "!", "pulsesink"], env=env, stdout=log, stderr=log))
-    mutter = subprocess.Popen(["mutter", "--headless", "--wayland", "--no-x11", "--wayland-display", "shot-0", "--virtual-monitor", size],
+    mutter = subprocess.Popen([*shlex.split(os.environ.get("MOCK_COMPOSITOR", "mutter")), "--headless", "--wayland", "--no-x11", "--wayland-display", "shot-0", "--virtual-monitor", size],
                               env=env, stdout=log, stderr=log)
     app = None
     try:
@@ -96,6 +98,10 @@ with tempfile.TemporaryDirectory(prefix="bloodshot-") as run:
             elif op == "key":
                 if rest[0] not in KEYS and len(rest[0]) != 1: sys.exit("unknown key: " + rest[0])
                 press(rest[0])
+            elif op == "until":
+                end = time.monotonic() + 30
+                while not os.path.exists(os.path.join(run, rest[1])) and app.poll() is None and time.monotonic() < end:
+                    press(rest[0]); time.sleep(1)
             elif op == "type":
                 for c in " ".join(rest): press(c if c != " " else "space")
             elif op == "combo":

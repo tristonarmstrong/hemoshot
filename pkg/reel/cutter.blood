@@ -1,61 +1,148 @@
-/// The state of the video editor and what its messages do. The loop and the workers are in `cutter_window.blood`.
+/// The state of the video editor and what its messages do. `film.Project` is the one truth about the edits.
+/// `cutter_edit.blood` changes it, `cutter_line.blood` has the pointer on the timeline, and `export_state.blood` has
+/// the export. The loop and the workers are in `cutter_window.blood`.
 namespace reel
 
 @derive(Copy, Eq, Show) enum Scene { Empty, Loading, Broken, Ready }
 
-@derive(Copy, Eq) enum Drag {
+/// What the pointer holds. The piece in it is the piece at the start of the drag.
+@derive(Eq) enum Drag {
     None
     Seek
-    /// The distance between the pointer and the edge at the start of the drag.
-    Start { off: f32 }
-    End { off: f32 }
+    /// `off` is the distance between the pointer and the edge at the start of the drag.
+    Start { slot: Grab, off: f32 }
+    End { slot: Grab, off: f32 }
+    Gap { slot: Grab, off: f32 }
+    /// `moves` becomes true when the pointer goes away from its first place.
+    Piece { id: u64, from: f32, x: f32, moves: bool }
+    /// The scroll bar.
+    Bar { from: f32, scroll: f64 }
     Crop { grip: Grip, from: desk.CropBox, x: f32, y: f32 }
+    /// The box for the place of a zoom.
+    Aim { from: film.Zoom, x: f32, y: f32 }
+    /// A hidden area on the picture, and a new one. `id` is 0 until the pointer moved.
+    Area { grip: Grip, from: film.Region, x: f32, y: f32 }
+    Draw { id: u64, x: f32, y: f32 }
+    /// A zoom or a hidden area on the timeline.
+    Span { span: Span, from: f32, moves: bool }
 }
 
-@derive(Copy, Eq) enum CutMsg {
+/// A piece and its place in the output at the start of a drag.
+@derive(Eq) struct Grab { pub piece: film.Piece, pub play_us: u64, pub hold_us: u64 }
+
+/// The pages of the side panel. To add one, add its name in `tabs` and its content in `side_draw.blood`.
+@derive(Copy, Eq, Show) enum Tab { Edit, Sound, Frame, Zoom, Hide, Pointer }
+
+fn tabs() -> Vec<(Tab, str)> { [(.Edit, "Edit"), (.Sound, "Sound"), (.Frame, "Frame"), (.Zoom, "Zoom"), (.Hide, "Hide"), (.Pointer, "Pointer")] }
+
+@derive(Eq) enum CutMsg {
     Play
     Step { by: i64 }
     ToStart
     ToEnd
-    TrimStart
-    TrimEnd
-    TrimReset
+    /// One change of the project. `first` starts a new step for undo, so a drag is one step.
+    Edit { change: Change, first: bool }
+    /// A button or a key for the pieces.
+    Tool { tool: Tool }
+    /// A command for the zooms and the hidden areas.
+    Span { tool: SpanTool }
+    /// A color for the thing that the present page shows.
+    Color { c: film.Color }
+    /// The stops of the gradient.
+    Stop { op: StopOp, first: bool }
+    /// Show the gradient controls.
+    OwnGradient
+    /// A text field: open it, take its text, and close it. `id` is the field in the window.
+    Type { field: Field, id: ui.Id }
+    Typed { text: str }
+    TypeEnd { keep: bool }
+    /// The panel with the saved looks.
+    Looks { open: bool }
+    Look { op: LookOp }
+    Undo
+    Redo
+    Tab { tab: Tab }
+    /// The menu for the pieces, with its lower left corner at a point of the window.
+    Menu { x: f32, y: f32 }
+    /// The menu with the sizes for services.
+    Sizes { x: f32, y: f32 }
+    MenuClose
+    /// Take no piece.
+    Escape
     /// The pointer on the timeline.
-    LineDown { x: f32 }
+    LineDown { x: f32, y: f32 }
+    LineMenu { x: f32, y: f32 }
     LineMove { x: f32 }
+    LineWheel { x: f32, by: f32, zoom: bool }
+    /// Make the timeline larger or smaller.
+    Zoom { factor: f64 }
     /// The pointer on the picture.
     ViewDown { x: f32, y: f32 }
     ViewMove { x: f32, y: f32 }
     Up
-    Speed { speed: f64 }
-    Size { scale: Scale }
-    Format { format: desk.ExportFormat }
-    Mute { on: bool }
     Crop
-    CropReset
-    Export
+    /// Show the file dialog for the background music.
+    ChooseMusic
+    /// The same for the background picture.
+    ChoosePicture
+    /// The export panel.
+    Panel { open: bool }
+    Format { format: desk.ExportFormat }
+    Quality { quality: desk.Quality }
+    Side { side: u32 }
+    Fps { fps: u32 }
+    GifFps { fps: u32 }
+    /// A limit of the list. 0 means none.
+    Limit { bytes: u64 }
+    /// A limit that the user types.
+    Custom
+    CustomText { text: str }
+    Hardware { on: bool }
+    /// Make the file.
+    Save { to: Target }
+    /// The card of the new file.
+    Share { act: Act }
+    CardClose
     Halt
     Open
     Close
     /// Stop the export and close.
     CloseNow
     CloseNot
-    Escape
 }
 
-/// Work for the loop.
-@derive(Copy, Eq) enum Do { Play, Pause, Export, Halt }
+/// Where the new file goes.
+@derive(Copy, Eq) enum Target { Folder, Choose, Clipboard }
 
-struct Notice { pub text: str, pub bad: bool = false, pub until_ns: u64 = 0 }
+/// What the user does with the new file.
+@derive(Copy, Eq) enum Act { CopyFile, Reveal, Upload, Open }
+
+/// Work for the loop.
+@derive(Copy, Eq) enum Do { Play, Pause, Export, Halt, Remember, Share { act: Act }, StopShare }
+
+/// A dialog of the desktop that the loop must show.
+@derive(Copy, Eq) enum Dialog { None, Video, Dest, Music, Picture }
+
+/// The new file, for the card after an export.
+struct Made {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub note: str = ""
+    /// The result of the last action of the card.
+    pub said: str = ""
+    pub bad: bool = false
+    /// An action runs.
+    pub busy: bool = false
+}
+
+/// A short message above the timeline. `undo` adds a button that starts over.
+struct Notice { pub text: str, pub bad: bool = false, pub until_ns: u64 = 0, pub undo: bool = false }
 
 const CUT_TOP: f32 = 52.0
 const CUT_SIDE: f32 = 288.0
 const CUT_BAR: f32 = 48.0
-const CUT_LINE: f32 = 84.0
-/// The space on each side of the track. A trim handle fits in it.
-const TRACK_PAD: f32 = 28.0
-const TRACK_H: f32 = 56.0
-const HANDLE_W: f32 = 12.0
 
 struct CutterState {
     pub scene: Scene = .Empty
@@ -63,18 +150,65 @@ struct CutterState {
     /// The path of a file that did not open, and the reason.
     pub bad_path: str = ""
     pub why: str = ""
-    pub cut: Montage = Montage {}
-    /// The frame that shows.
+    /// The edits. Change them only with `edit`, so that undo, the preview and the saved file get the change.
+    pub project: film.Project = film.Project {}
+    /// The output order of the pieces, made from the project.
+    pub line: film.Timeline = film.Timeline {}
+    pub past: film.History = film.History.new(200)
+    /// The number of the present undo step.
+    pub tag: u64 = 0
+    /// What the output showed at the start of the undo step `anchor_tag`.
+    pub anchor: Option<film.Place> = .None
+    pub anchor_tag: u64 = 0
+    /// It grows with each change of the project.
+    pub revision: u64 = 0
+    /// The project before the first edit. It has the look for new recordings.
+    pub fresh: film.Project = film.Project {}
+    /// The pointer data of the recording, and whether the picture has no pointer.
+    pub track: film.PointerTrack = film.PointerTrack {}
+    pub apart: bool = false
+    /// The selected piece, or 0.
+    pub selected: u64 = 0
+    pub copied: Option<film.Piece> = .None
+    /// The selected zoom or hidden area. A piece is then not selected.
+    pub picked: Picked = .None
+    /// The number of rows for the hidden areas on the timeline.
+    pub rows: u64 = 1
+    /// The picture shows the box for the place of the selected zoom.
+    pub aiming: bool = false
+    /// The selected stop of the gradient, and whether its controls show.
+    pub stop: u64 = 0
+    pub own_gradient: bool = false
+    /// The open text field and its text.
+    pub typed: Option<(Field, str)> = .None
+    /// The saved looks, the changes for their file, and whether the panel is open.
+    pub book: Book = Book {}
+    pub book_work: Vec<BookOp> = []
+    pub looks_open: bool = false
+    /// The length of the background music. 0 if there is none, or if its file is not good.
+    pub music_ms: u64 = 0
+    /// The output frame that shows. The output has the frame rate of the recording.
     pub at: u64 = 0
     pub playing: bool = false
     /// Play again after the drag.
     pub resume: bool = false
     pub cropping: bool = false
     pub drag: Drag = .None
+    /// The scale of the timeline in pixels for each microsecond. 0 shows all of the video.
+    pub zoom: f64 = 0.0
+    pub scroll: f64 = 0.0
+    /// The scale at the start of a drag, and how far the drag moved the start of the output.
+    pub frozen: Option<Lane> = .None
+    pub shift: f64 = 0.0
+    pub tab: Tab = .Edit
+    pub menu: Option<(f32, f32)> = .None
+    /// The menu is the one with the sizes.
+    pub sizes: bool = false
     pub shot: ui.ImageId = ui.ImageId { raw: 0 }
-    pub thumbs: Vec<ui.ImageId> = []
-    /// The number of small pictures that show.
-    pub cells: u32 = 0
+    pub thumbs: Map<u64, ui.ImageId> = Map.new()
+    pub tiles: Tiles = Tiles {}
+    /// The loudness of the recording, `WAVE_RATE` values for each second.
+    pub wave: Vec<u8> = []
     /// The size and the scale of the window.
     pub w: f32 = 1120.0
     pub h: f32 = 736.0
@@ -82,12 +216,34 @@ struct CutterState {
     pub first: ui.app.Size
     /// The progress of the export, 0 to 1000.
     pub progress: Option<u32> = .None
+    /// The number of the present try of the export, from 1.
+    pub attempt: u32 = 1
+    /// The seconds that the export needs still. 0 means not known.
+    pub left_s: u64 = 0
+    /// The time and the progress at the start of the present try.
+    pub timed: Option<(u64, u32)> = .None
+    pub choices: desk.ExportChoices = desk.ExportChoices {}
+    /// The choices come from the last export, not from the defaults.
+    pub remembered: bool = false
+    pub encoders: desk.Encoders = desk.Encoders {}
+    /// The trials of the encoders are done.
+    pub tried: bool = false
+    pub panel: bool = false
+    pub target_file: Target = .Folder
+    pub ask: Dialog = .None
+    /// The path that the user chose for the export.
+    pub dest: str = ""
+    pub card: Option<Made> = .None
+    /// The settings have an upload server.
+    pub can_upload: bool = false
     pub ask_close: bool = false
     pub notice: Option<Notice> = .None
+    /// A message for the user that has no time yet. The loop shows it.
+    pub say: str = ""
     pub work: Vec<Do> = []
+    /// A worker makes something that shows soon.
+    pub waits: bool = false
     pub made: Vec<str> = []
-    /// Show the file dialog.
-    pub choose: bool = false
     pub over: bool = false
 }
 
@@ -101,7 +257,30 @@ fn base_name(path: str) -> str {
 fn CutterState.open(mut s: CutterState, c: Clip) {
     s.clip = c.clone()
     s.scene = .Ready
-    s.cut = Montage { span: Span { start: 0, end: c.frames() }, format: if c.path.ends_with(".webm") { .Webm } else if c.path.ends_with(".gif") { .Gif } else { .Mp4 } }
+    s.project = film.Project.new(c.source())
+    s.fresh = s.project.clone()
+    s.line = s.project.timeline()
+    s.past.clear()
+    s.track = film.PointerTrack {}
+    s.apart = false
+    s.picked = .None
+    s.rows = 1
+    s.aiming = false
+    s.typed = .None
+    s.looks_open = false
+    s.revision += 1
+    s.selected = 0
+    s.music_ms = 0
+    s.wave = []
+    s.zoom = 0.0
+    s.scroll = 0.0
+    s.frozen = .None
+    s.shift = 0.0
+    s.menu = .None
+    s.tab = .Edit
+    if !s.remembered { s.choices.format = if c.path.ends_with(".webm") { .Webm } else if c.path.ends_with(".gif") { .Gif } else { .Mp4 } }
+    s.panel = false
+    s.card = .None
     s.at = 0
     s.playing = false
     s.cropping = false
@@ -109,42 +288,14 @@ fn CutterState.open(mut s: CutterState, c: Clip) {
     s.notice = .None
 }
 
-fn CutterState.track_w(s: CutterState) -> f32 { std.f32.max(s.w - TRACK_PAD * 2.0, 0.0) }
+/// The number of frames of the output.
+fn CutterState.frames(s: CutterState) -> u64 { s.line.frames(s.clip.fps) }
 
-/// The size of the area around the picture.
-fn CutterState.stage(s: CutterState) -> (f32, f32) {
-    (std.f32.max(s.w - CUT_SIDE, 0.0), std.f32.max(s.h - CUT_TOP - CUT_BAR - CUT_LINE, 0.0))
-}
+/// The output time of the frame that shows.
+fn CutterState.now_us(s: CutterState) -> u64 { film.frame_us(s.at, s.clip.fps) }
 
-/// The place of the picture in that area.
-fn CutterState.view(s: CutterState) -> Spot {
-    let (w, h) = s.stage()
-    let (pw, ph) = fit_in(s.clip.w.to_f32(), s.clip.h.to_f32(), w - 48.0, h - 48.0, 2.0)
-    Spot { x: std.f32.floor((w - pw) / 2.0), y: std.f32.floor((h - ph) / 2.0), w: pw, h: ph }
-}
-
-/// The picture size to decode: as large as on the screen, but not larger than the video or `most`.
-fn CutterState.pixels(s: CutterState, most: f32) -> (u32, u32) {
-    let r = s.view()
-    let (vw, vh) = (s.clip.w.to_f32(), s.clip.h.to_f32())
-    let (w, h) = fit_in(vw, vh, std.f32.min(r.w * s.scale, most), std.f32.min(r.h * s.scale, most), 1.0)
-    (even(w), even(h))
-}
-
-fn CutterState.crop(s: CutterState) -> desk.CropBox {
-    s.cut.crop ?? desk.CropBox { x: 0, y: 0, w: s.clip.w / 2 * 2, h: s.clip.h / 2 * 2 }
-}
-
-/// The crop box in the coordinates of the area around the picture.
-fn CutterState.crop_spot(s: CutterState) -> Spot {
-    let r = s.view()
-    let k = r.w / std.f32.max(s.clip.w.to_f32(), 1.0)
-    let b = s.crop()
-    Spot { x: r.x + b.x.to_f32() * k, y: r.y + b.y.to_f32() * k, w: b.w.to_f32() * k, h: b.h.to_f32() * k }
-}
-
-/// Whether the result has sound.
-fn CutterState.loud(s: CutterState) -> bool { s.clip.sound && !s.cut.mute && s.cut.format != .Gif }
+/// What the output shows now.
+fn CutterState.place(s: CutterState) -> Option<film.Place> { s.line.place(film.sample_us(s.at, s.clip.fps)) }
 
 fn CutterState.pause(mut s: CutterState) {
     if s.playing { s.work.push(.Pause) }
@@ -152,154 +303,131 @@ fn CutterState.pause(mut s: CutterState) {
 }
 
 fn CutterState.play(mut s: CutterState) {
+    if s.frames() == 0 { return }
     // From the end, it starts again.
-    if s.at + 1 >= s.cut.span.end || s.at < s.cut.span.start { s.at = s.cut.span.start }
+    if s.at + 1 >= s.frames() { s.at = 0 }
+    s.cropping = false
     s.playing = true
     s.work.push(.Play)
 }
 
 fn CutterState.seek(mut s: CutterState, frame: u64) {
     s.pause()
-    s.at = std.num.min(frame, s.clip.frames() - 1)
+    s.anchor_tag = 0
+    s.at = std.num.min(frame, std.num.max(s.frames(), 1) - 1)
 }
 
-fn CutterState.update(mut s: CutterState, m: CutMsg) {
+/// Playback starts again with the new settings.
+fn CutterState.again(mut s: CutterState) {
+    if s.playing { s.work.push(.Play) }
+}
+
+/// Closes, or asks first if an export runs.
+priv fn CutterState.close_update(mut s: CutterState, m: CutMsg) -> bool {
     match m {
-        .Close => {
-            if s.progress is .None { s.over = true } else { s.ask_close = true }
-            return
-        }
+        .Close => if s.progress is .None { s.over = true } else { s.ask_close = true }
         .CloseNow => {
             s.work.push(.Halt)
             s.over = true
-            return
         }
-        .CloseNot => {
-            s.ask_close = false
-            return
+        .CloseNot => s.ask_close = false
+        .Halt => s.work.push(.Halt)
+        .Open => if s.progress is .None && s.ask == .None {
+            s.pause()
+            s.ask = .Video
         }
-        .Halt => {
-            s.work.push(.Halt)
-            return
-        }
-        .Open => {
-            if s.progress is .None {
-                s.pause()
-                s.choose = true
-            }
-            return
-        }
-        _ => {}
+        _ => return false
     }
+    true
+}
+
+fn CutterState.update(mut s: CutterState, m: CutMsg) {
+    if s.close_update(m) { return }
     // The picture does not change during an export.
     if s.scene != .Ready || s.progress.is_some() { return }
-    let c = s.clip.clone()
-    let span = s.cut.span
+    if m is .Tool { .. } | .Play | .Panel { .. } | .Edit { .. } { s.menu = .None }
+    // Each other action ends the text that the user types.
+    if s.typed.is_some() && !(m is .Typed { .. } | .TypeEnd { .. } | .Look { .. } | .Up) { s.typed = .None }
     match m {
         .Play => if s.playing { s.pause() } else { s.play() }
         .Step { by } => {
             let to = s.at.to_i64() + by
             s.seek(if to < 0 { 0 } else { to.to_u64() })
+            s.follow()
         }
-        .ToStart => s.seek(span.start)
-        .ToEnd => s.seek(span.end - 1)
-        .TrimStart => {
-            s.pause()
-            s.cut.span = c.set_start(span, s.at)
+        .ToStart => {
+            s.seek(0)
+            s.follow()
         }
-        .TrimEnd => {
-            // The frame that shows stays in the video.
-            s.pause()
-            s.cut.span = c.set_end(span, s.at + 1)
+        .ToEnd => {
+            s.seek(std.u64.MAX)
+            s.follow()
         }
-        .TrimReset => s.cut.span = Span { start: 0, end: c.frames() }
-        .LineDown { x } => {
-            let w = s.track_w()
-            let (a, b) = (c.x_of(span.start, w), c.x_of(span.end, w))
-            s.resume = s.playing
-            // The handles are outside of the part that stays, so they are free even for a short part.
-            if x <= a + 3.0 && x >= a - HANDLE_W - 6.0 { s.drag = .Start { off: x - a } }
-            else if x >= b - 3.0 && x <= b + HANDLE_W + 6.0 { s.drag = .End { off: x - b } }
-            else { s.drag = .Seek }
-            s.line(x)
-        }
-        .LineMove { x } => s.line(x)
-        .ViewDown { x, y } => {
-            if !s.cropping {
-                if s.view().holds(x, y) { s.update(.Play) }
-            } else if grip_at(s.crop_spot(), x, y) is .Some(grip) {
-                s.drag = .Crop { grip, from: s.crop(), x, y }
+        .Edit { change, first } => {
+            if first { s.tag += 1 }
+            let old = s.picked_zoom()
+            s.change(change)
+            // A new fixed zoom needs a place.
+            if old is .Some(a) && s.picked_zoom() is .Some(b) && a.aim != b.aim {
+                s.pause()
+                s.aiming = b.aim == .Fixed
             }
         }
-        .ViewMove { x, y } => if s.drag is .Crop { grip, from, x: x0, y: y0 } {
-            let k = c.w.to_f32() / std.f32.max(s.view().w, 1.0)
-            let b = drag_crop(from, grip, (x - x0) * k, (y - y0) * k, c.w, c.h)
-            s.cut.crop = if b == whole(c) { .None } else { .Some(b) }
-            s.keep_scale()
+        .Tool { tool } => s.use_tool(tool)
+        .Span { tool } => s.span_tool(tool)
+        .Color { c } => {
+            s.tag += 1
+            s.set_color(c)
         }
-        .Up => {
-            if s.drag is .Seek && s.resume { s.play() }
-            s.drag = .None
-            s.resume = false
-        }
-        .Speed { speed } => {
-            s.cut.speed = speed
-            s.again()
-        }
-        .Size { scale } => {
-            s.cut.scale = scale
-            s.keep_scale()
-        }
-        .Format { format } => {
-            s.cut.format = format
-            s.again()
-        }
-        .Mute { on } => {
-            s.cut.mute = on
-            s.again()
-        }
-        .Crop => s.cropping = !s.cropping
-        .CropReset => s.cut.crop = .None
-        .Export => {
+        .Stop { op, first } => s.stop_update(op, first)
+        .OwnGradient => s.own_gradient = !s.own_gradient
+        .Type { field, .. } => s.type_start(field)
+        .Typed { text } => s.type_text(text)
+        .TypeEnd { keep } => s.type_end(keep)
+        .Looks { open } => {
             s.pause()
+            s.looks_open = open
+        }
+        .Look { op } => s.look_update(op)
+        .Undo => s.step_back(false)
+        .Redo => s.step_back(true)
+        .Tab { tab } => {
+            s.tab = tab
             s.cropping = false
-            s.notice = .None
-            s.progress = .Some(0)
-            s.work.push(.Export)
+            // A page shows only its own selection.
+            if tab != .Zoom && s.picked is .Zoom { .. } { s.picked = .None }
+            if tab != .Hide && s.picked is .Region { .. } { s.picked = .None }
         }
-        .Escape => s.cropping = false
-        _ => {}
-    }
-}
-
-/// The crop box of the whole picture.
-fn whole(c: Clip) -> desk.CropBox { desk.CropBox { x: 0, y: 0, w: c.w / 2 * 2, h: c.h / 2 * 2 } }
-
-/// Playback starts again with the new settings.
-priv fn CutterState.again(mut s: CutterState) {
-    if s.playing { s.work.push(.Play) }
-}
-
-/// A small crop can be too small for the size preset.
-priv fn CutterState.keep_scale(mut s: CutterState) {
-    let (w, h) = s.cut.shape(s.clip)
-    if !s.cut.scale.fits(w, h) { s.cut.scale = .Original }
-}
-
-/// Moves what the pointer holds on the timeline.
-priv fn CutterState.line(mut s: CutterState, x: f32) {
-    let c = s.clip.clone()
-    let w = s.track_w()
-    match s.drag {
-        .Seek => s.seek(c.at_x(x, w))
-        .Start { off } => {
-            s.cut.span = c.set_start(s.cut.span, c.edge_at(x - off, w))
-            s.seek(s.cut.span.start)
+        .Menu { x, y } | .Sizes { x, y } => {
+            s.menu = .Some((x, y))
+            s.sizes = m is .Sizes { .. }
         }
-        .End { off } => {
-            s.cut.span = c.set_end(s.cut.span, c.edge_at(x - off, w))
-            s.seek(s.cut.span.end - 1)
+        .MenuClose => s.menu = .None
+        .Escape => if s.cropping { s.cropping = false } else if s.aiming { s.end_aim() } else {
+            s.selected = 0
+            s.picked = .None
         }
-        _ => {}
+        .ViewDown { x, y } => s.view_down(x, y)
+        .ViewMove { x, y } => s.view_move(x, y)
+        .Crop => {
+            s.pause()
+            s.cropping = !s.cropping
+            s.tab = .Edit
+            s.picked = .None
+        }
+        .ChooseMusic | .ChoosePicture => if s.ask == .None {
+            s.pause()
+            s.ask = if m == .ChooseMusic { .Music } else { .Picture }
+        }
+        .Panel { open } => {
+            if open {
+                s.pause()
+                s.cropping = false
+                s.notice = .None
+            }
+            s.panel = open
+        }
+        .LineDown { .. } | .LineMenu { .. } | .LineMove { .. } | .LineWheel { .. } | .Zoom { .. } | .Up => s.line_update(m)
+        _ => s.export_update(m)
     }
 }

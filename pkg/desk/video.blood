@@ -1,16 +1,6 @@
 /// Video edits, frames and thumbnails through `ffmpeg`.
 namespace desk
 
-@derive(Copy, Eq) pub enum ExportFormat { Mp4, Webm, Gif }
-
-pub fn ExportFormat.extension(f: ExportFormat) -> str {
-    match f {
-        .Mp4 => "mp4"
-        .Webm => "webm"
-        .Gif => "gif"
-    }
-}
-
 /// A rectangle in pixels of the input video.
 @derive(Copy, Eq) pub struct CropBox {
     pub x: u32 = 0
@@ -29,43 +19,8 @@ pub fn ExportFormat.extension(f: ExportFormat) -> str {
     pub width: u32 = 0
     pub height: u32 = 0
     pub mute: bool = false
-    pub format: ExportFormat = .Mp4
-    pub gif_fps: u32 = 15
-}
-
-/// The encoder names to use. An empty name means that ffmpeg has none.
-pub struct Encoders {
-    pub h264: str = "libopenh264"
-    pub aac: str = "aac"
-    pub vp9: str = "libvpx-vp9"
-    pub opus: str = "libopus"
-}
-
-priv fn first_of(have: Vec<str>, wanted: [str]) -> str {
-    for w in wanted {
-        if have.contains(w.clone()) { return w.clone() }
-    }
-    ""
-}
-
-/// Reads the output of `ffmpeg -encoders`.
-pub fn parse_encoders(text: str) -> Encoders {
-    let have: Vec<str> = []
-    for line in text.lines() {
-        let parts = line.trim().split(" ")
-        if parts.len() >= 2 && parts[0].len() == 6 { have.push(parts[1].clone()) }
-    }
-    Encoders {
-        h264: first_of(have, ["libx264", "libopenh264", "mpeg4"]),
-        aac: first_of(have, ["aac", "libfdk_aac"]),
-        vp9: first_of(have, ["libvpx-vp9", "libvpx"]),
-        opus: first_of(have, ["libopus", "libvorbis"]),
-    }
-}
-
-pub fn detect_encoders() -> Encoders needs { std.sys.Process } fails { Error } {
-    let r = run(["ffmpeg", "-hide_banner", "-encoders"], 30)?
-    parse_encoders(std.bytes.to_str(r.out.view_of()) ?? "")
+    /// Pictures in one second. 0 keeps the rate.
+    pub fps: f64 = 0.0
 }
 
 /// Seconds with three decimals.
@@ -109,58 +64,31 @@ priv fn video_filters(e: Edit) -> Vec<str> {
     let f: Vec<str> = []
     if e.crop is .Some(c) { f.push("crop=${c.w}:${c.h}:${c.x}:${c.y}") }
     if e.speed != 1.0 { f.push("setpts=PTS/${factor(e.speed)}") }
-    if e.format == .Gif { f.push("fps=${std.num.clamp(e.gif_fps, 1, 50)}") }
+    if e.fps > 0.0 { f.push("fps=${factor(std.f64.min(e.fps, 120.0))}") }
     if e.width != 0 || e.height != 0 {
         let w = if e.width == 0 { "-2" } else { "${e.width}" }
         let h = if e.height == 0 { "-2" } else { "${e.height}" }
         f.push("scale=$w:$h:flags=lanczos")
     }
-    if e.format != .Gif { f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2") }
     f
 }
 
-priv fn add_audio(mut out: Vec<str>, e: Edit, encoder: str, has_audio: bool) fails { Error } {
-    if e.mute || !has_audio {
-        out.push("-an")
-        return
-    }
-    if encoder == "" { fail .Failed { program: "ffmpeg", message: "no audio encoder" } }
-    if e.speed != 1.0 {
-        out.push("-af")
-        out.push(tempo_filter(e.speed))
-    }
-    words(mut out, ["-c:a", encoder.clone(), "-b:a", "160k"])
-    // The native opus and vorbis encoders need this flag. It does not change the others.
-    words(mut out, ["-strict", "-2"])
-}
-
-/// The command for one export. It writes progress to standard output and never replaces a file.
-pub fn export_argv(input: str, output: str, e: Edit, has_audio: bool, enc: Encoders) -> Vec<str> fails { Error } {
+/// The command for one run of an export of a file. It writes progress to standard output and never
+/// replaces a file. The first of two passes does not write `output`.
+pub fn export_argv(input: str, output: str, e: Edit, has_audio: bool, x: Encode) -> Vec<str> fails { Error } {
     check_edit(e)?
     let out: Vec<str> = ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-v", "error", "-nostats", "-progress", "pipe:1"]
+    for a in encoder_device_argv(x) { out.push(a.clone()) }
     if e.start_ms != 0 { words(mut out, ["-ss", seconds(e.start_ms)]) }
     if e.end_ms != 0 { words(mut out, ["-t", seconds(e.end_ms - e.start_ms)]) }
     words(mut out, ["-i", media_path(input)])
-    let filters = std.text.join(video_filters(e), ",")
-    match e.format {
-        .Gif => {
-            let chain = if filters == "" { "" } else { "$filters," }
-            words(mut out, ["-filter_complex", "[0:v]${chain}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=3", "-an", "-loop", "0", "-f", "gif"])
-        }
-        .Mp4 => {
-            if enc.h264 == "" { fail .Failed { program: "ffmpeg", message: "no MP4 video encoder" } }
-            words(mut out, ["-map", "0:v:0", "-map", "0:a?", "-vf", filters, "-c:v", enc.h264.clone(), "-b:v", "8M", "-pix_fmt", "yuv420p"])
-            add_audio(mut out, e, enc.aac, has_audio)?
-            words(mut out, ["-movflags", "+faststart", "-f", "mp4"])
-        }
-        .Webm => {
-            if enc.vp9 == "" { fail .Failed { program: "ffmpeg", message: "no WebM video encoder" } }
-            words(mut out, ["-map", "0:v:0", "-map", "0:a?", "-vf", filters, "-c:v", enc.vp9.clone(), "-b:v", "0", "-crf", "32", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-pix_fmt", "yuv420p"])
-            add_audio(mut out, e, enc.opus, has_audio)?
-            words(mut out, ["-f", "webm"])
-        }
-    }
-    out.push(media_path(output))
+    words(mut out, encoder_input_argv(x))
+    let sound = has_audio && !e.mute && x.format != .Gif
+    if x.format != .Gif { words(mut out, ["-map", "0:v:0", "-map", "0:a:0?"]) }
+    words(mut out, encoder_graph_argv(x, std.text.join(video_filters(e), ","), 1))
+    if sound && x.pass != 1 && e.speed != 1.0 { words(mut out, ["-af", tempo_filter(e.speed)]) }
+    words(mut out, encoder_argv(x, sound)?)
+    out.push(encoder_output(x, output))
     out
 }
 
@@ -182,7 +110,7 @@ priv const QUIET_NS: u64 = 200_000_000
 /// also runs while ffmpeg reports nothing, as in the first pass of a GIF. If it gives false, the export
 /// stops and the result is false. A failed or stopped export leaves no output file.
 pub fn run_export(argv: Vec<str>, output: str, total_ms: u64, on_progress: u32 -> bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { Error } {
-    if file_exists(output) { fail .File { path: output.clone(), message: "File exists" } }
+    if output != "-" && file_exists(output) { fail .File { path: output.clone(), message: "File exists" } }
     let cmd = command(argv)?
     try {
         let options = std.sys.SpawnOptions.piped()
@@ -206,7 +134,8 @@ pub fn run_export(argv: Vec<str>, output: str, total_ms: u64, on_progress: u32 -
             // The last piece has no line end yet.
             pending = lines[lines.len() - 1].clone()
             for i in 0..lines.len() - 1 {
-                if progress_ms(lines[i]) is .Some(ms) { permille = if total_ms == 0 { 0 } else { std.num.min(ms * 1000 / total_ms, 1000) } }
+                // A report can be a little earlier than the one before it. The bar never goes back.
+                if progress_ms(lines[i]) is .Some(ms) && total_ms != 0 { permille = std.num.max(permille, std.num.min(ms * 1000 / total_ms, 1000)) }
             }
             if !on_progress(permille.to_u32()) {
                 stopped = true
@@ -215,12 +144,12 @@ pub fn run_export(argv: Vec<str>, output: str, total_ms: u64, on_progress: u32 -
         }
         if stopped {
             child.abort()
-            let _ = remove_quiet(output)
+            drop_file(output)
             return false
         }
         let end = child.close()?
         if exit_code(end.status) != 0 {
-            let _ = remove_quiet(output)
+            drop_file(output)
             fail failed(argv[0], Ran { code: exit_code(end.status), err: end.stderr.clone() })
         }
         true
@@ -246,7 +175,7 @@ pub fn concat_videos(parts: Vec<str>, list: str, output: str) needs { std.sys.Pr
 }
 
 priv fn drop_file(path: str) needs { std.sys.Fs } {
-    let _ = remove_quiet(path)
+    if path != "-" { let _ = remove_quiet(path) }
 }
 
 priv fn frame_input(input: str, at_ms: u64) -> Vec<str> {

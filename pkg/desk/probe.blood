@@ -10,6 +10,8 @@ pub struct VideoInfo {
     /// Empty when there is no sound.
     pub audio_codec: str = ""
     pub size: u64 = 0
+    /// The matrix from YUV to RGB, with the name that the `scale` filter of ffmpeg takes.
+    pub matrix: str = "bt709"
 }
 
 pub fn VideoInfo.has_audio(v: VideoInfo) -> bool { v.audio_codec != "" }
@@ -27,6 +29,7 @@ pub fn probe_argv(input: str) -> Vec<str> {
     pub width: u32 = 0
     pub height: u32 = 0
     pub avg_frame_rate: str = ""
+    pub color_space: str = ""
 }
 
 @derive(std.Json) priv struct ProbeFormat {
@@ -50,6 +53,18 @@ priv fn ratio(text: str) -> f64 {
     if d == 0.0 { 0.0 } else { number(parts[0]) / d }
 }
 
+/// Many recordings do not name their matrix. GStreamer and most players then decide by the height.
+priv fn matrix_of(space: str, height: u32) -> str {
+    match space {
+        "bt709" => "bt709"
+        "smpte170m" | "bt470bg" => "bt601"
+        "bt2020nc" | "bt2020c" => "bt2020"
+        "smpte240m" => "smpte240m"
+        "fcc" => "fcc"
+        _ => if height > 576 { "bt709" } else { "bt601" }
+    }
+}
+
 /// Reads the JSON of `probe_argv`.
 pub fn parse_probe(text: str) -> VideoInfo fails { Error } {
     let reply: ProbeReply = try {
@@ -68,6 +83,7 @@ pub fn parse_probe(text: str) -> VideoInfo fails { Error } {
             info.width = s.width
             info.height = s.height
             info.fps = ratio(s.avg_frame_rate)
+            info.matrix = matrix_of(s.color_space, s.height)
         }
         if s.codec_type == "audio" && info.audio_codec == "" { info.audio_codec = s.codec_name.clone() }
     }
@@ -78,4 +94,15 @@ pub fn parse_probe(text: str) -> VideoInfo fails { Error } {
 pub fn probe_video(input: str) -> VideoInfo needs { std.sys.Process } fails { Error } {
     let r = run(probe_argv(input), 60)?
     parse_probe(std.bytes.to_str(r.out.view_of()) ?? "")?
+}
+
+/// The length of a sound file in milliseconds. It fails if the file has no sound.
+pub fn sound_length_ms(input: str) -> u64 needs { std.sys.Process } fails { Error } {
+    let r = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-select_streams", "a:0", "-i", media_path(input)], 60)?
+    let reply = std.json.decode<ProbeReply>(std.bytes.to_str(r.out.view_of()) ?? "") catch {
+        std.json.Bad { .. } => fail .Failed { program: "ffprobe", message: "unexpected output" }
+    }
+    let ms = number(reply.format.duration) * 1000.0
+    if reply.streams.is_empty() || !(ms >= 1.0) { fail .Invalid { message: "The file has no sound." } }
+    ms.to_u64()
 }

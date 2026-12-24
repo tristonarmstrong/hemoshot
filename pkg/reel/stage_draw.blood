@@ -1,0 +1,73 @@
+/// What is on top of the picture: the marks of the crop, of the place of a zoom, and of the hidden areas.
+namespace reel
+
+fn stage_marks(s: CutterState, mut v: ui.View<CutMsg>, r: Spot) {
+    match s.stage_kind() {
+        .Output => {}
+        .Crop => crop_marks(s, mut v, r)
+        .Aim => if s.picked_zoom() is .Some(z) {
+            let b = s.aim_spot(z)
+            shade_around(mut v, r, b, 0.5)
+            put(mut v, "aim", b, ui.Style { border_w: 2.0, border: .Some(rgb(0xffffff, 0.95)), radius: 2.0, ..paint_box(0x000000, 0.0) })
+            let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+            put(mut v, "mid-x", Spot { x: x - 9.0, y: y - 1.0, w: 18.0, h: 2.0 }, paint_box(0xffffff, 0.95))
+            put(mut v, "mid-y", Spot { x: x - 1.0, y: y - 9.0, w: 2.0, h: 18.0 }, paint_box(0xffffff, 0.95))
+        }
+        .Hide => area_marks(s, mut v)
+    }
+}
+
+/// Darkens the picture `r` outside of `b`.
+priv fn shade_around(mut v: ui.View<CutMsg>, r: Spot, b: Spot, dark: f32) {
+    let shade = paint_box(0x000000, dark)
+    put(mut v, "shade-n", Spot { x: r.x, y: r.y, w: r.w, h: b.y - r.y }, shade)
+    put(mut v, "shade-s", Spot { x: r.x, y: b.y + b.h, w: r.w, h: r.y + r.h - b.y - b.h }, shade)
+    put(mut v, "shade-w", Spot { x: r.x, y: b.y, w: b.x - r.x, h: b.h }, shade)
+    put(mut v, "shade-e", Spot { x: b.x + b.w, y: b.y, w: r.x + r.w - b.x - b.w, h: b.h }, shade)
+}
+
+/// The eight handles of a box.
+priv fn knobs(mut v: ui.View<CutMsg>, b: Spot) {
+    let knob = ui.Style { radius: 2.0, ..paint_box(0xffffff, 1.0) }
+    let long = std.f32.clamp(std.f32.min(b.w, b.h) / 4.0, 5.0, 18.0)
+    let thick: f32 = 4.0
+    for i in 0u32..4 {
+        let right = i % 2 == 1
+        let low = i >= 2
+        let x = if right { b.x + b.w - long + 2.0 } else { b.x - 2.0 }
+        let y = if low { b.y + b.h - 2.0 } else { b.y - 2.0 }
+        put(mut v, "corner-h$i", Spot { x, y, w: long, h: thick }, knob)
+        let x2 = if right { b.x + b.w - 2.0 } else { b.x - 2.0 }
+        let y2 = if low { b.y + b.h - long + 2.0 } else { b.y - 2.0 }
+        put(mut v, "corner-v$i", Spot { x: x2, y: y2, w: thick, h: long }, knob)
+    }
+    put(mut v, "mid-n", Spot { x: b.x + (b.w - long) / 2.0, y: b.y - 2.0, w: long, h: thick }, knob)
+    put(mut v, "mid-s", Spot { x: b.x + (b.w - long) / 2.0, y: b.y + b.h - 2.0, w: long, h: thick }, knob)
+    put(mut v, "mid-w", Spot { x: b.x - 2.0, y: b.y + (b.h - long) / 2.0, w: thick, h: long }, knob)
+    put(mut v, "mid-e", Spot { x: b.x + b.w - 2.0, y: b.y + (b.h - long) / 2.0, w: thick, h: long }, knob)
+}
+
+/// Darkens the part that goes away, and shows the handles.
+priv fn crop_marks(s: CutterState, mut v: ui.View<CutMsg>, r: Spot) {
+    let b = s.crop_spot()
+    shade_around(mut v, r, b, 0.6)
+    let thin = paint_box(0xffffff, 0.28)
+    for i in 1..3 {
+        let f = i.to_f32() / 3.0
+        put(mut v, "third-x$i", Spot { x: b.x + b.w * f, y: b.y, w: 1.0, h: b.h }, thin)
+        put(mut v, "third-y$i", Spot { x: b.x, y: b.y + b.h * f, w: b.w, h: 1.0 }, thin)
+    }
+    put(mut v, "edge", b, ui.Style { border_w: 1.5, border: .Some(rgb(0xffffff, 0.95)), ..paint_box(0x000000, 0.0) })
+    knobs(mut v, b)
+}
+
+/// A frame around each hidden area. The picture below already shows the cover, so the frame is not wider than the area.
+priv fn area_marks(s: CutterState, mut v: ui.View<CutMsg>) {
+    for a in s.project.regions {
+        let on = s.picked == .Region { id: a.id }
+        if !on && !s.is_now(a) { continue }
+        let line = if on { rgb(0xffffff, if s.is_now(a) { 0.95 } else { 0.45 }) } else { rgb(0xffffff, 0.45) }
+        put(mut v, "area${a.id}", s.area_spot(a), ui.Style { border_w: if on { 1.5 } else { 1.0 }, border: .Some(line), ..paint_box(0x000000, 0.0) })
+    }
+    if s.picked_region() is .Some(a) { knobs(mut v, s.area_spot(a)) }
+}

@@ -7,4 +7,6 @@ rsync -a --delete --exclude .blood "$root/pkg" "$lab/"
 case "$*" in *reel*) drop='s/"app", "recorder", //' ;; *) drop='s/"app", "recorder", //; s/"pkg\/reel", //' ;; esac
 sed "$drop" "$root/workspace.blood" > "$lab/workspace.blood"
 mkdir -p "$lab/build"; ln -sfn "$root/build/lib" "$lab/build/lib"
+# A test without files runs in a closed folder, where a native program does not find the library. The vm needs no library.
+export BLOOD_TEST_VM=1
 cd "$lab"; exec "$root/tools/b" "${VERB:-test}" "$@"

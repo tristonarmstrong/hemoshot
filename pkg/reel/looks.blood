@@ -1,0 +1,87 @@
+/// The workers for the timeline: the small pictures, and the loudness of the sound.
+namespace reel
+
+/// Values of the waveform in one second.
+const WAVE_RATE: u64 = 100
+/// Samples in one second for the waveform. A low rate is quick, and the picture is the same.
+priv const WAVE_SAMPLES: u64 = 8_000
+
+fn serve_looks(asks: std.sync.Channel<LookAsk>, news: std.sync.Channel<Media>) needs { std.sys.Fs, std.sys.Process } {
+    // The pictures that still wait. The first one is the next one.
+    let clip = Clip {}
+    let rest: Vec<Thumb> = []
+    let (w, h, turn, next) = (0u32, 0u32, 0u64, 0u64)
+    loop {
+        // Between two pictures, a new job can replace the present one.
+        loop {
+            let wait: u64 = if next >= rest.len() { 3_600_000_000_000 } else { 0 }
+            let got = asks.recv_timeout(wait)
+            match move got {
+                .Ok(.Thumbs { clip: c, all, w: cw, h: ch, turn: t }) => {
+                    clip = c.clone()
+                    rest = all.clone()
+                    w = cw
+                    h = ch
+                    turn = t
+                    next = 0
+                }
+                .Ok(.Walls { paths }) => for p in paths { report(news, .Wall { path: p.clone(), picture: wall_tile(p) }) }
+                .Err(.Closed) => return
+                .Err(.Timeout) => if wait == 0 { break }
+            }
+        }
+        let one = rest[next]
+        if frame_near(clip, one.frame, w, h) is .Some(picture) { report(news, .Thumb { key: one.key, turn, picture }) }
+        next += 1
+    }
+}
+
+/// A small frame. Near the end of a file, an earlier frame can take its place.
+priv fn frame_near(c: Clip, frame: u64, w: u32, h: u32) -> Option<image.Image> needs { std.sys.Process } {
+    let at = c.seek_ms(frame)
+    for back in [0u64, 60, 400, 1500] {
+        if back > 0 && at == 0 { return .None }
+        let got = try desk.frame_rgba(c.path, at.saturating_sub(back), w, h)
+        if got is .Ok(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn serve_sounds(asks: std.sync.Channel<SoundAsk>, news: std.sync.Channel<Media>) needs { std.sys.Process } {
+    loop {
+        let one = asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match one {
+            .Wave { clip, turn } => if (try wave_of(clip, asks)) is .Ok(peaks) { report(news, .Wave { turn, peaks: peaks.clone() }) }
+            .Music { path } => report(news, .Music { path: path.clone(), ms: (try desk.sound_length_ms(path)).ok() ?? 0 })
+        }
+    }
+}
+
+/// The loudest sample of each hundredth of a second, from 0 to 255. A closed channel stops it.
+priv fn wave_of(c: Clip, asks: std.sync.Channel<SoundAsk>) -> Vec<u8> needs { std.sys.Process } fails { desk.Error } {
+    let argv: Vec<str> = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", "file:${c.path}", "-map", "0:a:0", "-vn", "-sn"
+        , "-af", "aresample=$WAVE_SAMPLES:async=1:first_pts=0", "-ac", "1", "-f", "s16le", "pipe:1"]
+    let child = start_child(argv, .Null, std.sys.Stream.Capture, std.sys.Stream.Null)?
+    let peaks: Vec<u8> = []
+    let data = std.bytes.Bytes.new()
+    let block = WAVE_SAMPLES / WAVE_RATE * 2
+    loop {
+        let n = child.read_stdout_some(mut data) catch { std.sys.IoError { .. } => 0 }
+        let whole = data.len() / block
+        for i in 0..whole { peaks.push(peak_of(data.view_of()[i * block..(i + 1) * block])) }
+        data.consume(whole * block)
+        if n == 0 || asks.is_closed() { break }
+    }
+    child.abort()
+    peaks
+}
+
+/// The loudest of some 16 bit samples. The square root makes a quiet voice visible.
+fn peak_of(b: [u8]) -> u8 {
+    let most: u32 = 0
+    for i in 0..b.len() / 2 {
+        let x = b[i * 2].to_u32() | (b[i * 2 + 1].to_u32() << 8)
+        most = std.num.max(most, if x >= 32768 { 65536 - x } else { x })
+    }
+    ((most.to_f64() / 32768.0).sqrt() * 255.0 + 0.5).to_u8()
+}

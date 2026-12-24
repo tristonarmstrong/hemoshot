@@ -15,8 +15,12 @@ priv fn record_command(word: str) needs { part.Recorder } fails { base.Stop } {
     ask_recorder(if word == "" { .Record { area: .None } } else { .Control { word: word.clone() } })?
 }
 
-/// The shortcuts to install. Without the recorder, its shortcut has no use.
+/// The shortcuts to install. Without the recorder, its shortcuts have no use.
 priv fn usable(move s: desk.Settings) -> desk.Settings needs { part.Recorder } {
-    if !part.Recorder.ready() { s.hotkey_record = "" }
+    if !part.Recorder.ready() {
+        s.hotkey_record = ""
+        s.hotkey_pause = ""
+        s.hotkey_restart = ""
+    }
     s
 }

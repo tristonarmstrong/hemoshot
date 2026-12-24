@@ -1,0 +1,144 @@
+/// The maps between the output time and the source time.
+namespace film
+
+/// The start of frame `n`.
+pub fn frame_us(n: u64, fps: f64) -> u64 { (n.to_f64() * 1_000_000.0 / fps - 0.000001).ceil().to_u64() }
+
+/// The frame that shows at a time.
+pub fn frame_at(us: u64, fps: f64) -> u64 { (us.to_f64() * fps / 1_000_000.0 + 0.0000001).to_u64() }
+
+/// The start of frame `n` in full milliseconds. The frame at this time is `n`.
+pub fn frame_ms(n: u64, fps: f64) -> u64 { (n.to_f64() * 1000.0 / fps - 0.000001).ceil().to_u64() }
+
+/// The part of an output frame between its start and its sample. The edges of the pieces are full microseconds, so the
+/// edge of a late piece can be some microseconds after the start of the frame that belongs to it.
+priv const SAMPLE_PART: f64 = 1.0 / 64.0
+
+/// The moment that output frame `n` shows. The preview and the export both use it.
+pub fn sample_us(n: u64, fps: f64) -> u64 { frame_us(n, fps) + (1_000_000.0 * SAMPLE_PART / fps).to_u64() }
+
+/// The first output frame that shows the output from `us`.
+pub fn first_frame(us: u64, fps: f64) -> u64 {
+    let n = us.to_f64() * fps / 1_000_000.0 - SAMPLE_PART
+    if n > 0.0 { n.ceil().to_u64() } else { 0 }
+}
+
+/// A stored time in microseconds. A time that `frame_ms` made gives the exact start of its frame, so a cut
+/// between two frames never repeats or loses a frame.
+pub fn exact_us(ms: u64, fps: f64) -> u64 {
+    let n = frame_at(ms * 1000, fps)
+    if frame_ms(n, fps) == ms { frame_us(n, fps) } else { ms * 1000 }
+}
+
+/// Where one piece is in the output: a gap, then the content, then the freeze.
+@derive(Eq, Show) pub struct Slot {
+    /// The position in `Project.pieces`, and the id there.
+    pub index: u64 = 0
+    pub id: u64 = 0
+    pub from_us: u64 = 0
+    pub play_us: u64 = 0
+    pub hold_us: u64 = 0
+    pub end_us: u64 = 0
+    pub source_from_us: u64 = 0
+    pub source_end_us: u64 = 0
+    pub speed: f64 = 1.0
+    pub gap: Gap = .Black
+}
+
+@derive(Copy, Eq, Show) pub enum Part { Gap, Play, Hold }
+
+/// One moment of the output. In a gap, the source time is the start of the piece after it.
+@derive(Copy, Eq, Show) pub struct Place {
+    /// The position in `Project.pieces`, and the id there.
+    pub index: u64 = 0
+    pub id: u64 = 0
+    pub part: Part = .Play
+    pub source_us: u64 = 0
+}
+
+/// The output order of the pieces. Make a new one after each change of the pieces.
+@derive(Eq, Show) pub struct Timeline {
+    pub slots: Vec<Slot> = []
+    pub length_us: u64 = 0
+    pub source: Source = Source {}
+}
+
+pub fn Project.timeline(p: Project) -> Timeline {
+    let t = Timeline { source: p.source }
+    let at: u64 = 0
+    for i in 0..p.pieces.len() {
+        let a = p.pieces[i]
+        if a.hidden { continue }
+        let play = at + a.gap_before_ms * 1000
+        let (from, to) = (exact_us(a.start, p.source.fps), exact_us(a.end, p.source.fps))
+        let hold = play + play_time(from, to, a.speed)
+        let end = hold + a.hold_ms * 1000
+        t.slots.push(Slot {
+            index: i, id: a.id, from_us: at, play_us: play, hold_us: hold, end_us: end,
+            source_from_us: from, source_end_us: to, speed: a.speed, gap: a.gap,
+        })
+        at = end
+    }
+    t.length_us = at
+    t
+}
+
+/// The output length of a part of the source.
+priv fn play_time(from: u64, to: u64, speed: f64) -> u64 {
+    std.num.max((to.saturating_sub(from).to_f64() / speed).round().to_u64(), 1)
+}
+
+/// The last source time that a piece shows. It is one millisecond before the end, because the end can be
+/// rounded up to a full millisecond, and the frame after the piece must never show.
+priv fn Slot.last_us(s: Slot) -> u64 { std.num.max(s.source_end_us - 1000, s.source_from_us) }
+
+priv fn Slot.source_at(s: Slot, us: u64) -> u64 {
+    if us <= s.play_us { return s.source_from_us }
+    if us >= s.hold_us { return s.last_us() }
+    std.num.min(s.source_from_us + ((us - s.play_us).to_f64() * s.speed).to_u64(), s.last_us())
+}
+
+/// The position of the slot that has an output time. A time after the end gives the last slot. There is a slot.
+priv fn Timeline.slot_at(t: Timeline, us: u64) -> u64 {
+    let (lo, hi) = (0u64, t.slots.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if us < t.slots[mid].end_us { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// What the output shows at a time. A time after the end gives the last moment. `None` if the output is empty.
+pub fn Timeline.place(t: Timeline, us: u64) -> Option<Place> {
+    if t.slots.is_empty() { return .None }
+    let at = std.num.min(us, t.length_us - 1)
+    let s: view Slot = t.slots[t.slot_at(at)]
+    let part: Part = if at < s.play_us { .Gap } else if at < s.hold_us { .Play } else { .Hold }
+    .Some(Place { index: s.index, id: s.id, part, source_us: s.source_at(at) })
+}
+
+/// The output time at which a piece shows a source time. The start of a piece is exact.
+/// A time out of the piece gives its nearest edge. `None` if the output does not have the piece.
+pub fn Timeline.out_of(t: Timeline, id: u64, source_us: u64) -> Option<u64> {
+    for s in t.slots { if s.id == id { return .Some(s.out_at(source_us)) } }
+    .None
+}
+
+/// The first output time that shows `source_us` or later.
+pub fn Slot.out_at(s: Slot, source_us: u64) -> u64 {
+    let at = std.num.clamp(source_us, s.source_from_us, s.source_end_us)
+    std.num.min(s.play_us + ((at - s.source_from_us).to_f64() / s.speed - 0.000001).ceil().to_u64(), s.hold_us)
+}
+
+/// All output times that show a source time. A copy of a piece shows it again.
+pub fn Timeline.outs_of(t: Timeline, source_us: u64) -> Vec<u64> {
+    [s.out_at(source_us) for s in t.slots if source_us >= s.source_from_us && source_us < s.source_end_us]
+}
+
+/// The number of the source frame for a place.
+pub fn Timeline.source_frame(t: Timeline, at: Place) -> u64 { frame_at(at.source_us, t.source.fps) }
+
+/// The number of output frames at a frame rate.
+pub fn Timeline.frames(t: Timeline, fps: f64) -> u64 {
+    if t.length_us == 0 { 0 } else { std.num.max(first_frame(t.length_us, fps), 1) }
+}

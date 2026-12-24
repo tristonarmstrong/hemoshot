@@ -15,10 +15,12 @@ if [ "${1:-}" = "--remove" ] && [ "${2:-}" = "recorder" ]; then
     exit 0
 fi
 if [ "${1:-}" = "--remove" ]; then
+    rm -rf "${app:?}/tools" "${app:?}/extension"
     rm -f "$prefix/bin/bloodshot" "$desktop" "$icon" "$app/bloodshot" "$app/bloodshot-recorder" "$app/lib/libwgpu_native.so"
     rmdir "$app/lib" "$app" 2>/dev/null || true
     echo "Removed bloodshot. Your pictures and settings are still there."
     echo "If you installed the shortcuts, remove them in Settings > Keyboard."
+    echo "If you installed the GNOME extension, remove it: ./tools/extension.sh remove"
     exit 0
 fi
 
@@ -31,6 +33,10 @@ put() {
     install -Dm755 "build/$1" "$app/$1.new"
     mv -f "$app/$1.new" "$app/$1"
 }
+# The extension and its installer. `bloodshot extension install` uses them.
+install -Dm755 tools/extension.sh "$app/tools/extension.sh"
+rm -rf "${app:?}/extension"
+cp -R extension "$app/extension"
 case "${1:-all}" in
     recorder)
         put bloodshot-recorder
@@ -52,3 +58,4 @@ for t in wl-copy tesseract ffmpeg gst-launch-1.0 curl; do
     command -v "$t" >/dev/null || echo "Optional program not found: $t"
 done
 echo "Add the shortcuts: bloodshot hotkeys install"
+echo "Add the GNOME extension, for an editable pointer and a menu in the top bar: bloodshot extension install"

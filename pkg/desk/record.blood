@@ -21,6 +21,18 @@ namespace desk
     pub system_audio: bool = false
     /// The PulseAudio source that carries the system sound.
     pub monitor: str = "@DEFAULT_MONITOR@"
+    /// The microphone. Empty means the default one.
+    pub mic_device: str = ""
+    /// The system sound is the sound of one program only: of this hub, which `AppSound` made. Empty means all sound.
+    pub hub: str = ""
+    pub mono: bool = false
+    /// Bits per second for the video.
+    pub bitrate: u32 = 8_000_000
+    /// The size of the video. 0 keeps the size of the picture.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// The H.264 encoder element.
+    pub encoder: str = "openh264enc"
     pub output: str = ""
 }
 
@@ -29,8 +41,10 @@ priv fn words(mut out: Vec<str>, list: Vec<str>) {
 }
 
 priv fn screen_source(node: u32) -> Vec<str> {
-    // `keepalive-time` repeats the last frame while the screen does not change.
-    ["pipewiresrc", "path=$node", "do-timestamp=true", "keepalive-time=1000"]
+    // `keepalive-time` repeats the last frame while the screen does not change. With a long time, `videorate` fills
+    // half of the gap with the next frame, so a change shows too early.
+    // The clock of `pipewiresrc` stops each time that the stream pauses, and that also occurs at the start.
+    ["pipewiresrc", "path=$node", "provide-clock=false", "do-timestamp=true", "keepalive-time=20"]
 }
 
 /// The margins that `videocrop` removes. The result has an even width and height.
@@ -43,10 +57,78 @@ priv fn crop_words(a: Area) -> Vec<str> fails { Error } {
     ["videocrop", "left=${a.x}", "top=${a.y}", "right=${a.source_w - a.x - w}", "bottom=${a.source_h - a.y - h}"]
 }
 
-priv fn audio_input(mut out: Vec<str>, device: str) {
-    out.push("pulsesrc")
+priv fn audio_caps(mono: bool) -> str { if mono { "audio/x-raw,rate=48000,channels=1" } else { "audio/x-raw,rate=48000,channels=2" } }
+
+priv fn audio_input(mut out: Vec<str>, source: Vec<str>, mono: bool) {
+    words(mut out, source)
+    words(mut out, ["!", "queue", "!", "audioconvert", "!", "audioresample", "!", audio_caps(mono)])
+}
+
+/// The clock of a sound device is not steady: it stands still at the start, and it moves in steps. With it, the picture
+/// and the pointer data differ by up to 40 ms, and a second sound device loses its sound after some seconds. So no source
+/// gives a clock, and the pipeline uses the one of the system.
+priv fn pulse_source(device: str) -> Vec<str> {
+    let out: Vec<str> = ["pulsesrc", "provide-clock=false", "slave-method=skew"]
     if device != "" { out.push("device=$device") }
-    words(mut out, ["!", "queue", "!", "audioconvert", "!", "audioresample", "!", "audio/x-raw,rate=48000,channels=2"])
+    out
+}
+
+/// Room for some raw pictures of any size. The usual limit of 10 MB is only one picture of a large screen.
+priv fn raw_queue() -> Vec<str> { ["!", "queue", "max-size-buffers=12", "max-size-bytes=0", "max-size-time=0"] }
+
+priv fn video_words(mut out: Vec<str>, r: Recording) {
+    match r.format {
+        .Mp4 => {
+            words(mut out, raw_queue())
+            out.push("!")
+            words(mut out, h264_words(r.encoder, r.bitrate, r.fps))
+            words(mut out, ["!", "h264parse"])
+        }
+        .Webm => {
+            words(mut out, raw_queue())
+            words(mut out, ["!", "vp8enc", "deadline=1", "cpu-used=8", "threads=4", "token-partitions=2", "target-bitrate=${r.bitrate}"])
+        }
+    }
+    words(mut out, ["!", "queue", "!", "mux."])
+    match r.format {
+        .Mp4 => words(mut out, ["mp4mux", "name=mux"])
+        .Webm => words(mut out, ["webmmux", "name=mux"])
+    }
+    // Without a buffer, a program that dies leaves all the video that it encoded.
+    words(mut out, ["!", "filesink", "buffer-mode=unbuffered", "location=${r.output}"])
+}
+
+priv fn sound_words(mut out: Vec<str>, r: Recording) {
+    if !r.mic && !r.system_audio { return }
+    let encoder = match r.format {
+        .Mp4 => "avenc_aac"
+        .Webm => "opusenc"
+    }
+    // When the picture is late, the sound must not wait: a sound source that waits loses sound.
+    let tail: Vec<str> = ["!", "audioconvert", "!", audio_caps(r.mono), "!", encoder.clone(), "!", "queue", "max-size-buffers=0", "max-size-time=0", "!", "mux."]
+    let inputs: Vec<Vec<str>> = []
+    if r.mic { inputs.push(pulse_source(r.mic_device)) }
+    if r.system_audio {
+        if r.hub != "" {
+            inputs.push(hub_source(r.hub))
+            // The sound track starts at once, and goes on without the hub.
+            inputs.push(["audiotestsrc", "is-live=true", "wave=silence"])
+        } else {
+            inputs.push(pulse_source(r.monitor))
+        }
+    }
+    if inputs.len() == 1 {
+        audio_input(mut out, inputs[0], r.mono)
+        words(mut out, tail)
+        return
+    }
+    // Without this wait of 0.3 s, the mixer drops a source that is a little late, and that source stays silent.
+    words(mut out, ["audiomixer", "name=mix", "latency=300000000"])
+    words(mut out, tail)
+    for source in inputs {
+        audio_input(mut out, source, r.mono)
+        words(mut out, ["!", "mix."])
+    }
 }
 
 /// The full pipeline with `source` as the video input elements.
@@ -55,42 +137,24 @@ pub fn pipeline_argv(r: Recording, source: Vec<str>, audio_test: bool) -> Vec<st
     let fps = std.num.clamp(r.fps, 1, 120)
     let out: Vec<str> = ["gst-launch-1.0", "-e", "-q"]
     words(mut out, source)
-    words(mut out, ["!", "videoconvert", "!", "videorate", "!", "video/x-raw,framerate=$fps/1"])
+    words(mut out, ["!", "videoconvert", "n-threads=4", "!", "videorate", "!", "video/x-raw,framerate=$fps/1"])
     if r.area is .Some(a) {
         out.push("!")
         words(mut out, crop_words(a)?)
     }
     // H.264 needs an even size. A window can have an odd one.
-    words(mut out, ["!", "videoscale", "!", "videoconvert", "!", "video/x-raw,format=I420,width=[2,16384,2],height=[2,16384,2],pixel-aspect-ratio=1/1", "!", "queue"])
-    match r.format {
-        .Mp4 => words(mut out, ["!", "openh264enc", "bitrate=8000000", "complexity=low", "!", "h264parse"])
-        .Webm => words(mut out, ["!", "vp8enc", "deadline=1", "cpu-used=8", "target-bitrate=8000000"])
-    }
-    words(mut out, ["!", "queue", "!", "mux."])
-    match r.format {
-        .Mp4 => words(mut out, ["mp4mux", "name=mux", "!", "filesink", "location=${r.output}"])
-        .Webm => words(mut out, ["webmmux", "name=mux", "!", "filesink", "location=${r.output}"])
-    }
+    let size = if r.width > 0 && r.height > 0 { "width=${r.width},height=${r.height}" } else { "width=[2,16384,2],height=[2,16384,2]" }
+    // A hardware encoder reads its own pixel format.
+    let pixels = if r.format == .Mp4 && is_hardware(r.encoder) { "NV12" } else { "I420" }
+    words(mut out, ["!", "videoscale", "n-threads=4", "!", "videoconvert", "n-threads=4", "!", "video/x-raw,format=$pixels,$size,pixel-aspect-ratio=1/1"])
+    video_words(mut out, r)
 
-    if !r.mic && !r.system_audio { return out }
-    let encoder = match r.format {
-        .Mp4 => "avenc_aac"
-        .Webm => "opusenc"
-    }
-    if audio_test {
-        words(mut out, ["audiotestsrc", "is-live=true", "!", "audioconvert", "!", "audioresample", "!", encoder, "!", "queue", "!", "mux."])
+    if audio_test && (r.mic || r.system_audio) {
+        let encoder = if r.format == .Mp4 { "avenc_aac" } else { "opusenc" }
+        words(mut out, ["audiotestsrc", "is-live=true", "!", "audioconvert", "!", "audioresample", "!", audio_caps(r.mono), "!", encoder, "!", "queue", "!", "mux."])
         return out
     }
-    if r.mic && r.system_audio {
-        words(mut out, ["audiomixer", "name=mix", "!", "audioconvert", "!", encoder, "!", "queue", "!", "mux."])
-        audio_input(mut out, "")
-        words(mut out, ["!", "mix."])
-        audio_input(mut out, r.monitor)
-        words(mut out, ["!", "mix."])
-        return out
-    }
-    audio_input(mut out, if r.mic { "" } else { r.monitor })
-    words(mut out, ["!", "audioconvert", "!", encoder, "!", "queue", "!", "mux."])
+    sound_words(mut out, r)
     out
 }
 

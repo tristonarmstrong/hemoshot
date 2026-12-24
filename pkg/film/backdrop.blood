@@ -1,0 +1,139 @@
+/// The still parts of the output: the background, the shadow and the round corners.
+namespace film
+
+/// Draw the background in the full output. `wall` is the image of the user.
+priv fn draw_backdrop(mut px: [u8], l: Layout, f: Frame, wall: Option<image.Image>, mut s: Scaler) needs { Loops } {
+    match f.fill {
+        .None => fill_run(mut px, 0xff00_0000)
+        .Color => fill_run(mut px, f.color.word())
+        .Gradient => draw_gradient(mut px, l.w.to_u64(), l.h.to_u64(), f.gradient)
+        .Image => if wall is .Some(w) { draw_wall(mut px, l, w, mut s) } else { fill_run(mut px, f.color.word()) }
+    }
+}
+
+/// The image fills the output. It keeps its shape, so a part of it can be outside.
+priv fn draw_wall(mut px: [u8], l: Layout, wall: view image.Image, mut s: Scaler) needs { Loops } {
+    let (w, h) = (wall.w.to_f64(), wall.h.to_f64())
+    let k = std.f64.min(w / l.w.to_f64(), h / l.h.to_f64())
+    let (vw, vh) = (l.w.to_f64() * k, l.h.to_f64() * k)
+    let window = Window { x: (w - vw) / 2.0, y: (h - vh) / 2.0, w: vw, h: vh }
+    let all = Window { w, h }
+    let to = Box4 { w: l.w.to_u64(), h: l.h.to_u64() }
+    stretch(mut s, wall.pixels, Size { w: wall.w.to_u64(), h: wall.h.to_u64() }, window, all, mut px, l.w.to_u64(), to)
+}
+
+/// A small picture of a gradient for a choice in the window.
+pub fn gradient_picture(g: Gradient, w: u32, h: u32) -> image.Image {
+    let f = Frame { gradient: g.clone() }
+    f.clean()
+    let out = image.Image { w, h, pixels: [] }
+    out.pixels.resize_u8(w.to_u64() * h.to_u64() * 4, 255)
+    draw_gradient(mut out.pixels, w.to_u64(), h.to_u64(), f.gradient)
+    out
+}
+
+/// The colors of a gradient in small steps, so that a pixel needs only one read.
+priv fn ramp(g: Gradient) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(1024)
+    let k: u64 = 0
+    for i in 0..1024u32 {
+        let t = i.to_f32() / 1023.0
+        while k + 2 < g.stops.len() && t > g.stops[k + 1].at { k += 1 }
+        let (a, b) = (g.stops[k], g.stops[k + 1])
+        let span = b.at - a.at
+        let u = if span <= 0.0 { if t < b.at { 0.0 } else { 1.0 } } else { std.f32.clamp((t - a.at) / span, 0.0, 1.0) }
+        let r = part(a.color.r, b.color.r, u)
+        out.push(r | (part(a.color.g, b.color.g, u) << 8) | (part(a.color.b, b.color.b, u) << 16) | 0xff00_0000)
+    }
+    out
+}
+
+priv fn part(a: u8, b: u8, u: f32) -> u32 { (a.to_f32() + (b.to_f32() - a.to_f32()) * u + 0.5).to_u32() }
+
+priv fn draw_gradient(mut px: [u8], w: u64, h: u64, g: Gradient) {
+    let colors = ramp(g)
+    let turn = g.angle.to_f64() * std.f64.PI / 180.0
+    let (dx, dy) = (turn.cos().to_f32(), turn.sin().to_f32())
+    let (mx, my) = (w.to_f32() / 2.0, h.to_f32() / 2.0)
+    // The first and the last color are at the corners.
+    let reach = mx * dx.abs() + my * dy.abs()
+    let far = (mx * mx + my * my).sqrt()
+    let at: u64 = 0
+    for y in 0..h {
+        let v = y.to_f32() + 0.5 - my
+        for x in 0..w {
+            let u = x.to_f32() + 0.5 - mx
+            let t = match g.shape {
+                .Linear => (u * dx + v * dy) / reach * 0.5 + 0.5
+                .Radial => (u * u + v * v).sqrt() / far
+                .Angular => around(u * dx + v * dy, v * dx - u * dy)
+            }
+            let i = (std.f32.clamp(t, 0.0, 1.0) * 1023.0 + 0.5).to_u64()
+            put(mut px, at, colors[i])
+            at += 4
+        }
+    }
+}
+
+/// From 0 to 1 in the first half turn, and back to 0 in the second. So the first and the last color do not meet.
+priv fn around(x: f32, y: f32) -> f32 {
+    (std.f64.atan2(y.to_f64(), x.to_f64()).abs() / std.f64.PI).to_f32()
+}
+
+/// The distance from a point to a rounded box with its middle at zero. It is negative inside.
+@inline
+priv fn box_distance(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let qx = x.abs() - half_w + radius
+    let qy = y.abs() - half_h + radius
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(qx, qy), 0.0) - radius
+}
+
+/// A soft shadow below the picture.
+priv fn draw_shadow(mut px: [u8], l: Layout, strength: f32) {
+    if strength <= 0.0 { return }
+    let side = std.num.min(l.w, l.h).to_f32()
+    let soft = side * (0.02 + 0.05 * strength)
+    let drop = soft * 0.35
+    let dark = 0.35 + 0.3 * strength
+    let (hw, hh) = (l.pic_w.to_f32() / 2.0, l.pic_h.to_f32() / 2.0)
+    let (mx, my) = (l.x.to_f32() + hw, l.y.to_f32() + hh + drop)
+    // The corners of a soft shadow are rounder than the corners of the picture.
+    let radius = std.f32.min(l.radius.to_f32() + soft, std.f32.min(hw, hh))
+    let w = l.w.to_u64()
+    for y in 0..l.h.to_u64() {
+        let v = y.to_f32() + 0.5 - my
+        for x in 0..w {
+            let d = box_distance(x.to_f32() + 0.5 - mx, v, hw, hh, radius)
+            if d >= soft { continue }
+            let t = std.f32.clamp((soft - d) / (soft * 2.0), 0.0, 1.0)
+            mix_part(mut px, (y * w + x) * 4, 0xff00_0000, t * t * (3.0 - 2.0 * t) * dark)
+        }
+    }
+}
+
+/// Put the background back at the four corners of the picture.
+priv fn round_corners(mut px: [u8], still: [u8], l: Layout) {
+    let r = l.radius
+    if r <= 0.0 { return }
+    let n = std.num.min(r.ceil().to_u64(), std.num.min(l.pic_w, l.pic_h).to_u64())
+    let w = l.w.to_u64()
+    let (right, bottom) = ((l.x + l.pic_w).to_u64() - 1, (l.y + l.pic_h).to_u64() - 1)
+    for j in 0..n {
+        let dy = r - j.to_f64() - 0.5
+        for i in 0..n {
+            let dx = r - i.to_f64() - 0.5
+            if dx <= 0.0 || dy <= 0.0 { continue }
+            let d = (dx * dx + dy * dy).sqrt()
+            if d <= r - 0.5 { break }
+            let share = std.f64.clamp(d - r + 0.5, 0.0, 1.0).to_f32()
+            for y in [l.y.to_u64() + j, bottom - j] {
+                for x in [l.x.to_u64() + i, right - i] {
+                    let at = (y * w + x) * 4
+                    mix_part(mut px, at, std.bytes.load_u32_le(still, at), share)
+                }
+            }
+        }
+    }
+}

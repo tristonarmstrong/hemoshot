@@ -1,0 +1,31 @@
+/// What the user does with a new file: copy it, show it in its folder, or open it.
+namespace desk
+
+/// A `file://` address with the special bytes escaped.
+pub fn file_uri(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? "file://"
+}
+
+/// Puts the file itself on the clipboard, as History does, so a paste gives the file.
+pub fn copy_file_ref(path: str) needs { std.sys.Process } fails { Error } {
+    copy_with(clip_argvs("text/uri-list"), std.bytes.of_str("${file_uri(path)}\r\n").view_of())?
+}
+
+pub fn show_folder_argv(path: str) -> Vec<str> { ["gio", "open", std.path.parent(path) ?? "."] }
+
+/// Opens the file in the program that the desktop has for it.
+pub fn open_argv(path: str) -> Vec<str> { ["gio", "open", path.clone()] }

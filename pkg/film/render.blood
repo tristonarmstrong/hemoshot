@@ -1,0 +1,252 @@
+/// One finished frame from a decoded frame, a project and a time. The preview and the export use the same function.
+///
+/// The order: hide the regions, draw the pointer, crop, zoom, and put the picture in its frame. The pointer is a vector
+/// shape, so it goes on the output after the zoom, at the place where the zoom moves it. So it stays sharp.
+namespace film
+
+/// Some values of a track, to see that a new track came.
+@derive(Eq) priv struct Seal { samples: u64 = 0, clicks: u64 = 0, shapes: u64 = 0, first: Sample = Sample {}, middle: Sample = Sample {}, last: Sample = Sample {}, click: Click = Click {} }
+
+priv fn PointerTrack.seal(t: PointerTrack) -> Seal {
+    let s = Seal { samples: t.samples.len(), clicks: t.clicks.len(), shapes: t.shapes.len() }
+    if s.samples > 0 {
+        s.first = t.samples[0]
+        s.middle = t.samples[s.samples / 2]
+        s.last = t.samples[s.samples - 1]
+    }
+    if s.clicks > 0 { s.click = t.clicks[s.clicks - 1] }
+    s
+}
+
+/// What the renderer keeps between frames: the motion, the background and the buffers. Use one for each output,
+/// and call `reset` for another video.
+pub struct Renderer {
+    priv ready: bool = false
+    /// The project as the caller gave it, and the same project with correct values.
+    priv raw: Project = Project {}
+    priv p: Project = Project {}
+    priv seal: Seal = Seal {}
+    priv motion: Motion = Motion {}
+    priv wall: Option<image.Image> = .None
+    priv layout: Layout = Layout {}
+    /// The background with the shadow, and the background for a gap.
+    priv still: Vec<u8> = []
+    priv bare: Vec<u8> = []
+    priv work: Vec<u8> = []
+    priv hider: Hider = Hider {}
+    priv scaler: Scaler = Scaler {}
+    priv many: Vec<Scaler> = []
+}
+
+pub fn Renderer.new() -> Renderer { Renderer {} }
+
+/// Forget the project and the track.
+pub fn Renderer.reset(mut r: Renderer) {
+    r.ready = false
+    r.layout = Layout {}
+}
+
+/// Give the decoded background image, or `None`.
+pub fn Renderer.set_wall(mut r: Renderer, move wall: Option<image.Image>) {
+    r.wall = .None
+    r.layout = Layout {}
+    let .Some(w) = wall else { return }
+    if w.w == 0 || w.h == 0 || w.pixels.len() != w.w.to_u64() * w.h.to_u64() * 4 { return }
+    on_black(mut w.pixels)
+    r.wall = .Some(move w)
+}
+
+/// The size of the decoded frame. The frame is the full source at any size, so a preview can use small frames.
+@derive(Copy) pub struct Picture { pub w: u32, pub h: u32 }
+
+/// Draw the output at `out_us` into `out`, with `out_w` by `out_h` pixels. `frame` has the RGBA pixels of the source
+/// at `Timeline.place(out_us).source_us`, and `size` is its size. The alpha of a frame must be 255. The result is then opaque.
+/// After the first frame, a frame needs no new large buffer if `out` stays the same.
+pub fn render(mut r: Renderer, frame: [u8], size: Picture, p: Project, track: PointerTrack, out_us: u64, out_w: u32, out_h: u32, mut out: image.Image) needs { Loops } fails { Error } {
+    if out_w == 0 || out_h == 0 || out_w > MOST_SIDE || out_h > MOST_SIDE { fail .Size }
+    if out_w.to_u64() * out_h.to_u64() > image.MAX_RASTER_PIXELS { fail .Size }
+    if size.w == 0 || size.h == 0 || frame.len() != size.w.to_u64() * size.h.to_u64() * 4 { fail .Frame }
+    r.update(p, track, out_w, out_h)
+    out.w = out_w
+    out.h = out_h
+    out.pixels.resize_u8(r.still.len(), 255)
+    let place = r.motion.timeline.place(out_us)
+    let .Some(at) = place else {
+        fill_run(mut out.pixels, 0xff00_0000)
+        return
+    }
+    if at.part == .Gap {
+        r.draw_gap(mut out.pixels, r.p.pieces[at.index].gap)
+        return
+    }
+    copy_border(mut out.pixels, r.still, r.layout)
+    r.draw_picture(mut out.pixels, frame, Size { w: size.w.to_u64(), h: size.h.to_u64() }, at.source_us, out_us)
+    r.draw_pointer(mut out.pixels, track, out_us)
+    round_corners(mut out.pixels, r.still, r.layout)
+}
+
+/// The same for a piece and a source time, for example while the user trims a piece.
+/// False, and no picture, if the output does not have the piece.
+pub fn render_source(mut r: Renderer, frame: [u8], size: Picture, p: Project, track: PointerTrack, piece: u64, source_us: u64, out_w: u32, out_h: u32, mut out: image.Image) -> bool needs { Loops } fails { Error } {
+    let t = p.timeline()
+    let .Some(us) = t.out_of(piece, source_us) else { return false }
+    // The end of a piece belongs to the next one.
+    let last = us
+    for s in t.slots { if s.id == piece { last = std.num.min(us, s.hold_us - 1) } }
+    render(mut r, frame, size, p, track, last, out_w, out_h, mut out)?
+    true
+}
+
+/// Make again only what the changes of the project need.
+priv fn Renderer.update(mut r: Renderer, p: Project, track: PointerTrack, w: u32, h: u32) needs { Loops } {
+    let seal = track.seal()
+    let fresh = !r.ready || seal != r.seal
+    if fresh || p != r.raw {
+        let new = p.clone()
+        new.clean()
+        let moves = fresh || !same_motion(new, r.p)
+        let look = fresh || new.frame != r.p.frame
+        r.raw = p.clone()
+        r.p = move new
+        if moves { r.motion = r.p.motion(track) }
+        if look { r.layout = Layout {} }
+        r.seal = move seal
+        r.ready = true
+    }
+    let layout = r.p.layout(w, h)
+    if layout == r.layout { return }
+    r.layout = layout
+    r.bare.clear()
+    r.still.resize_u8(w.to_u64() * h.to_u64() * 4, 255)
+    draw_backdrop(mut r.still, layout, r.p.frame, r.wall, mut r.scaler)
+    draw_shadow(mut r.still, layout, r.p.frame.shadow)
+}
+
+/// True if the timeline, the camera and the pointer path are the same.
+priv fn same_motion(a: Project, b: Project) -> bool {
+    a.source == b.source && a.pieces == b.pieces && a.zooms == b.zooms && a.crop == b.crop && a.pointer == b.pointer && a.has_pointer == b.has_pointer
+}
+
+priv fn Renderer.draw_gap(mut r: Renderer, mut px: Vec<u8>, gap: Gap) needs { Loops } {
+    if gap == .Black {
+        fill_run(mut px, 0xff00_0000)
+        return
+    }
+    if r.bare.len() != px.len() {
+        r.bare.resize_u8(px.len(), 255)
+        draw_backdrop(mut r.bare, r.layout, r.p.frame, r.wall, mut r.scaler)
+    }
+    px.copy_from_slice(0, r.bare, 0, px.len())
+}
+
+/// Copy the background around the picture.
+priv fn copy_border(mut px: Vec<u8>, still: [u8], l: Layout) {
+    let row = l.w.to_u64() * 4
+    let (top, bottom) = (l.y.to_u64() * row, (l.y + l.pic_h).to_u64() * row)
+    px.copy_from_slice(0, still, 0, top)
+    px.copy_from_slice(bottom, still, bottom, still.len() - bottom)
+    let (left, right) = (l.x.to_u64() * 4, (l.x + l.pic_w).to_u64() * 4)
+    if left == 0 && right == row { return }
+    for y in l.y.to_u64()..(l.y + l.pic_h).to_u64() {
+        px.copy_from_slice(y * row, still, y * row, left)
+        px.copy_from_slice(y * row + right, still, y * row + right, row - right)
+    }
+}
+
+priv fn Layout.box(l: Layout) -> Box4 { Box4 { x: l.x.to_u64(), y: l.y.to_u64(), w: l.pic_w.to_u64(), h: l.pic_h.to_u64() } }
+
+/// The visible part of the source at level 1, in pixels of a frame of `size`.
+priv fn Renderer.bound(r: Renderer, size: Size) -> Window {
+    let c = r.layout.trim(r.p.shown())
+    let (kx, ky) = (size.w.to_f64() / r.p.source.w.to_f64(), size.h.to_f64() / r.p.source.h.to_f64())
+    Window { x: c.x.to_f64() * kx, y: c.y.to_f64() * ky, w: c.w.to_f64() * kx, h: c.h.to_f64() * ky }
+}
+
+priv fn Window.cut(b: Window, s: Sight) -> Window {
+    Window { x: b.x + s.x * b.w, y: b.y + s.y * b.h, w: b.w * s.size, h: b.h * s.size }
+}
+
+/// Draw the picture with the regions, the crop and the zoom.
+priv fn Renderer.draw_picture(mut r: Renderer, mut px: Vec<u8>, frame: [u8], size: Size, source_us: u64, out_us: u64) needs { Loops } {
+    let bound = r.bound(size)
+    let sights = r.blur_sights(out_us)
+    if !any_active(r.p, source_us) {
+        r.put_picture(mut px, frame, size, bound, sights)
+        return
+    }
+    let work = std.mem.take(mut r.work)
+    work.resize_u8(frame.len(), 255)
+    work.copy_from_slice(0, frame, 0, frame.len())
+    r.hider.hide(mut work, size, r.p, source_us)
+    r.put_picture(mut px, work, size, bound, sights)
+    r.work = move work
+}
+
+priv fn Renderer.put_picture(mut r: Renderer, mut px: Vec<u8>, src: [u8], size: Size, bound: Window, sights: Vec<Sight>) needs { Loops } {
+    let to = r.layout.box()
+    let w = r.layout.w.to_u64()
+    if sights.len() == 1 {
+        stretch(mut r.scaler, src, size, bound.cut(sights[0]), bound, mut px, w, to)
+        return
+    }
+    let windows = [bound.cut(s) for s in sights]
+    stretch_many(mut r.many, src, size, windows, bound, mut px, w, to)
+}
+
+/// The exposure time of a frame at the full motion blur. It does not depend on the frame rate of the output.
+priv const SHUTTER_US: f64 = 20_000.0
+priv const MOST_SIGHTS: u64 = 8
+
+/// The views for one frame. More than one only if the zoom moves now and has motion blur.
+priv fn Renderer.blur_sights(r: Renderer, out_us: u64) -> Vec<Sight> {
+    let now = r.motion.sight(out_us)
+    let half = (r.motion.camera.blur_at(out_us) * SHUTTER_US / 2.0).to_u64()
+    if half == 0 { return [now] }
+    let from = out_us.saturating_sub(half)
+    let (a, b) = (r.motion.sight(from), r.motion.sight(out_us + half))
+    // The largest motion of a corner, in output pixels.
+    let far = std.f64.max(std.f64.max((b.x - a.x).abs(), (b.x + b.size - a.x - a.size).abs()),
+        std.f64.max((b.y - a.y).abs(), (b.y + b.size - a.y - a.size).abs())) / now.size
+    let pixels = far * std.num.max(r.layout.pic_w, r.layout.pic_h).to_f64()
+    // A very large motion is a zoom without a move. It has no blur.
+    if pixels < 1.0 || far > 0.3 { return [now] }
+    let n = std.num.clamp((pixels / 1.5).ceil().to_u64() + 1, 2, MOST_SIGHTS)
+    [r.motion.sight(from + (out_us + half - from) * i / (n - 1)) for i in 0..n]
+}
+
+/// Draw the click effects and the pointer on the picture.
+priv fn Renderer.draw_pointer(r: Renderer, mut px: Vec<u8>, track: PointerTrack, out_us: u64) {
+    let l = r.layout
+    let bound = r.bound(Size { w: r.p.source.w.to_u64(), h: r.p.source.h.to_u64() })
+    let window = bound.cut(r.motion.sight(out_us))
+    let k = l.pic_w.to_f64() / window.w
+    // Without its own pointer, a click effect has the normal size.
+    let size = if r.p.has_pointer { r.p.pointer.size.to_f64() } else { 1.0 }
+    let unit = POINTER_PX * r.p.source.unit() * size * k
+    for f in r.motion.flashes(r.p, track, out_us) {
+        let b = brush(f.at, window, l, unit)
+        draw_flash(mut px, b, r.p.click.effect, r.p.click.color, f.age.to_f32())
+    }
+    let .Some(look) = r.motion.look(r.p, track, out_us) else { return }
+    let b = brush(look.at, window, l, unit)
+    b.turn(look.angle)
+    b.alpha = look.alpha
+    if r.p.pointer.theme == .Recorded {
+        for s in track.shapes {
+            if s.id != look.shape || s.pixels.len() != s.w.to_u64() * s.h.to_u64() * 4 { continue }
+            b.scale = k * size
+            draw_recorded(mut px, b, s, r.p.pointer.shadow)
+            return
+        }
+    }
+    draw_theme(mut px, b, r.p.pointer.theme, r.p.pointer.shadow)
+}
+
+/// A brush at a point of the source.
+priv fn brush(at: Spot, window: Window, l: Layout, scale: f64) -> Brush {
+    Brush {
+        x: l.x.to_f64() + (at.x - window.x) / window.w * l.pic_w.to_f64(),
+        y: l.y.to_f64() + (at.y - window.y) / window.h * l.pic_h.to_f64(),
+        scale, clip: l.box(), w: l.w.to_u64(),
+    }
+}

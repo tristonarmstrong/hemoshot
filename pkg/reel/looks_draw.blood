@@ -1,0 +1,84 @@
+/// The panel with the saved looks, which the window calls presets. It is below its button in the head of the window.
+namespace reel
+
+priv const LOOKS_W: f32 = 336.0
+
+fn looks_panel(s: CutterState, mut v: ui.View<CutMsg>) {
+    over(mut v, "looks", true, 0.0) { mut v =>
+        if s.typed.is_some() {
+            v.key(.Escape, ui.Mods {}, CutMsg.TypeEnd { keep: false })
+            v.key(.Enter, ui.Mods {}, CutMsg.TypeEnd { keep: true })
+        } else {
+            v.key(.Escape, ui.Mods {}, CutMsg.Looks { open: false })
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, CutMsg.Undo)
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, CutMsg.Redo)
+        }
+        v.button_box("away", "Close the presets", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), ..paint_box(0x000000, 0.0) }), CutMsg.Looks { open: false })
+        let n = s.book.looks.len()
+        let list = std.f32.min((n + 1).to_f32() * 34.0, s.h - 260.0)
+        let h = list + 176.0
+        panel(mut v, "box", Spot { x: s.w - LOOKS_W - 12.0, y: CUT_TOP - 2.0, w: LOOKS_W, h }, ui.Style { radius: 12.0, ..float_style() }) { mut v =>
+            let base = v.scope_id().child("in")
+            v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                write(mut v, "title", "Presets", words(INK, 15.0, ui.FACE_SEMIBOLD))
+                write(mut v, "what", "A preset keeps the background, the pointer and the zoom style.", words(FAINT, 11.5, ui.FACE_REGULAR))
+                v.scroll("list", ui.Box { w: .Fill, h: .Fixed(list) }) { mut v =>
+                    v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        look_row(s, "Plain", .None, mut v)
+                        for i in 0..n { look_row(s, s.book.looks[i].name, .Some(i), mut v) }
+                    }
+                }
+                write(mut v, "hint", row_hint(s, base.child("list").child("rows"), mut v), words(SOFT, 12.0, ui.FACE_REGULAR))
+                save_row(s, mut v)
+            }
+        }
+    }
+}
+
+/// What the button under the pointer does.
+priv fn row_hint(s: CutterState, rows: ui.Id, mut v: ui.View<CutMsg>) -> str {
+    for i in 0..s.book.looks.len() + 1 {
+        let row = rows.child("row$i")
+        for (key, text) in [("first", "Use for new recordings"), ("update", "Save the present look in this preset"), ("rename", "Change the name"), ("delete", "Delete this preset")] {
+            if v.is_hovered(row.child(key).child("hit")) { return text.clone() }
+        }
+    }
+    if s.book.first == "" { "Click a preset to use it." } else { "New recordings start with \"${ui.tokens.fit(s.book.first, 24, .Right)}\"." }
+}
+
+/// One preset. The first row is the plain look, which has no number and cannot change.
+priv fn look_row(s: CutterState, name: str, at: Option<u64>, mut v: ui.View<CutMsg>) {
+    let n = if at is .Some(i) { i + 1 } else { 0 }
+    v.row("row$n", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 2.0 }) { mut v =>
+        if at is .Some(i) && s.typed is .Some((.Rename { i: k }, _)) && k == i {
+            type_box(s, mut v, "name", .Rename { i }, name, 200.0)
+            word_button(mut v, "done", "Done", .None, Look { w: 64.0, h: 30.0, kind: .Plain }, CutMsg.TypeEnd { keep: true })
+            return
+        }
+        v.stack("use", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let look = ui.Style { font: ui.Font.sized(0.0, 0), radius: 6.0, hover_bg: .Some(rgb(0xffffff, 0.07)), pressed_bg: .Some(rgb(0xffffff, 0.12)), ..paint_box(0xffffff, 0.0) }
+            v.button_box("hit", "Use $name", .Fill, .Fill, v.style(look), CutMsg.Look { op: if at is .Some(i) { .Apply { i } } else { .Plain } })
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.decorative()
+                write(mut v, "name", ui.tokens.fit(name, 22, .Right), words(INK, 13.0, ui.FACE_REGULAR))
+            }
+        }
+        let small = Look { w: 30.0, h: 30.0 }
+        let first = if at.is_some() { s.book.first == name } else { s.book.first == "" }
+        icon_button(mut v, "first", "Use $name for new recordings", .Star, Look { kind: if first { .On } else { .Quiet }, ..small }, CutMsg.Look { op: if at is .Some(i) { .First { i } } else { .FirstPlain } })
+        if at is .Some(i) {
+            icon_button(mut v, "update", "Update $name", .Restart, small, CutMsg.Look { op: .Update { i } })
+            // The row makes the field after this message, in the box "name".
+            icon_button(mut v, "rename", "Rename $name", .Pencil, small, CutMsg.Type { field: .Rename { i }, id: v.scope_id().child("name").child("field") })
+            icon_button(mut v, "delete", "Delete $name", .Trash, small, CutMsg.Look { op: .Delete { i } })
+        } else { v.spacer("rest", .Fixed(94.0), .Fixed(1.0)) }
+    }
+}
+
+priv fn save_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    v.row("save", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        type_box(s, mut v, "name", .LookName, "Name of a new preset", 212.0)
+        let on = s.typed is .Some((.LookName, text)) && clean_name(text).is_some()
+        word_button(mut v, "save", "Save", .None, Look { w: 84.0, h: 30.0, kind: .Main, enabled: on }, CutMsg.Look { op: .Save })
+    }
+}

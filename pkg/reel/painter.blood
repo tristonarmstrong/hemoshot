@@ -1,0 +1,25 @@
+/// A renderer of `pkg/film` with the background picture of the project. Use one for each task.
+namespace reel
+
+struct Painter {
+    priv r: film.Renderer
+    /// The path of the background picture that the renderer has.
+    priv wall: str = ""
+}
+
+fn Painter.new() -> Painter { Painter { r: film.Renderer.new() } }
+
+/// Draws the output at `out_us`. `frame` has the pixels of the source, as `Reading` gives them.
+fn Painter.draw(mut p: Painter, frame: [u8], size: Reading, project: film.Project, track: film.PointerTrack, out_us: u64, w: u32, h: u32, mut out: image.Image) needs { film.Loops, std.sys.Fs } fails { desk.Error } {
+    p.keep_wall(project)
+    let got = try film.render(mut p.r, frame, film.Picture { w: size.w, h: size.h }, project, track, out_us, w, h, mut out)
+    if got is .Err(e) { fail desk.Error.Invalid { message: e.message() } }
+}
+
+/// Loads the background picture when its path changes. Without a readable file, the background is one color.
+priv fn Painter.keep_wall(mut p: Painter, project: film.Project) needs { std.sys.Fs } {
+    let path = if project.frame.fill == .Image { project.frame.image.clone() } else { "" }
+    if path == p.wall { return }
+    p.r.set_wall(if path == "" { .None } else { (try desk.load_image(path)).ok() })
+    p.wall = path
+}

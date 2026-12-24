@@ -1,0 +1,153 @@
+/// The hidden regions. This module works on a copy of the source frame, before all other steps.
+/// So a zoom, a filter or the pointer can never show the pixels below a region.
+namespace film
+
+/// A region is active for each frame that shows a time in it, and for one more frame on each side.
+/// The frame of a video with a variable rate can be one frame away from its time.
+fn Region.is_active(r: Region, source_us: u64, fps: f64) -> bool {
+    let first = frame_at(r.start * 1000, fps).saturating_sub(1)
+    let last = frame_at(r.end * 1000, fps) + 1
+    let now = frame_at(source_us, fps)
+    now >= first && now <= last
+}
+
+/// The pixels of a region, rounded outwards to even numbers. A video stores color for blocks of two pixels,
+/// so the color of a private pixel can also be in the pixel beside it.
+fn Region.pixels(r: Region, size: Size) -> Box4 {
+    let (x, w) = outwards(r.x.to_f64(), r.w.to_f64(), size.w)
+    let (y, h) = outwards(r.y.to_f64(), r.h.to_f64(), size.h)
+    Box4 { x, y, w, h }
+}
+
+priv fn outwards(from: f64, length: f64, side: u64) -> (u64, u64) {
+    if length <= 0.0 { return (0, 0) }
+    let n = side.to_f64()
+    let a = std.f64.max(from * n - 0.01, 0.0).floor().to_u64() / 2 * 2
+    let b = std.num.min((((from + length) * n + 0.01).ceil().to_u64() + 1) / 2 * 2, side)
+    if a >= b { (0, 0) } else { (a, b - a) }
+}
+
+/// The least side of a cell in source pixels. A cell of this size holds about two letters of normal text.
+priv fn least_cell(source: Source) -> f64 { std.f64.max(std.num.min(source.w, source.h).to_f64() / 40.0, 20.0) }
+
+/// The least side of a cell for one region, in source pixels. Large text needs large cells.
+fn Region.cell(r: Region, source: Source) -> f64 {
+    let least = least_cell(source)
+    let short = std.f64.min(r.w.to_f64() * source.w.to_f64(), r.h.to_f64() * source.h.to_f64())
+    std.f64.clamp(short / 3.0, least, least * 2.5) * (1.0 + 2.0 * r.strength.to_f64())
+}
+
+/// The buffers for the cells. Keep it for the next frame.
+struct Hider {
+    cells: Vec<u8> = []
+    soft: Vec<u8> = []
+    scaler: Scaler = Scaler {}
+}
+
+/// True if a region is active at a source time.
+priv fn any_active(p: Project, source_us: u64) -> bool {
+    for r in p.regions { if r.w > 0.0 && r.h > 0.0 && r.is_active(source_us, p.source.fps) { return true } }
+    false
+}
+
+/// Hide all active regions in `px`, which has the full source at any size.
+fn Hider.hide(mut h: Hider, mut px: [u8], size: Size, p: Project, source_us: u64) needs { Loops } {
+    for r in p.regions {
+        if !r.is_active(source_us, p.source.fps) { continue }
+        let area = r.pixels(size)
+        if area.w == 0 || area.h == 0 { continue }
+        if r.cover == .Solid {
+            solid(mut px, size, area, r.color)
+            continue
+        }
+        let cell = r.cell(p.source)
+        let nx = cell_count(area.w, cell * size.w.to_f64() / p.source.w.to_f64())
+        let ny = cell_count(area.h, cell * size.h.to_f64() / p.source.h.to_f64())
+        averages(px, size, area, nx, ny, mut h.cells)
+        if r.cover == .Pixelate { h.squares(mut px, size, area, nx, ny) } else { h.blur(mut px, size, area, nx, ny) }
+    }
+}
+
+/// No cell is smaller than `cell`, unless the full side is. A thin cell at the edge would show details.
+priv fn cell_count(side: u64, cell: f64) -> u64 { std.num.max((side.to_f64() / cell).to_u64(), 1) }
+
+/// The first pixel of cell `i` of `n`.
+@inline @overflow(wrap)
+priv fn cell_start(side: u64, n: u64, i: u64) -> u64 { side * i / n }
+
+priv fn solid(mut px: [u8], size: Size, a: Box4, c: Color) {
+    for y in a.y..a.y + a.h {
+        let at = (y * size.w + a.x) * 4
+        fill_run(mut px[at..at + a.w * 4], c.word())
+    }
+}
+
+/// The average color of each full cell. No other information of the pixels stays.
+@overflow(wrap)
+priv fn averages(px: [u8], size: Size, a: Box4, nx: u64, ny: u64, mut out: Vec<u8>) {
+    out.resize_u8(nx * ny * 4, 0)
+    for cy in 0..ny {
+        let y0 = a.y + cell_start(a.h, ny, cy)
+        let y1 = a.y + cell_start(a.h, ny, cy + 1)
+        for cx in 0..nx {
+            let x0 = a.x + cell_start(a.w, nx, cx)
+            let x1 = a.x + cell_start(a.w, nx, cx + 1)
+            let sums: [u64; 4] = [0, 0, 0, 0]
+            for y in y0..y1 {
+                // Two channels share one word, which can hold a row of 16 million pixels.
+                let rb: u64 = 0
+                let ga: u64 = 0
+                let row = px[(y * size.w + x0) * 4..(y * size.w + x1) * 4]
+                let i: u64 = 0
+                while i < row.len() {
+                    let v = std.bytes.load_u32_le(row, i).to_u64()
+                    rb += (v & 0xff) | ((v & 0xff_0000) << 16)
+                    ga += ((v >> 8) & 0xff) | ((v & 0xff00_0000) << 8)
+                    i += 4
+                }
+                sums[0] += rb & 0xffff_ffff
+                sums[1] += ga & 0xffff_ffff
+                sums[2] += rb >> 32
+                sums[3] += ga >> 32
+            }
+            let n = (x1 - x0) * (y1 - y0)
+            for k in 0..4u64 { out[(cy * nx + cx) * 4 + k] = ((sums[k] + n / 2) / n).to_u8() }
+        }
+    }
+}
+
+/// Fill each cell with its average.
+priv fn Hider.squares(mut h: Hider, mut px: [u8], size: Size, a: Box4, nx: u64, ny: u64) {
+    for cy in 0..ny {
+        for y in a.y + cell_start(a.h, ny, cy)..a.y + cell_start(a.h, ny, cy + 1) {
+            for cx in 0..nx {
+                let from = (y * size.w + a.x + cell_start(a.w, nx, cx)) * 4
+                let to = (y * size.w + a.x + cell_start(a.w, nx, cx + 1)) * 4
+                fill_run(mut px[from..to], std.bytes.load_u32_le(h.cells, (cy * nx + cx) * 4))
+            }
+        }
+    }
+}
+
+/// A smooth picture of the same averages. So the blur shows no more than the squares.
+priv fn Hider.blur(mut h: Hider, mut px: [u8], size: Size, a: Box4, nx: u64, ny: u64) needs { Loops } {
+    h.soft.resize_u8(nx * ny * 4, 0)
+    for y in 0..ny {
+        for x in 0..nx {
+            for k in 0..4u64 {
+                let sum: u32 = 0
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let sx = std.num.min((x + dx).saturating_sub(1), nx - 1)
+                        let sy = std.num.min((y + dy).saturating_sub(1), ny - 1)
+                        let weight: u32 = (if dx == 1 { 2u32 } else { 1u32 }) * (if dy == 1 { 2u32 } else { 1u32 })
+                        sum += h.cells[(sy * nx + sx) * 4 + k].to_u32() * weight
+                    }
+                }
+                h.soft[(y * nx + x) * 4 + k] = ((sum + 8) / 16).to_u8()
+            }
+        }
+    }
+    let all = Window { w: nx.to_f64(), h: ny.to_f64() }
+    stretch(mut h.scaler, h.soft, Size { w: nx, h: ny }, all, all, mut px, size.w, a)
+}

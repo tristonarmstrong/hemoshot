@@ -1,0 +1,88 @@
+/// Test pictures and projects, made without any file.
+namespace film
+
+/// Numbers that look random, but are the same in each run.
+priv fn next_random(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+/// 5 columns for each letter. The lowest bit is the top row.
+priv const FONT: [u8; 180] = [
+    0x7E, 0x11, 0x11, 0x11, 0x7E, 0x7F, 0x49, 0x49, 0x49, 0x36, 0x3E, 0x41, 0x41, 0x41, 0x22, 0x7F, 0x41, 0x41, 0x22, 0x1C,
+    0x7F, 0x49, 0x49, 0x49, 0x41, 0x7F, 0x09, 0x09, 0x09, 0x01, 0x3E, 0x41, 0x49, 0x49, 0x7A, 0x7F, 0x08, 0x08, 0x08, 0x7F,
+    0x00, 0x41, 0x7F, 0x41, 0x00, 0x20, 0x40, 0x41, 0x3F, 0x01, 0x7F, 0x08, 0x14, 0x22, 0x41, 0x7F, 0x40, 0x40, 0x40, 0x40,
+    0x7F, 0x02, 0x0C, 0x02, 0x7F, 0x7F, 0x04, 0x08, 0x10, 0x7F, 0x3E, 0x41, 0x41, 0x41, 0x3E, 0x7F, 0x09, 0x09, 0x09, 0x06,
+    0x3E, 0x41, 0x51, 0x21, 0x5E, 0x7F, 0x09, 0x19, 0x29, 0x46, 0x46, 0x49, 0x49, 0x49, 0x31, 0x01, 0x01, 0x7F, 0x01, 0x01,
+    0x3F, 0x40, 0x40, 0x40, 0x3F, 0x1F, 0x20, 0x40, 0x20, 0x1F, 0x3F, 0x40, 0x38, 0x40, 0x3F, 0x63, 0x14, 0x08, 0x14, 0x63,
+    0x07, 0x08, 0x70, 0x08, 0x07, 0x61, 0x51, 0x49, 0x45, 0x43, 0x3E, 0x51, 0x49, 0x45, 0x3E, 0x00, 0x42, 0x7F, 0x40, 0x00,
+    0x42, 0x61, 0x51, 0x49, 0x46, 0x21, 0x41, 0x45, 0x4B, 0x31, 0x18, 0x14, 0x12, 0x7F, 0x10, 0x27, 0x45, 0x45, 0x45, 0x39,
+    0x3C, 0x4A, 0x49, 0x49, 0x30, 0x01, 0x71, 0x09, 0x05, 0x03, 0x36, 0x49, 0x49, 0x49, 0x36, 0x06, 0x49, 0x49, 0x29, 0x1E,
+]
+
+priv fn fill_box(mut im: image.Image, x: u64, y: u64, w: u64, h: u64, color: Color) {
+    for j in y..std.num.min(y + h, im.h.to_u64()) {
+        for i in x..std.num.min(x + w, im.w.to_u64()) { put(mut im.pixels, (j * im.w.to_u64() + i) * 4, color.word()) }
+    }
+}
+
+/// Text with letters of 5 by 7 dots. A dot has `dot` pixels.
+priv fn write_text(mut im: image.Image, x: u64, y: u64, dot: u64, text: str, color: Color) {
+    let left = x
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let k: u64 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() } else if c >= '0' && c <= '9' { (c - '0').to_u64() + 26 } else { 99 }
+        if k < 36 {
+            for col in 0..5u64 {
+                for row in 0..7u64 {
+                    if ((FONT[k * 5 + col] >> row.to_u8()) & 1) == 1 { fill_box(mut im, left + col * dot, y + row * dot, dot, dot, color) }
+                }
+            }
+        }
+        left += 6 * dot
+    }
+}
+
+/// A window with small text on a dark wall.
+priv fn screen(w: u32, h: u32) -> image.Image {
+    let im = image.Image { w, h, pixels: std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4) }
+    let (ww, hh) = (w.to_u64(), h.to_u64())
+    fill_box(mut im, 0, 0, ww, hh, Color { r: 236, g: 238, b: 242 })
+    fill_box(mut im, 0, 0, ww, 44, Color { r: 48, g: 52, b: 70 })
+    fill_box(mut im, 0, 44, ww / 5, hh, Color { r: 220, g: 224, b: 232 })
+    write_text(mut im, 20, 14, 2, "BLOODSHOT TEST SCREEN", Color { r: 255, g: 255, b: 255 })
+    let lines = ["PASSWORD HUNTER2 SECRET", "CARD 4929 1234 5678 9012", "THE QUICK BROWN FOX JUMPS", "OVER THE LAZY DOG 0123456789"]
+    let y: u64 = 80
+    let i: u64 = 0
+    while y + 20 < hh {
+        write_text(mut im, ww / 5 + 30, y, 2, lines[i % 4], Color { r: 30, g: 34, b: 44 })
+        write_text(mut im, 20, y, 2, "MENU ${i % 10}", Color { r: 70, g: 80, b: 110 })
+        fill_box(mut im, ww * 7 / 10, y, ww / 4 * (i % 5 + 1) / 5, 14, Color { r: 53, g: (90 + i * 20 % 160).to_u8(), b: 228 })
+        y += 30
+        i += 1
+    }
+    im
+}
+
+priv fn blank() -> image.Image { image.Image { w: 0, h: 0, pixels: [] } }
+
+priv fn sized(im: image.Image) -> Picture { Picture { w: im.w, h: im.h } }
+
+/// A project of 10 seconds for a source of this size.
+priv fn project(w: u32, h: u32) -> Project { Project.new(Source { w, h, length_ms: 10_000, fps: 30.0 }) }
+
+/// The pointer goes from left to right in 10 seconds, with small shakes, and clicks two times.
+priv fn track_for(w: u32, h: u32) -> PointerTrack {
+    let t = PointerTrack {}
+    let seed: u64 = 7
+    for i in 0..600u64 {
+        let u = i.to_f32() / 600.0
+        let shake = (next_random(mut seed) % 5).to_f32() - 2.0
+        t.samples.push(Sample { at: i * 16, x: w.to_f32() * (0.1 + 0.8 * u) + shake, y: h.to_f32() * (0.5 + 0.35 * (u * 9.0).sin()), visible: true, shape: 1 })
+    }
+    for at in [3000u64, 3400, 7000] {
+        let s = t.samples[at / 16]
+        t.clicks.push(Click { at, x: s.x, y: s.y })
+    }
+    t
+}

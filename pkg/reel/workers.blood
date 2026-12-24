@@ -1,0 +1,100 @@
+/// The workers that export a video and that share the new file.
+namespace reel
+
+/// Tries the encoders one time, and then does the jobs. `halt` gets one item to stop the present export.
+fn serve_export(jobs: std.sync.Channel<ExportJob>, halt: std.sync.Channel<bool>, news: std.sync.Channel<Media>) needs { film.Loops, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found = try desk.detect_encoders()
+    let encoders = match move found {
+        .Ok(e) => e
+        // The export then tells what is wrong.
+        .Err(_) => desk.Encoders {}
+    }
+    report(news, .Encoders { found: desk.Encoders.copy_of(encoders) })
+    loop {
+        let got = try jobs.recv()
+        let job = match move got {
+            .Ok(j) => j
+            .Err(_) => return
+        }
+        let end = try export_one(job, encoders, halt, news)
+        match move end {
+            .Ok(.Some(done)) => {
+                let said = ""
+                let bad = false
+                if job.copy {
+                    let copied = try desk.copy_file_ref(done.path)
+                    match copied {
+                        .Ok(_) => said = "Copied the file"
+                        .Err(e) => {
+                            said = "The file did not go to the clipboard. ${first_line(e)}"
+                            bad = true
+                        }
+                    }
+                }
+                report(news, .Exported { done, said, bad })
+            }
+            .Ok(.None) => report(news, .ExportStopped)
+            .Err(e) => report(news, .ExportFailed { why: first_line(e) })
+        }
+    }
+}
+
+priv fn export_one(job: ExportJob, encoders: desk.Encoders, halt: std.sync.Channel<bool>, news: std.sync.Channel<Media>) -> Option<desk.ExportDone> needs { film.Loops, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { desk.Error } {
+    let last: (u32, u32) = (0, 0)
+    export_project(job.spec, job.movie, encoders) { permille, attempt =>
+        if (permille, attempt) != last {
+            last = (permille, attempt)
+            report(news, .Progress { permille, attempt })
+        }
+        // A closed channel means that the window is gone.
+        let word = halt.try_recv()
+        word is .Err(.Empty)
+    }?
+}
+
+// ---- The new file
+
+/// Does the actions of the card. `halt` gets one item to stop an upload.
+fn serve_share(jobs: std.sync.Channel<ShareJob>, halt: std.sync.Channel<bool>, news: std.sync.Channel<Media>) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let got = try jobs.recv()
+        let job = match move got {
+            .Ok(j) => j
+            .Err(_) => return
+        }
+        let end = try share_one(job, halt)
+        match move end {
+            .Ok(said) => report(news, .Shared { path: job.path.clone(), said, bad: false })
+            .Err(e) => report(news, .Shared { path: job.path.clone(), said: first_line(e), bad: true })
+        }
+    }
+}
+
+priv const OPEN_SECONDS: u64 = 20
+
+/// A sentence about what the action did.
+priv fn share_one(j: ShareJob, halt: std.sync.Channel<bool>) -> str needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    match j.act {
+        .CopyFile => {
+            desk.copy_file_ref(j.path)?
+            "Copied the file"
+        }
+        .Reveal => {
+            let _ = desk.run(desk.show_folder_argv(j.path), OPEN_SECONDS)?
+            ""
+        }
+        .Open => {
+            let _ = desk.run(desk.open_argv(j.path), OPEN_SECONDS)?
+            ""
+        }
+        .Upload => {
+            let got = desk.upload_file_watched(j.url, j.token, j.path) {
+                let word = halt.try_recv()
+                word is .Err(.Empty)
+            }?
+            let .Some(url) = got else { return "The upload stopped" }
+            desk.copy_text(url)?
+            "Uploaded. Copied $url"
+        }
+    }
+}

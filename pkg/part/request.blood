@@ -2,7 +2,7 @@
 namespace part
 
 /// The version of the contract. Change it when `Request` or its words change.
-pub const CONTRACT: str = "1"
+pub const CONTRACT: str = "2"
 
 /// The exit status of a part that does not know the contract of the core.
 pub const WRONG_CONTRACT: u8 = 3
@@ -25,7 +25,7 @@ pub const WRONG_CONTRACT: u8 = 3
 @derive(Eq) pub enum Request {
     /// Open the recorder. If a recording runs and there is no area, stop that recording.
     Record { area: Option<Area> }
-    /// "stop", "pause" or "discard" for the recording that runs.
+    /// "stop", "pause", "restart" or "discard" for the recording that runs.
     Control { word: str }
     /// Open the video editor. An empty file lets the user choose one.
     Video { file: str }

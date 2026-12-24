@@ -1,0 +1,84 @@
+/// Saves the edits of a video by itself, and brings them back when the video opens again.
+namespace reel
+
+/// The time without a change before the edits go to the disk.
+priv const SAVE_AFTER_NS: u64 = 2_000_000_000
+
+struct Saver {
+    /// The file with the edits.
+    pub path: str = ""
+    /// The full path of the video, so that one video always has the same file.
+    priv video: str = ""
+    /// Never write: a newer program made the file.
+    priv off: bool = false
+    /// The revision on the disk, the newest one, and the time of the newest one.
+    priv saved: u64 = 0
+    priv seen: u64 = 0
+    priv since: u64 = 0
+}
+
+/// Looks for edits of the video that just opened.
+fn Saver.restore(mut k: Saver, mut s: CutterState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    k.video = std.path.normalize(s.clip.path)
+    k.path = desk.edit_path(desk.edits_dir(), k.video)
+    k.off = false
+    // Saved edits win over the look for new recordings.
+    match desk.open_edit(k.path, k.video, s.clip.size, s.clip.duration_ms) {
+        .None | .Other => s.use_first_look()
+        .Damaged => k.put_away(mut s)
+        .Project(text) => {
+            let got = try film.Project.from_json(text)
+            match move got {
+                .Ok(p) => s.take_edits(p)
+                .Err(.Newer { .. }) => {
+                    k.off = true
+                    tell_user(mut s, "A newer version of bloodshot has edits for this video. This version does not save.", true)
+                }
+                .Err(_) => k.put_away(mut s)
+            }
+        }
+    }
+    k.saved = s.revision
+    k.seen = s.revision
+}
+
+priv fn Saver.put_away(k: Saver, mut s: CutterState) needs { std.sys.Clock, std.sys.Fs } {
+    s.use_first_look()
+    let went = try desk.put_edit_away(k.path)
+    tell_user(mut s, if went.is_ok() { "The saved edits were damaged. A copy is in ${base_name(k.path)}.bak." } else { "The saved edits are damaged." }, true)
+}
+
+/// Continues with saved edits. The values of the recording come from the recording.
+priv fn CutterState.take_edits(mut s: CutterState, saved: film.Project) needs { std.sys.Clock } {
+    let p = saved.clone()
+    p.source = s.project.source
+    p.has_pointer = s.project.has_pointer
+    p.clean()
+    if p == s.project { return }
+    s.project = p
+    s.line = s.project.timeline()
+    s.count_rows()
+    s.revision += 1
+    s.notice = .Some(Notice { text: "Your earlier edits are back", until_ns: std.sys.Clock.now() + 12_000_000_000, undo: true })
+}
+
+/// Saves a little after the last change. Call it in each turn.
+fn Saver.look(mut k: Saver, mut s: CutterState) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if s.revision != k.seen {
+        k.seen = s.revision
+        k.since = now
+    }
+    if s.revision != k.saved && now >= k.since + SAVE_AFTER_NS && s.drag == .None { k.save(mut s) }
+}
+
+/// True if a change waits for the disk.
+fn Saver.waits(k: Saver, s: CutterState) -> bool { s.scene == .Ready && !k.off && s.revision != k.saved }
+
+/// Saves now, if something is new. A project without a change needs no file.
+fn Saver.save(mut k: Saver, mut s: CutterState) needs { std.sys.Clock, std.sys.Fs } {
+    if !k.waits(s) { return }
+    k.saved = s.revision
+    let done = if s.project == s.fresh { try desk.delete_edit(k.path) } else { try desk.save_edit(k.path, k.video, s.clip.size, s.clip.duration_ms, s.project.to_json()) }
+    if done is .Err(e) { tell_user(mut s, "The edits are not saved. ${first_line(e)}", true) }
+}

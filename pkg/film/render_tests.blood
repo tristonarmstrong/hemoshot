@@ -1,0 +1,317 @@
+namespace film
+
+/// One frame with a new renderer.
+priv fn drawn(p: Project, track: PointerTrack, src: image.Image, us: u64, w: u32, h: u32) -> image.Image needs { Loops } {
+    let r = Renderer.new()
+    let out = blank()
+    let done = try render(mut r, src.pixels, sized(src), p, track, us, w, h, mut out)
+    assert done.is_ok()
+    out
+}
+
+priv fn pixel(im: image.Image, x: u64, y: u64) -> u32 { std.bytes.load_u32_le(im.pixels, (y * im.w.to_u64() + x) * 4) }
+
+/// The largest and the average difference of two pictures with the same size.
+priv fn difference(a: image.Image, b: image.Image) -> (u32, f64) {
+    assert a.w == b.w && a.h == b.h && a.pixels.len() == b.pixels.len()
+    let most: u32 = 0
+    let sum: u64 = 0
+    for i in 0..a.pixels.len() {
+        let d = (a.pixels[i].to_i32() - b.pixels[i].to_i32()).abs().to_u32()
+        most = std.num.max(most, d)
+        sum += d.to_u64()
+    }
+    (most, sum.to_f64() / a.pixels.len().to_f64())
+}
+
+test "a simple project does not change one bit" {
+    provide { Loops } {
+        for size in [(640u32, 360u32), (641, 361), (322, 700)] {
+            let src = screen(size.0, size.1)
+            let p = project(size.0, size.1)
+            let (w, h) = p.output_size()
+            let out = drawn(p, PointerTrack {}, src, 1_000_000, w, h)
+            for y in 0..h.to_u64() {
+                let a = y * src.w.to_u64() * 4
+                let b = y * w.to_u64() * 4
+                assert std.slice.eq(src.pixels[a..a + w.to_u64() * 4], out.pixels[b..b + w.to_u64() * 4])
+            }
+        }
+    }
+}
+
+test "a crop and a frame around the picture keep the pixels" {
+    provide { Loops } {
+        let src = screen(640, 360)
+        let p = project(640, 360)
+        p.crop = .Some(Crop { x: 101, y: 51, w: 300, h: 200 })
+        let out = drawn(p, PointerTrack {}, src, 0, 300, 200)
+        for y in 0..200u64 { for x in 0..300u64 { assert pixel(out, x, y) == pixel(src, x + 101, y + 51) } }
+        // A picture of 300 by 200 in an output of 400 by 300 with a padding of 50.
+        p.frame = Frame { fill: .Color, color: Color { r: 200 }, padding: 50.0 / 300.0 }
+        let framed = drawn(p, PointerTrack {}, src, 0, 400, 300)
+        assert pixel(framed, 0, 0) == 0xff00_00c8 && pixel(framed, 399, 299) == 0xff00_00c8
+        for y in 0..200u64 { for x in 0..300u64 { assert pixel(framed, x + 50, y + 50) == pixel(src, x + 101, y + 51) } }
+    }
+}
+
+/// The same work as `c/loops.c`, in Blood. The tests compare the two, and the timing shows why the C file exists.
+@overflow(wrap)
+priv fn plain_row(src: [u8], stride: u64, down: [u16], first: [u32], across: [u16], taps: u64, mut row: [u16], mut out: [u8]) {
+    for i in 0..row.len() {
+        let sum: u32 = 0
+        for k in 0..down.len() { sum += src[k * stride + i].to_u32() * down[k].to_u32() }
+        row[i] = sum.to_u16()
+    }
+    for i in 0..first.len() {
+        for c in 0..4u64 {
+            let sum: u32 = 0
+            for k in 0..taps { sum += row[(first[i].to_u64() + k) * 4 + c].to_u32() * across[i * taps + k].to_u32() }
+            out[i * 4 + c] = ((sum + (1 << 22)) >> 23).to_u8()
+        }
+    }
+}
+
+test "the C loops give the same pixels as Blood" {
+    provide { Loops } {
+        let src = screen(400, 300)
+        let size = Size { w: 400, h: 300 }
+        let all = Window { w: 400.0, h: 300.0 }
+        let s = Scaler {}
+        let seed: u64 = 9
+        for _ in 0..60u32 {
+            let w = 20.0 + (next_random(mut seed) % 3800).to_f64() / 10.0
+            let h = 20.0 + (next_random(mut seed) % 2800).to_f64() / 10.0
+            let window = Window { x: (400.0 - w) * 0.37, y: (300.0 - h) * 0.81, w, h }
+            let (nw, nh) = (1 + next_random(mut seed) % 700, 1 + next_random(mut seed) % 40)
+            let dst = std.Vec.zeroed_u8(nw * nh * 4)
+            stretch(mut s, src.pixels, size, window, all, mut dst, nw, Box4 { w: nw, h: nh })
+            let row = Vec.filled<u16>(1600, 0)
+            let line = std.Vec.zeroed_u8(nw * 4)
+            for y in 0..nh {
+                let t = s.down.taps
+                plain_row(src.pixels[s.down.first[y].to_u64() * 1600..], 1600, s.down.weights[y * t..(y + 1) * t], s.across.first, s.across.weights, s.across.taps, mut row, mut line)
+                assert std.slice.eq(line, dst[y * nw * 4..(y + 1) * nw * 4])
+            }
+        }
+        // Lengths that do not fit give an error and not a crash.
+        let small: [u16; 4] = [0, 0, 0, 0]
+        assert Loops.mix_rows(src.pixels[0..7], 4, [128, 128], mut small) == 0
+        let px: [u8; 4] = [0, 0, 0, 0]
+        assert Loops.mix_columns(small, [1], [32768], mut px) == 0
+    }
+}
+
+test "the weights of each pixel are complete" {
+    let p = Plan {}
+    let seed: u64 = 4
+    for _ in 0..300u32 {
+        let low = next_random(mut seed) % 50
+        let high = low + 1 + next_random(mut seed) % 500
+        let length = 0.3 + (next_random(mut seed) % 10_000).to_f64() / 10_000.0 * (high - low).to_f64()
+        let from = low.to_f64() + (next_random(mut seed) % 100).to_f64() / 100.0 * ((high - low).to_f64() - length)
+        let n = 1 + next_random(mut seed) % 300
+        p.fill(from, length, n, low, high, 256)
+        assert p.first.len() == n && p.weights.len() == n * p.taps
+        let before: u32 = 0
+        for i in 0..n {
+            let sum: u32 = 0
+            for k in 0..p.taps { sum += p.weights[i * p.taps + k].to_u32() }
+            assert sum == 256 && p.first[i] >= before && p.first[i].to_u64() >= low && p.first[i].to_u64() + p.taps <= high
+            before = p.first[i]
+        }
+    }
+}
+
+/// Half of the size: each pixel is the average of four.
+priv fn halved(im: image.Image) -> image.Image {
+    let out = image.Image { w: im.w / 2, h: im.h / 2, pixels: std.Vec.zeroed_u8(im.pixels.len() / 4) }
+    for y in 0..out.h.to_u64() {
+        for x in 0..out.w.to_u64() {
+            for c in 0..4u64 {
+                let sum: u32 = 2
+                for d in 0..4u64 { sum += im.pixels[((y * 2 + d / 2) * im.w.to_u64() + x * 2 + d % 2) * 4 + c].to_u32() }
+                out.pixels[(y * out.w.to_u64() + x) * 4 + c] = (sum / 4).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// A project that uses each part of the renderer.
+priv fn rich(w: u32, h: u32) -> Project {
+    let p = project(w, h)
+    p.has_pointer = true
+    p.pointer = PointerStyle { size: 2.0, theme: .Adwaita, tilt: 0.4 }
+    p.click = ClickStyle { effect: .Ripple }
+    p.zooms = [Zoom { id: 20, start: 2000, end: 5000, aim: .Follow, style: ZoomStyle { motion_blur: 0.5 } }]
+    p.regions = [
+        Region { id: 21, start: 0, end: 10_000, x: 0.24, y: 0.2, w: 0.2, h: 0.07, cover: .Pixelate },
+        Region { id: 22, start: 0, end: 10_000, x: 0.24, y: 0.3, w: 0.3, h: 0.07, cover: .Blur },
+        Region { id: 23, start: 0, end: 10_000, x: 0.24, y: 0.45, w: 0.3, h: 0.07, cover: .Solid },
+    ]
+    p.frame = Frame { fill: .Gradient, padding: 0.05, radius: 0.04, shadow: 0.7 }
+    p
+}
+
+test "the preview is the same as a smaller export" {
+    provide { Loops } {
+        let src = screen(1280, 720)
+        let p = rich(1280, 720)
+        let track = track_for(1280, 720)
+        for us in [1_000_000u64, 2_300_000, 3_450_000, 4_900_000, 7_100_000] {
+            let full = drawn(p, track, src, us, 1280, 720)
+            let small = drawn(p, track, src, us, 640, 360)
+            let (_, average) = difference(halved(full), small)
+            assert average < 1.0
+        }
+    }
+}
+
+test "the result does not depend on the frames before it" {
+    provide { Loops } {
+        let src = screen(640, 360)
+        let p = rich(640, 360)
+        let track = track_for(640, 360)
+        let r = Renderer.new()
+        let out = blank()
+        for us in [3_400_000u64, 100_000, 7_050_000, 2_200_000, 3_400_000] {
+            for size in [(320u32, 180u32), (640, 360)] {
+                let _ = render(mut r, src.pixels, sized(src), p, track, us, size.0, size.1, mut out)?
+                assert out.pixels == drawn(p, track, src, us, size.0, size.1).pixels
+                for i in 0..out.pixels.len() / 4 { assert out.pixels[i * 4 + 3] == 255 }
+            }
+        }
+        // A change of each part shows in the next frame.
+        let old = out.pixels.clone()
+        p.frame.padding = 0.2
+        render(mut r, src.pixels, sized(src), p, track, 3_400_000, 640, 360, mut out)?
+        assert out.pixels != old && out.pixels == drawn(p, track, src, 3_400_000, 640, 360).pixels
+        let wall = screen(300, 200)
+        for i in 0..wall.pixels.len() / 4 { if i % 3 == 0 { wall.pixels[i * 4 + 3] = (i % 256).to_u8() } }
+        r.set_wall(.Some(move wall))
+        p.frame.fill = .Image
+        old = out.pixels.clone()
+        render(mut r, src.pixels, sized(src), p, track, 3_400_000, 640, 360, mut out)?
+        assert out.pixels != old
+        for i in 0..out.pixels.len() / 4 { assert out.pixels[i * 4 + 3] == 255 }
+    }
+}
+
+test "a frame needs no new large buffer" {
+    provide { Loops } {
+        let src = screen(640, 360)
+        let p = rich(640, 360)
+        let track = track_for(640, 360)
+        let r = Renderer.new()
+        let out = blank()
+        for i in 0..8u64 { render(mut r, src.pixels, sized(src), p, track, 1_900_000 + i * 100_000, 640, 360, mut out)? }
+        let before = std.perf.heap_bytes()
+        for i in 0..8u64 { render(mut r, src.pixels, sized(src), p, track, 1_900_000 + i * 100_000, 640, 360, mut out)? }
+        // One picture has 921600 bytes.
+        assert (std.perf.heap_bytes() - before) / 8 < 20_000
+    }
+}
+
+test "a gap is black or shows the background" {
+    provide { Loops } {
+        let src = screen(320, 180)
+        let p = project(320, 180)
+        p.frame = Frame { fill: .Color, color: Color { g: 100 }, padding: 0.1, shadow: 1.0 }
+        let _ = p.set_gap(1, 1000, .Black)
+        let black = drawn(p, PointerTrack {}, src, 500_000, 320, 180)
+        for i in 0..320u64 * 180 { assert pixel(black, i % 320, i / 320) == 0xff00_0000 }
+        let _ = p.set_gap(1, 1000, .Background)
+        let green = drawn(p, PointerTrack {}, src, 500_000, 320, 180)
+        for i in 0..320u64 * 180 { assert pixel(green, i % 320, i / 320) == 0xff00_6400 }
+        assert pixel(drawn(p, PointerTrack {}, src, 1_000_000, 320, 180), 160, 90) != 0xff00_6400
+        let _ = p.set_hidden(1, true)
+        assert pixel(drawn(p, PointerTrack {}, src, 0, 320, 180), 160, 90) == 0xff00_0000
+    }
+}
+
+test "wrong sizes are errors" {
+    provide { Loops } {
+        let r = Renderer.new()
+        let out = blank()
+        let src = screen(64, 64)
+        let p = project(64, 64)
+        let a = try render(mut r, src.pixels, sized(src), p, PointerTrack {}, 0, 0, 64, mut out)
+        let b = try render(mut r, src.pixels, sized(src), p, PointerTrack {}, 0, 16000, 16000, mut out)
+        let c = try render(mut r, src.pixels, Picture { w: 65, h: 64 }, p, PointerTrack {}, 0, 64, 64, mut out)
+        assert a.err() == .Some(.Size) && b.err() == .Some(.Size) && c.err() == .Some(.Frame)
+    }
+}
+
+test "extreme projects do not stop the renderer" {
+    provide { Loops } {
+        let seed: u64 = 11
+        for size in [(1u32, 1u32), (2, 300), (300, 3), (97, 61)] {
+            let src = screen(size.0, size.1)
+            let track = track_for(size.0, size.1)
+            for _ in 0..12u32 {
+                let p = rich(size.0, size.1)
+                p.regions[0].x = (next_random(mut seed) % 100).to_f32() / 100.0
+                p.frame.padding = 0.4
+                p.frame.radius = 0.5
+                p.frame.aspect = ASPECTS[next_random(mut seed) % 12]
+                p.crop = .Some(Crop { x: 0, y: 0, w: 1, h: 1 })
+                let (w, h) = ((1 + next_random(mut seed) % 90).to_u32(), (1 + next_random(mut seed) % 90).to_u32())
+                assert drawn(p, track, src, next_random(mut seed) % 10_000_000, w, h).w == w
+            }
+        }
+    }
+}
+
+test "a piece and a source time" {
+    provide { Loops } {
+        let src = screen(320, 180)
+        let track = track_for(320, 180)
+        let p = rich(320, 180)
+        let _ = p.split(4_000_000)
+        let r = Renderer.new()
+        let out = blank()
+        assert render_source(mut r, src.pixels, sized(src), p, track, 1, 3_000_000, 320, 180, mut out)?
+        assert out.pixels == drawn(p, track, src, 3_000_000, 320, 180).pixels
+        assert render_source(mut r, src.pixels, sized(src), p, track, 1, 9_000_000, 320, 180, mut out)?
+        assert out.pixels == drawn(p, track, src, 3_999_999, 320, 180).pixels
+        assert !render_source(mut r, src.pixels, sized(src), p, track, 555, 0, 320, 180, mut out)?
+    }
+}
+
+test "a pointer in the picture gives click effects and no second pointer" {
+    provide { Loops } {
+        let src = screen(1280, 720)
+        let p = project(1280, 720)
+        let track = PointerTrack { samples: [Sample { at: 0, x: 400.0, y: 300.0 }], clicks: [Click { at: 1000, x: 400.0, y: 300.0 }] }
+        let still = drawn(p, track, src, 1_200_000, 1280, 720)
+        let (most, _) = difference(still, src)
+        assert most == 0 && p.is_simple()
+        p.click.effect = .Ripple
+        assert !p.is_simple()
+        let (now, _) = difference(drawn(p, track, src, 1_200_000, 1280, 720), src)
+        let (late, _) = difference(drawn(p, track, src, 3_000_000, 1280, 720), src)
+        assert now > 40 && late == 0
+        // A setting for a pointer that the program does not draw changes nothing.
+        p.pieces[0].hide_pointer = true
+        p.pointer.size = 3.0
+        let (same, _) = difference(drawn(p, track, src, 1_200_000, 1280, 720), src)
+        assert same == now
+        // A zoom follows the track too.
+        p.zooms = [Zoom { id: 9, start: 0, end: 5000, aim: .Follow }]
+        let sight = p.motion(track).sight(2_500_000)
+        assert (sight.x + sight.size / 2.0 - 0.3125).abs() < 0.02
+    }
+}
+
+test "the small pictures of the themes and gradients" {
+    let ground = Color { r: 60, g: 60, b: 64 }
+    for t in [Theme.Adwaita, .White, .Black, .Dot, .Minimal, .Recorded] {
+        let im = theme_picture(t, PointerTrack {}, 64, ground)
+        let other: u64 = 0
+        for i in 0..64u64 * 64 { if im.pixels[i * 4] != 60 { other += 1 } }
+        assert (other > 100) == (t != .Recorded)
+    }
+    let g = gradient_picture(Gradient { angle: 0.0 }, 32, 8)
+    assert g.pixels[0] < 100 && g.pixels[31 * 4] > 240
+}

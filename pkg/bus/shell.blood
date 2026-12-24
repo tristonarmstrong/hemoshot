@@ -1,0 +1,34 @@
+/// Our GNOME Shell extension: it gives the pointer data, and it shows the recording in the top bar.
+/// The calls use the connection of the screen cast. So the extension stops by itself when the recorder dies.
+namespace bus
+
+priv const SHELL: str = "dev.klectr.Bloodshot"
+/// The shell answers in some milliseconds. A shell that hangs must not stop the recording for long.
+priv const SHELL_MS: u64 = 1500
+
+priv fn shell() -> Object { Object { dest: SHELL.clone(), path: "/dev/klectr/Bloodshot", iface: SHELL.clone() } }
+
+/// The version of the extension that runs now. `.None` when there is none.
+pub fn Conn.shell_version(mut c: Conn) -> Option<u32> needs { Wire } {
+    let got = try c.property(shell(), "Version", SHELL_MS)
+    if got is .Ok(.U32(v)) { .Some(v) } else { .None }
+}
+
+/// As `Conn.shell_version`, on a connection of its own. For a settings window.
+pub fn shell_extension() -> Option<u32> needs { Sys } {
+    let got = try connect()
+    match move got {
+        .Ok(c) => {
+            let v = c.shell_version()
+            close(move c)
+            v
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Calls one method of the extension. The answer is its text, or "".
+pub fn Cast.ask_shell(mut k: Cast, member: str, move args: Vec<Value>) -> str needs { Wire } fails { Error } {
+    let m = k.conn.call(shell(), member, move args, SHELL_MS)?
+    if m.body.len() > 0 { m.body[0].text() ?? "" } else { "" }
+}

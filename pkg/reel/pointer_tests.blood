@@ -1,0 +1,91 @@
+namespace reel
+
+priv const LOG: str = """
+0:00:00.040000000 5 5 DEBUG pipeline gstpipeline.c:432:x:<pipeline0> Need to update clock.
+0:00:00.050000000 5 5 DEBUG pipeline gstpipeline.c:475:x:<pipeline0> start_time=0:00:00.000000000, now=6:24:21.635125482, base_time 6:24:21.635125482
+0:00:00.062000000 5 9 INFO pipeline gstpipeline.c:755:x:<pipeline0> configured latency of 0:00:00.000000000
+"""
+
+test "the log of GStreamer tells the time 0 of a segment" {
+    assert clock_age(LOG) is .Some(12_000_000)
+    // The clock of a sound device can run before the pipeline starts.
+    assert clock_age(LOG.replace("base_time 6:24:21.635125482", "base_time 6:24:21.632125482")) is .Some(15_000_000)
+    for bad in ["", "hello", LOG.replace("base_time", "base"), LOG.replace("now=6:24:21.", "now=99:99:99,"), LOG.replace("base_time 6", "base_time 7"), LOG.replace("base_time 6:24", "base_time 5:24")] {
+        assert clock_age(bad).is_none()
+    }
+}
+
+test "the target of a screen, an area and a window" {
+    let s = bus.Stream { node: 4, size: .Some((1600, 900)), position: .Some((-1600, 100)) }
+    let .Some((all, k0)) = pointer_target(s, .None, false, (0, 0)) else { fail std.NotFound {} }
+    assert all.x == -1600.0 && all.y == 100.0 && all.w == 1600.0 && all.h == 900.0 && k0 == 0.0
+    // A scale of 1.5: the frames have 2400 pixels.
+    let a = desk.Area { x: 300, y: 150, w: 600, h: 301, source_w: 2400, source_h: 1350 }
+    let .Some((part, k)) = pointer_target(s, .Some(a), false, (0, 0)) else { fail std.NotFound {} }
+    assert k == 1.5 && part.x == -1400.0 && part.y == 200.0 && part.w == 400.0
+    let .Some((win, _)) = pointer_target(s, .Some(a), true, (0, 0)) else { fail std.NotFound {} }
+    assert win.kind == "window" && win.w == 600.0 && win.h == 301.0
+    assert pointer_target(bus.Stream { size: .Some((1600, 900)) }, .None, false, (0, 0)).is_none()
+    // A window that fills the frame. The portal does not tell its size.
+    let .Some((full, _)) = pointer_target(bus.Stream {}, .None, true, (3024, 1816)) else { fail std.NotFound {} }
+    assert full.kind == "window" && full.w == 3024.0 && full.h == 1816.0
+}
+
+priv fn part(zero: u64) -> PointerPart {
+    PointerPart {
+        zero: .Some(zero)
+        samples: [RawSample { us: zero - 90_000, x: 1.0, y: 1.0 }, RawSample { us: zero - 10_000, x: 2.0, y: 2.0 }, RawSample { us: zero + 500_000, x: 3.0, y: 3.0 }, RawSample { us: zero + 9_000_000, x: 4.0, y: 4.0 }]
+        clicks: [RawClick { us: zero - 5000, x: 1.0, y: 1.0 }, RawClick { us: zero + 700_000, x: 5.0, y: 6.0, button: 3 }, RawClick { us: zero + 9_000_000, x: 1.0, y: 1.0 }]
+    }
+}
+
+test "the segments join on the time of the video" {
+    let parts: Vec<PointerPart> = [part(10_000_000), part(50_000_000)]
+    let .Some(t) = join_parts(parts, [PartSpan { length: 2_000_000.0 }, PartSpan { start: 20_000.0, length: 1_000_000.0 }]) else { fail std.NotFound {} }
+    assert [s.at for s in t.samples] == [0, 500, 1999, 2000, 2480]
+    assert [s.x for s in t.samples] == [2.0f32, 3.0, 3.0, 2.0, 3.0]
+    assert [c.at for c in t.clicks] == [700, 2680]
+    assert t.clicks[1].button == 3
+    parts[1].zero = .None
+    assert join_parts(parts, [PartSpan { length: 2_000_000.0 }, PartSpan { length: 1_000_000.0 }]).is_none()
+}
+
+test "a pointer that rests before the start has a sample at the time 0" {
+    let p = PointerPart { zero: .Some(100_000), samples: [RawSample { us: 5, x: 7.0, y: 8.0 }] }
+    let .Some(t) = join_parts([p], [PartSpan { length: 1e6 }]) else { fail std.NotFound {} }
+    assert t.samples.len() == 1 && t.samples[0].at == 0 && t.samples[0].x == 7.0f32
+}
+
+test "places become pixels and equal shapes become one" {
+    let img = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 200) }
+    let png = std.enc.base64_str(image.png_encode(img)?.view_of(), .Standard)
+    let tap = PointerTap { plan: PointerPlan {}, same: [5, 1], shapes: [ShapeData { id: 1, hot_x: 1.0, hot_y: 2.0, png: png.clone() }, ShapeData { id: 2, png }] }
+    let track = film.PointerTrack { samples: [film.Sample { at: 0, x: 10.0, y: 20.0, shape: 5 }, film.Sample { at: 9, visible: false, shape: 2 }], clicks: [film.Click { at: 3, x: 2.0, y: 4.0 }] }
+    tap.finish_track(mut track, 2.0)
+    assert track.samples[0].shape == 1 && track.samples[0].x == 20.0f32 && track.clicks[0].y == 8.0f32
+    // The second shape has no visible sample.
+    assert track.shapes.len() == 1
+    let s: view film.CursorShape = track.shapes[0]
+    assert s.w == 8 && s.h == 8 && s.hot_x == 2.0f32 && s.hot_y == 4.0f32 && s.pixels.len() == 256
+}
+
+test "a data file gives its track and its mode back" {
+    let file = PointerFile { mode: .Editable, video: "/a.mp4", samples: [film.Sample { at: 5, x: 1.5 }], clicks: [film.Click { at: 6 }] }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tap")?
+        defer tmp.close_quiet()
+        let video = "${tmp.path()}/a.mp4"
+        std.sys.write_text(video, "video")?
+        assert load_pointer_file(tmp.path(), video).is_none()
+        desk.save_pointer(tmp.path(), video, std.json.encode(file))?
+        let .Some((mode, track)) = load_pointer_file(tmp.path(), video) else { fail std.NotFound {} }
+        assert mode == .Editable && track.samples[0].x == 1.5f32 && track.clicks.len() == 1
+        desk.save_pointer(tmp.path(), video, "{broken")?
+        assert load_pointer_file(tmp.path(), video).is_none()
+    }
+}
+
+test "a segment with pointer data writes its clock to a log" {
+    let got = with_clock(["gst-launch-1.0", "pipewiresrc", "path=4", "!", "fakesink"], "/tmp/x")
+    assert got[4..] == ["gst-launch-1.0", "pipewiresrc", "path=4", "!", "fakesink"]
+}

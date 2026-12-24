@@ -5,19 +5,24 @@ priv fn make_clip(path: str) needs { std.sys.Process } fails { Error } {
     let _ = run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=size=321x240:rate=25:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv444p", "-c:a", "libopus", "-f", "webm", path.clone()], 60)?
 }
 
+priv fn plain(enc: Encoders, format: ExportFormat) -> Encode fails { Error } {
+    choose_encode(enc, ExportChoices { format }, Plan { video_bps: 1_000_000, audio_bps: 96_000 })?
+}
+
 priv fn near(a: u64, b: u64, slack: u64) -> bool {
     a + slack >= b && b + slack >= a
 }
 
 test "export arguments" {
     let e = Edit { start_ms: 500, end_ms: 1500, speed: 0.25, mute: false }
-    let argv = export_argv("/in.mp4", "/out.mp4", e, true, Encoders {})?
+    let x = choose_encode(Encoders {}, ExportChoices {}, Plan { video_bps: 2_000_000, audio_bps: 96_000 })?
+    let argv = export_argv("/in.mp4", "/out.mp4", e, true, x)?
     assert argv.contains("atempo=0.500,atempo=0.500")
-    assert argv.contains("-n")
+    assert argv.contains("-n") && argv.contains("aac_low")
     assert argv[argv.len() - 1] == "file:/out.mp4"
     assert output_ms(e, 2000) == 4000
     for bad in [Edit { speed: 0.0 }, Edit { start_ms: 5, end_ms: 4 }, Edit { crop: .Some(CropBox {}) }] {
-        let refused = try { export_argv("a", "b", bad, false, Encoders {})?; "" } catch { e => e.message() }
+        let refused = try { export_argv("a", "b", bad, false, Encode {})?; "" } catch { e => e.message() }
         assert refused != ""
     }
     assert progress_ms("out_time_us=1500000") == .Some(1500)
@@ -55,8 +60,15 @@ test "probe, export, frames and join with real ffmpeg" {
         for i in 0..3 {
             let format = formats[i]
             let out = "$dir/out.${format.extension()}"
-            let e = Edit { start_ms: 400, end_ms: 1600, speed: 2.0, crop: .Some(CropBox { x: 20, y: 10, w: 201, h: 151 }), width: 100, format }
-            let argv = export_argv(clip, out, e, info.has_audio(), enc)?
+            let e = Edit { start_ms: 400, end_ms: 1600, speed: 2.0, crop: .Some(CropBox { x: 20, y: 10, w: 201, h: 151 }), width: 100 }
+            let x = plain(enc, format)?
+            x.passlog = "$dir/pass"
+            if format == .Gif {
+                x.pass = 1
+                assert run_export(export_argv(clip, "", e, true, x)?, "-", 600, { _ => true })?
+                x.pass = 2
+            }
+            let argv = export_argv(clip, out, e, info.has_audio(), x)?
             let seen: Vec<u32> = []
             let done = run_export(argv, out, output_ms(e, info.duration_ms), { p =>
                 seen.push(p)
@@ -73,17 +85,17 @@ test "probe, export, frames and join with real ffmpeg" {
         // Mute, and a slow speed that needs a chain of tempo filters.
         let slow = "$dir/slow.mp4"
         let se = Edit { end_ms: 500, speed: 0.25 }
-        assert run_export(export_argv(clip, slow, se, true, enc)?, slow, 2000, { _ => true })?
+        assert run_export(export_argv(clip, slow, se, true, plain(enc, .Mp4)?)?, slow, 2000, { _ => true })?
         assert near(probe_video(slow)?.duration_ms, 2000, 200)
         let muted = "$dir/muted.mp4"
-        assert run_export(export_argv(clip, muted, Edit { mute: true }, true, enc)?, muted, 2000, { _ => true })?
+        assert run_export(export_argv(clip, muted, Edit { mute: true }, true, plain(enc, .Mp4)?)?, muted, 2000, { _ => true })?
         assert !probe_video(muted)?.has_audio()
 
         // A stopped export leaves no file. An existing file stays.
         let stopped = "$dir/stopped.webm"
-        assert !run_export(export_argv(clip, stopped, Edit { format: .Webm }, true, enc)?, stopped, 2000, { _ => false })?
+        assert !run_export(export_argv(clip, stopped, Edit {}, true, plain(enc, .Webm)?)?, stopped, 2000, { _ => false })?
         assert !std.sys.Fs.exists(stopped)?
-        let refused = try { run_export(export_argv(clip, muted, Edit {}, true, enc)?, muted, 2000, { _ => true })?; "" } catch { e => e.message() }
+        let refused = try { run_export(export_argv(clip, muted, Edit {}, true, plain(enc, .Mp4)?)?, muted, 2000, { _ => true })?; "" } catch { e => e.message() }
         assert refused != ""
         assert std.sys.Fs.exists(muted)?
 
@@ -108,7 +120,7 @@ test "probe, export, frames and join with real ffmpeg" {
 priv fn without_devices(argv: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for a in argv {
-        if a.starts_with("device=") { continue }
+        if a.starts_with("device=") || a.starts_with("slave-method=") || a == "provide-clock=false" { continue }
         if a == "pulsesrc" {
             out.push("audiotestsrc")
             out.push("is-live=true")

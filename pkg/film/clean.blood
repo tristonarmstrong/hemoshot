@@ -1,0 +1,181 @@
+/// The limits of all values. A project from a file, or from an old version, is correct after `clean`.
+namespace film
+
+/// The largest side of a video.
+pub const MOST_SIDE: u32 = 16384
+/// The longest video: 100 hours.
+priv const MOST_MS: u64 = 360_000_000
+/// Ids and groups above this value are not possible in a real project.
+priv const MOST_ID: u64 = 1_000_000_000_000
+
+/// `x` between `lo` and `hi`. A value that is not a number gives `other`.
+priv fn within(x: f32, lo: f32, hi: f32, other: f32) -> f32 {
+    if x.is_nan() { other } else { std.f32.clamp(x, lo, hi) }
+}
+
+/// Correct each value that is out of its limits.
+pub fn Project.clean(mut p: Project) {
+    p.version = VERSION
+    p.source.clean()
+    clean_pieces(mut p.pieces, p.source.length_ms)
+    clean_zooms(mut p.zooms, p.source.length_ms)
+    for r in mut p.regions { r.clean(p.source.length_ms) }
+    fix_ids(mut p)
+    if p.crop is .Some(c) { p.crop = clean_crop(c, p.source) }
+    p.frame.clean()
+    p.pointer.clean()
+    p.zoom_style.clean()
+    p.sound.clean()
+}
+
+priv fn Source.clean(mut s: Source) {
+    s.w = std.num.clamp(s.w, 1, MOST_SIDE)
+    s.h = std.num.clamp(s.h, 1, MOST_SIDE)
+    s.length_ms = std.num.clamp(s.length_ms, 1, MOST_MS)
+    if !(s.fps >= 1.0 && s.fps <= 1000.0) { s.fps = 30.0 }
+}
+
+/// The least length of a piece in a source of this length.
+priv fn least_piece(length: u64) -> u64 { std.num.min(LEAST_PIECE_MS, length) }
+
+fn Piece.clean(mut a: Piece, length: u64) {
+    let least = least_piece(length)
+    a.start = std.num.min(a.start, length - least)
+    a.end = std.num.clamp(a.end, a.start + least, length)
+    a.speed = if a.speed.is_nan() { 1.0 } else { std.f64.clamp(a.speed, 0.25, 30.0) }
+    a.hold_ms = std.num.min(a.hold_ms, MOST_STILL_MS)
+    a.gap_before_ms = std.num.min(a.gap_before_ms, MOST_STILL_MS)
+}
+
+priv fn clean_pieces(mut all: Vec<Piece>, length: u64) {
+    // A piece that is fully after the source has no content.
+    all.retain { a => a.start < length && a.end > a.start }
+    for a in mut all { a.clean(length) }
+    if all.is_empty() { all.push(Piece { id: 1, start: 0, end: length }) }
+}
+
+fn ZoomStyle.clean(mut s: ZoomStyle) {
+    s.level = within(s.level, 1.2, 5.0, 2.0)
+    s.speed = within(s.speed, 0.25, 3.0, 1.0)
+    s.smoothness = within(s.smoothness, 0.0, 1.0, 0.5)
+    s.motion_blur = within(s.motion_blur, 0.0, 1.0, 0.0)
+}
+
+fn Zoom.clean(mut z: Zoom, length: u64) {
+    z.end = std.num.min(z.end, length)
+    z.x = within(z.x, 0.0, 1.0, 0.5)
+    z.y = within(z.y, 0.0, 1.0, 0.5)
+    z.style.clean()
+}
+
+/// Put the zooms in the order of time. If two zooms overlap, the later one starts later.
+priv fn clean_zooms(mut all: Vec<Zoom>, length: u64) {
+    for z in mut all { z.clean(length) }
+    all.sort_by { a, b => a.start.cmp(b.start) }
+    let from: u64 = 0
+    for z in mut all {
+        z.start = std.num.max(z.start, from)
+        if z.end >= z.start + least_zoom(length) { from = z.end } else { z.end = 0 }
+    }
+    all.retain { z => z.end != 0 }
+}
+
+priv fn least_zoom(length: u64) -> u64 { std.num.min(LEAST_ZOOM_MS, length) }
+
+/// A damaged region becomes larger, never smaller, because it hides private content.
+fn Region.clean(mut r: Region, length: u64) {
+    if r.start > r.end { std.mem.swap(mut r.start, mut r.end) }
+    r.start = std.num.min(r.start, length)
+    r.end = std.num.min(r.end, length)
+    r.strength = within(r.strength, 0.0, 1.0, 1.0)
+    r.color.a = 255
+    let correct = r.x >= 0.0 && r.y >= 0.0 && r.w >= 0.0 && r.h >= 0.0 && r.x + r.w <= 1.0 && r.y + r.h <= 1.0
+    if correct { return }
+    let x0 = within(std.f32.min(r.x, r.x + r.w), 0.0, 1.0, 0.0)
+    let y0 = within(std.f32.min(r.y, r.y + r.h), 0.0, 1.0, 0.0)
+    let x1 = within(std.f32.max(r.x, r.x + r.w), 0.0, 1.0, 1.0)
+    let y1 = within(std.f32.max(r.y, r.y + r.h), 0.0, 1.0, 1.0)
+    r.x = x0
+    r.y = y0
+    r.w = x1 - x0
+    // The next `clean` must not change the values again.
+    r.h = y1 - y0
+    while r.x + r.w > 1.0 { r.x = std.f32.max(r.x - 0.0000001, 0.0) }
+    while r.y + r.h > 1.0 { r.y = std.f32.max(r.y - 0.0000001, 0.0) }
+}
+
+/// Give a new id to each item without an id, or with the id of an earlier item.
+priv fn fix_ids(mut p: Project) {
+    for r in mut p.regions { if r.group > MOST_ID { r.group = 0 } }
+    let seen: Set<u64> = Set.new()
+    let next = fresh(p)
+    for a in mut p.pieces { next = keep_id(mut a.id, mut seen, next) }
+    for z in mut p.zooms { next = keep_id(mut z.id, mut seen, next) }
+    for r in mut p.regions { next = keep_id(mut r.id, mut seen, next) }
+}
+
+priv fn fresh(p: Project) -> u64 {
+    let most: u64 = 0
+    for a in p.pieces { if a.id <= MOST_ID { most = std.num.max(most, a.id) } }
+    for z in p.zooms { if z.id <= MOST_ID { most = std.num.max(most, z.id) } }
+    for r in p.regions { if r.id <= MOST_ID { most = std.num.max(most, std.num.max(r.id, r.group)) } }
+    most + 1
+}
+
+priv fn keep_id(mut id: u64, mut seen: Set<u64>, next: u64) -> u64 {
+    if id != 0 && id <= MOST_ID && seen.insert(id) { return next }
+    id = next
+    let _ = seen.insert(id)
+    next + 1
+}
+
+/// The crop inside the source. `None` if nothing stays, or if it is the full source.
+priv fn clean_crop(c: Crop, s: Source) -> Option<Crop> {
+    if c.x >= s.w || c.y >= s.h || c.w == 0 || c.h == 0 { return .None }
+    let w = std.num.min(c.w, s.w - c.x)
+    let h = std.num.min(c.h, s.h - c.y)
+    if w == s.w && h == s.h { return .None }
+    .Some(Crop { x: c.x, y: c.y, w, h })
+}
+
+fn Frame.clean(mut f: Frame) {
+    f.padding = within(f.padding, 0.0, 0.4, 0.0)
+    f.radius = within(f.radius, 0.0, 0.5, 0.0)
+    f.shadow = within(f.shadow, 0.0, 1.0, 0.0)
+    f.custom_w = std.num.clamp(f.custom_w, 16, MOST_SIDE / 2)
+    f.custom_h = std.num.clamp(f.custom_h, 16, MOST_SIDE / 2)
+    f.color.a = 255
+    f.gradient.clean()
+}
+
+/// The largest number of stops in a gradient.
+pub const MOST_STOPS: u64 = 8
+
+priv fn Gradient.clean(mut g: Gradient) {
+    g.angle = if g.angle.is_finite() { g.angle % 360.0 } else { 0.0 }
+    g.stops.truncate(MOST_STOPS)
+    for s in mut g.stops {
+        s.at = within(s.at, 0.0, 1.0, 0.0)
+        s.color.a = 255
+    }
+    while g.stops.len() < 2 {
+        let color = if g.stops.is_empty() { Color {} } else { g.stops[0].color }
+        g.stops.push(Stop { at: 1.0, color })
+    }
+    g.stops.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+}
+
+fn PointerStyle.clean(mut s: PointerStyle) {
+    s.size = within(s.size, 0.5, 3.0, 1.0)
+    s.shadow = within(s.shadow, 0.0, 1.0, 0.0)
+    s.smoothing = within(s.smoothing, 0.0, 1.0, 0.0)
+    s.speed = within(s.speed, 0.25, 3.0, 1.0)
+    s.tilt = within(s.tilt, 0.0, 1.0, 0.0)
+    s.idle_ms = std.num.clamp(s.idle_ms, 200, 60_000)
+}
+
+priv fn Sound.clean(mut s: Sound) {
+    s.volume = within(s.volume, 0.0, 1.0, 1.0)
+    s.music_volume = within(s.music_volume, 0.0, 1.0, 0.05)
+    s.click_volume = within(s.click_volume, 0.0, 1.0, 0.5)
+}

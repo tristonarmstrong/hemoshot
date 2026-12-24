@@ -1,0 +1,301 @@
+/// The geometry of the timeline: where each moment and each piece is, and what is under the pointer.
+/// All x values start at the left end of the track. Times are microseconds of the output.
+namespace reel
+
+/// The space on each side of the track. A trim handle fits in it.
+const TRACK_PAD: f32 = 28.0
+const LANE_Y: f32 = 26.0
+/// The waveform below the small pictures.
+const WAVE_H: f32 = 20.0
+const HANDLE_W: f32 = 12.0
+/// A lane for the zooms or for the hidden areas.
+const EXTRA_H: f32 = 22.0
+/// The space below the lanes. The scroll bar is in it.
+const LOW_H: f32 = 14.0
+/// The width of the mark of a hidden piece.
+const CHIP_W: f32 = 20.0
+/// The width of one frame at the largest zoom.
+priv const MOST_FRAME_W: f64 = 24.0
+
+/// The scale of the timeline. `lead` is the time that shows before the start of the output.
+@derive(Copy, Eq, Show) struct Lane { pub scale: f64 = 0.0, pub scroll: f64 = 0.0, pub lead: f64 = 0.0 }
+
+fn Lane.x(l: Lane, us: f64) -> f32 { ((us + l.lead) * l.scale - l.scroll).to_f32() }
+
+fn Lane.x_of(l: Lane, us: u64) -> f32 { l.x(us.to_f64()) }
+
+fn Lane.us(l: Lane, x: f32) -> f64 { if l.scale > 0.0 { (x.to_f64() + l.scroll) / l.scale - l.lead } else { 0.0 } }
+
+/// The height of the small pictures.
+fn CutterState.thumb_h(s: CutterState) -> f32 { if s.clip.sound { 42.0 } else { 56.0 } }
+
+fn CutterState.lane_h(s: CutterState) -> f32 { s.thumb_h() + (if s.clip.sound { WAVE_H } else { 0.0 }) }
+
+/// The top of the lane for the zooms, and of the lane for the hidden areas. `None` if there are none. The page of a lane
+/// always shows it, so that the picture does not move when the user adds the first one.
+fn CutterState.zooms_y(s: CutterState) -> Option<f32> {
+    if s.project.zooms.is_empty() && s.tab != .Zoom { .None } else { .Some(LANE_Y + s.lane_h() + 4.0) }
+}
+
+fn CutterState.regions_y(s: CutterState) -> Option<f32> {
+    if s.project.regions.is_empty() && s.tab != .Hide { return .None }
+    .Some((s.zooms_y() ?? (LANE_Y + s.lane_h() - EXTRA_H)) + EXTRA_H + 4.0)
+}
+
+/// The height of one row of hidden areas.
+priv const ROW_H: f32 = 15.0
+priv const MOST_ROWS: u64 = 3
+
+/// The row of each hidden area. Areas at the same time are in different rows, but there are not more than three.
+fn CutterState.area_rows(s: CutterState) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let out: Vec<u64> = []
+    for r in s.project.regions {
+        let row: u64 = 0
+        while row < ends.len() && ends[row] > r.start { row += 1 }
+        if row >= MOST_ROWS { row = MOST_ROWS - 1 }
+        if row >= ends.len() { ends.push(r.end) } else { ends[row] = std.num.max(ends[row], r.end) }
+        out.push(row)
+    }
+    out
+}
+
+/// The height of the lane for the hidden areas.
+fn CutterState.regions_h(s: CutterState) -> f32 {
+    if s.rows < 2 { EXTRA_H } else { s.rows.to_f32() * (ROW_H + 1.0) - 1.0 }
+}
+
+/// Counts the rows of the hidden areas. During a drag the number stays, because the picture must not move then.
+fn CutterState.count_rows(mut s: CutterState) {
+    if s.drag != .None { return }
+    s.rows = 1
+    for r in s.area_rows() { s.rows = std.num.max(s.rows, r + 1) }
+}
+
+/// The height of the whole timeline.
+fn CutterState.line_h(s: CutterState) -> f32 {
+    let h = LANE_Y + s.lane_h() + LOW_H
+    if s.zooms_y().is_some() { h += EXTRA_H + 4.0 }
+    if s.regions_y().is_some() { h += s.regions_h() + 4.0 }
+    h
+}
+
+/// A part of a zoom or of a hidden area on the timeline. A piece that shows it two times gives two blocks.
+@derive(Copy, Eq) struct Block { pub what: Picked, pub at: Spot }
+
+fn CutterState.blocks(s: CutterState, l: Lane) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if s.zooms_y() is .Some(y) {
+        for z in s.project.zooms { for (from, to) in s.shows(l, z.start, z.end) { out.push(Block { what: .Zoom { id: z.id }, at: Spot { x: from, y, w: to - from, h: EXTRA_H } }) } }
+    }
+    if s.regions_y() is .Some(y) {
+        let rows = s.area_rows()
+        let single = s.regions_h() == EXTRA_H
+        for i in 0..rows.len() {
+            let r = s.project.regions[i]
+            for (from, to) in s.shows(l, r.start, r.end) {
+                out.push(Block { what: .Region { id: r.id }, at: Spot { x: from, y: y + std.num.min(rows[i], s.rows - 1).to_f32() * (ROW_H + 1.0), w: to - from, h: if single { EXTRA_H } else { ROW_H } } })
+            }
+        }
+    }
+    out
+}
+
+/// The places on the track where the output shows a part of the recording.
+priv fn CutterState.shows(s: CutterState, l: Lane, start_ms: u64, end_ms: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for a in s.line.slots {
+        let (from, to) = (std.num.max(start_ms * 1000, a.source_from_us), std.num.min(end_ms * 1000, a.source_end_us))
+        if from >= to { continue }
+        let x = l.x_of(a.out_at(from))
+        out.push((x, std.f32.max(if to == a.source_end_us { l.x_of(a.end_us) } else { l.x_of(a.out_at(to)) }, x + 4.0)))
+    }
+    out
+}
+
+fn CutterState.track_w(s: CutterState) -> f32 { std.f32.max(s.w - TRACK_PAD * 2.0, 0.0) }
+
+/// The only piece, if there is just one. Then the timeline also shows what the trim removed.
+fn CutterState.sole(s: CutterState) -> Option<film.Slot> {
+    if s.project.pieces.len() != 1 || s.line.slots.is_empty() { return .None }
+    .Some(s.line.slots[0].clone())
+}
+
+/// The removed parts before and after the only piece, in output time.
+fn CutterState.removed(s: CutterState) -> (f64, f64) {
+    let .Some(a) = s.sole() else { return (0.0, 0.0) }
+    if a.play_us > a.from_us { return (0.0, 0.0) }
+    let end = film.exact_us(s.project.source.length_ms, s.project.source.fps)
+    // A freeze is at the place of the removed end.
+    let tail: u64 = if a.end_us > a.hold_us { 0 } else { end.saturating_sub(a.source_end_us) }
+    (a.source_from_us.to_f64() / a.speed, tail.to_f64() / a.speed)
+}
+
+/// The scale at which all of the video is in the window.
+priv fn CutterState.fit_scale(s: CutterState, total: f64) -> f64 { if total > 0.0 { s.track_w().to_f64() / total } else { 0.0 } }
+
+/// The present scale. During a drag it does not change.
+fn CutterState.lane(s: CutterState) -> Lane {
+    if s.frozen is .Some(l) { return Lane { lead: l.lead + s.shift, ..l } }
+    let (lead, tail) = s.removed()
+    let total = lead + s.line.length_us.to_f64() + tail
+    let fit = s.fit_scale(total)
+    if s.zoom == 0.0 { return Lane { scale: fit, lead } }
+    let scale = std.f64.max(std.f64.min(s.zoom, MOST_FRAME_W * s.clip.fps / 1_000_000.0), fit)
+    Lane { scale, lead, scroll: std.f64.clamp(s.scroll, 0.0, std.f64.max(total * scale - s.track_w().to_f64(), 0.0)) }
+}
+
+/// The scroll bar: its start and its width in the track. `None` if all of the video is in the window.
+fn CutterState.bar(s: CutterState) -> Option<(f32, f32)> {
+    let (lead, tail) = s.removed()
+    let l = s.lane()
+    let all = (lead + s.line.length_us.to_f64() + tail) * l.scale
+    let w = s.track_w().to_f64()
+    if s.zoom == 0.0 || all <= w + 1.0 { return .None }
+    let size = std.f64.max(w * w / all, 32.0)
+    .Some(((l.scroll / (all - w) * (w - size)).to_f32(), size.to_f32()))
+}
+
+/// Makes the timeline larger or smaller. The moment at `x` stays at its place.
+fn CutterState.zoom_by(mut s: CutterState, factor: f64, x: f32) {
+    let l = s.lane()
+    if !(l.scale > 0.0) { return }
+    let us = l.us(x)
+    s.zoom = l.scale * factor
+    s.zoom = s.lane().scale
+    let (lead, tail) = s.removed()
+    if s.zoom <= s.fit_scale(lead + s.line.length_us.to_f64() + tail) * 1.001 {
+        s.zoom = 0.0
+        s.scroll = 0.0
+        return
+    }
+    s.scroll = (us + l.lead) * s.zoom - x.to_f64()
+    s.scroll = s.lane().scroll
+}
+
+fn CutterState.scroll_by(mut s: CutterState, dx: f64) {
+    if s.zoom == 0.0 { return }
+    s.scroll = s.lane().scroll + dx
+    s.scroll = s.lane().scroll
+}
+
+/// Scrolls so that the play head is in the window.
+fn CutterState.follow(mut s: CutterState) {
+    if s.zoom == 0.0 || s.frozen.is_some() { return }
+    let x = s.lane().x_of(s.now_us())
+    if x >= 0.0 && x <= s.track_w() { return }
+    s.scroll_by((x - s.track_w() * 0.1).to_f64())
+}
+
+/// The place of a piece with its freeze, but without the gap before it.
+fn CutterState.slot_spot(s: CutterState, l: Lane, a: film.Slot) -> Spot {
+    let x = l.x_of(a.play_us)
+    Spot { x, y: LANE_Y, w: l.x_of(a.end_us) - x, h: s.lane_h() }
+}
+
+/// The two trim handles of a piece. A piece alone has them outside, so that they cover nothing.
+fn CutterState.handles(s: CutterState, l: Lane, a: film.Slot) -> (Spot, Spot) {
+    let r = s.slot_spot(l, a)
+    let outside = (s.project.pieces.len() == 1 && a.play_us == a.from_us) || r.w < HANDLE_W * 3.0
+    let (y, h) = (LANE_Y - 2.0, s.lane_h() + 4.0)
+    if outside { return (Spot { x: r.x - HANDLE_W, y, w: HANDLE_W, h }, Spot { x: r.x + r.w, y, w: HANDLE_W, h }) }
+    (Spot { x: r.x, y, w: HANDLE_W, h }, Spot { x: r.x + r.w - HANDLE_W, y, w: HANDLE_W, h })
+}
+
+/// A mark for each hidden piece, at the place where the piece would be.
+fn CutterState.chips(s: CutterState, l: Lane) -> Vec<(u64, Spot)> {
+    let out: Vec<(u64, Spot)> = []
+    let us: u64 = 0
+    let next: u64 = 0
+    let side: f32 = 0.0
+    for a in s.project.pieces {
+        if a.hidden {
+            let at = l.x_of(us)
+            let x = std.f32.clamp(at - CHIP_W / 2.0, 0.0, std.f32.max(s.track_w() - CHIP_W, 0.0))
+            if at >= -CHIP_W && at <= s.track_w() + CHIP_W { out.push((a.id, Spot { x: x + side, y: LANE_Y - 5.0, w: CHIP_W, h: 18.0 })) }
+            side += CHIP_W + 2.0
+        } else {
+            us = s.line.slots[next].end_us
+            next += 1
+            side = 0.0
+        }
+    }
+    out
+}
+
+/// What is under the pointer.
+@derive(Copy, Eq, Show) enum Hit {
+    Ruler
+    Piece { id: u64 }
+    Start { id: u64 }
+    End { id: u64 }
+    /// The right end of a gap. It belongs to the piece after it.
+    Gap { id: u64 }
+    Chip { id: u64 }
+    /// A zoom or a hidden area.
+    Span { what: Picked, edge: Edge }
+    Bar
+}
+
+fn Hit.piece(h: Hit) -> Option<u64> {
+    match h {
+        .Piece { id } | .Start { id } | .End { id } | .Gap { id } | .Chip { id } => .Some(id)
+        _ => .None
+    }
+}
+
+fn CutterState.hit(s: CutterState, x: f32, y: f32) -> Hit {
+    let l = s.lane()
+    if y >= s.line_h() - LOW_H + 2.0 && s.bar().is_some() { return .Bar }
+    for (id, r) in s.chips(l) { if r.holds(x, y) { return .Chip { id } } }
+    // The selected one is on top.
+    let found: Option<Hit> = .None
+    for b in s.blocks(l) {
+        let near: f32 = if b.at.w > 24.0 { 7.0 } else { 3.0 }
+        let around = Spot { x: b.at.x - 3.0, w: b.at.w + 6.0, ..b.at }
+        if !around.holds(x, y) || (found.is_some() && b.what != s.picked) { continue }
+        found = .Some(.Span { what: b.what, edge: if x < b.at.x + near { .Left } else if x > b.at.x + b.at.w - near { .Right } else { .Middle } })
+    }
+    if found is .Some(h) { return h }
+    if y < LANE_Y - 5.0 || y > LANE_Y + s.lane_h() + 4.0 { return .Ruler }
+    if s.target() is .Some(p) {
+        for a in s.line.slots {
+            if a.id != p.id { continue }
+            let (left, right) = s.handles(l, a)
+            // Handles in the piece must not cover the things beside it.
+            let near: f32 = if left.x < l.x_of(a.play_us) { 6.0 } else { 0.0 }
+            if x >= left.x - near && x <= left.x + left.w + 3.0 { return .Start { id: a.id } }
+            if x >= right.x - 3.0 && x <= right.x + right.w + near { return .End { id: a.id } }
+        }
+    }
+    for a in s.line.slots {
+        let play = l.x_of(a.play_us)
+        if a.play_us > a.from_us && x >= std.f32.max(play - 12.0, l.x_of(a.from_us)) && x < play { return .Gap { id: a.id } }
+        if x >= play && x < l.x_of(a.end_us) { return .Piece { id: a.id } }
+    }
+    .Ruler
+}
+
+/// The position among the pieces for a piece that the user drops at `x`, and the x of the line that shows it.
+fn CutterState.drop_at(s: CutterState, id: u64, x: f32) -> (u64, f32) {
+    let l = s.lane()
+    let rest: Vec<u64> = [p.id for p in s.project.pieces if p.id != id]
+    let mark: f32 = 0.0
+    for a in s.line.slots {
+        if a.id == id { continue }
+        let (from, to) = (l.x_of(a.from_us), l.x_of(a.end_us))
+        if x < (from + to) / 2.0 {
+            for i in 0..rest.len() { if rest[i] == a.id { return (i, from) } }
+        }
+        mark = to
+    }
+    (rest.len(), mark)
+}
+
+/// The distance between two times of the ruler, in microseconds, so that the texts have space.
+fn ruler_step(scale: f64) -> u64 {
+    for ms in [100u64, 200, 500, 1000, 2000, 5000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000] {
+        if (ms * 1000).to_f64() * scale >= 72.0 { return ms * 1000 }
+    }
+    3_600_000_000
+}

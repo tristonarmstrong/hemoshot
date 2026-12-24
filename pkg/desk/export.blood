@@ -1,0 +1,202 @@
+/// One export from start to end: the passes, a limit of the file size, and the final name.
+/// The work goes to a hidden file beside the result. So a failed or stopped export leaves nothing
+/// that looks like a good file.
+namespace desk
+
+/// What to export.
+pub struct ExportSpec {
+    pub input: str = ""
+    /// Trim, speed, crop and mute. The export sets the size and the rate.
+    pub edit: Edit = Edit {}
+    /// The input's picture, rate and length in milliseconds.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f64 = 30.0
+    pub duration_ms: u64 = 0
+    pub has_audio: bool = false
+    pub choices: ExportChoices = ExportChoices {}
+    /// The result gets a free name from `stem` in `folder`.
+    pub folder: str = ""
+    pub stem: str = ""
+    /// A path that the user chose. It replaces a file that is there.
+    pub dest: str = ""
+}
+
+/// One run of ffmpeg in an export.
+pub struct ExportPass {
+    pub encode: Encode = Encode {}
+    /// The size and the frame rate of the result.
+    pub plan: Plan = Plan {}
+    /// The file to write. Empty for a first pass, which writes no video.
+    pub out: str = ""
+    /// The start and the width of the part of the progress bar.
+    pub from: u32 = 0
+    pub part: u32 = 0
+    pub attempt: u32 = 1
+}
+
+/// The place on the progress bar for the progress of this run, which goes from 0 to 1000.
+pub fn ExportPass.progress(p: ExportPass, permille: u32) -> u32 { p.from + permille * p.part / 1000 }
+
+/// The result of an export.
+pub struct ExportDone {
+    pub path: str = ""
+    pub size: u64 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// A sentence about something that did not go as chosen.
+    pub note: str = ""
+}
+
+/// The values that `plan_export` needs.
+pub fn ExportSpec.source(s: ExportSpec) -> Source {
+    let (w, h) = if s.edit.crop is .Some(b) { (b.w, b.h) } else { (s.width, s.height) }
+    let seconds = output_ms(s.edit, s.duration_ms).to_f64() / 1000.0
+    Source { w, h, fps: s.fps, seconds, sound: s.has_audio && !s.edit.mute && s.choices.format != .Gif }
+}
+
+/// The message when a limit cannot hold the video.
+pub fn too_large_text(limit: u64) -> str {
+    "The video does not fit in ${limit_text(limit)}. Use a larger limit or a shorter part."
+}
+
+priv fn size_of_file(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+    }
+}
+
+priv fn drop_work(temp: str, passlog: str) needs { std.sys.Fs } {
+    let _ = remove_quiet(temp)
+    for end in ["", ".png", "-0.log", "-0.log.temp", "-0.log.mbtree", ".cutree", ".temp"] { let _ = remove_quiet("$passlog$end") }
+}
+
+/// The start and the end of the part of the progress bar that each try fills.
+pub fn progress_slot(attempt: u32, limited: bool) -> (u32, u32) {
+    if !limited { return (0, 1000) }
+    if attempt == 1 { (0, 800) } else if attempt == 2 { (800, 950) } else { (950, 1000) }
+}
+
+/// One try with the settings `x`. False means that the caller stopped it.
+priv fn encode_once(plan: Plan, mut x: Encode, limited: bool, temp: str, attempt: u32, run_one: |ExportPass| -> Result<bool, Error>) -> bool fails { Error } {
+    let (from, to) = progress_slot(attempt, limited)
+    let passes = x.passes(limited)
+    let part = (to - from) / passes
+    for i in 0u32..passes {
+        x.pass = if passes == 1 { 0 } else { i + 1 }
+        let out = if x.pass == 1 { "" } else { temp.clone() }
+        let went = run_one(ExportPass { encode: x.clone(), plan, out, from: from + part * i, part, attempt })
+        if !went? { return false }
+    }
+    true
+}
+
+/// The lowest quantizer for the last try. libopenh264 needs it for a picture with much motion.
+priv fn floor_qp(attempt: u32, limit: u64, got: u64) -> u32 {
+    if attempt < 3 || got * 100 <= limit * 115 { 0 } else { 44 }
+}
+
+/// Encodes into `temp`, up to three times for a limit. It gives the plan of the file that fits.
+/// `.None` means that the caller stopped it.
+priv fn encode_to_fit(src: Source, wanted: ExportChoices, enc: Encoders, temp: str, passlog: str, run_one: |ExportPass| -> Result<bool, Error>) -> Option<(Plan, str)> needs { std.sys.Fs } fails { Error } {
+    let choices = wanted.clone()
+    let limit = choices.limit_bytes()
+    let plan = plan_export(src, choices)
+    if !plan.fits { fail .Invalid { message: too_large_text(limit) } }
+    let note = ""
+    let qmin: u32 = 0
+    let attempt: u32 = 1
+    let again = false
+    loop {
+        let x = choose_encode(enc, choices, plan)?
+        x.qmin = qmin
+        x.passlog = passlog.clone()
+        let soft = x.uses_hardware() && (choices.format == .Mp4 || (choices.format == .Hevc && enc.hevc != ""))
+        let went = try encode_once(plan, mut x, limit != 0, temp, attempt, run_one)
+        match move went {
+            .Ok(true) => {}
+            .Ok(false) => return .None
+            .Err(e) => {
+                drop_work(temp, passlog)
+                // The software encoder takes over, and this try does not count.
+                if soft {
+                    choices.hardware = false
+                    note = "The hardware encoder failed. The export used software."
+                    continue
+                }
+                if !x.uses_hardware() { fail e.again() }
+                // A hardware encoder can be busy for a moment, so it gets a second run.
+                if !again {
+                    again = true
+                    continue
+                }
+                fail .Failed { program: "ffmpeg", message: "The hardware encoder failed. Try again, or use MP4 (H.264)." }
+            }
+        }
+        if limit == 0 { return .Some((plan, note)) }
+        let got = size_of_file(temp)?
+        if got <= limit { return .Some((plan, note)) }
+        drop_work(temp, passlog)
+        if attempt == 3 { fail .Invalid { message: too_large_text(limit) } }
+        attempt += 1
+        plan = retry_plan(plan, src, choices.format, limit, got)
+        qmin = floor_qp(attempt, limit, got)
+        // A software encoder holds a bitrate better.
+        if soft { choices.hardware = false }
+    }
+}
+
+/// Trim, speed, crop and mute with the size and the rate of the plan.
+priv fn ExportSpec.edit_for(s: ExportSpec, plan: Plan) -> Edit {
+    let src = s.source()
+    let edit = s.edit
+    if plan.w != src.w || plan.h != src.h {
+        edit.width = plan.w
+        edit.height = plan.h
+    }
+    if s.choices.format == .Gif || std.f64.abs(plan.fps - src.fps) > 0.5 { edit.fps = plan.fps }
+    edit
+}
+
+/// Runs one export of a file that ffmpeg can make alone. `on_progress` gets the progress from 0 to 1000 and the
+/// number of the try. If it gives false, the export stops and the result is `.None`. It never changes the input.
+pub fn export_video(s: ExportSpec, enc: Encoders, on_progress: (u32, u32) -> bool) -> Option<ExportDone> needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    export_with(s, s.source(), enc) { p => try direct_pass(s, p, on_progress) }?
+}
+
+priv fn direct_pass(s: ExportSpec, p: ExportPass, on_progress: (u32, u32) -> bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let edit = s.edit_for(p.plan)
+    let argv = export_argv(s.input, p.out, edit, s.has_audio, p.encode)?
+    run_export(argv, if p.out == "" { "-" } else { p.out }, output_ms(edit, s.duration_ms)) { n => on_progress(p.progress(n), p.attempt) }?
+}
+
+/// The frame around each export: a hidden work file, the tries for a limit, the fallback from the hardware encoder and
+/// the final name. `src` tells what the result has without the choices. `run_one` makes one run, and gives false to stop.
+pub fn export_with(s: ExportSpec, src: Source, enc: Encoders, run_one: |ExportPass| -> Result<bool, Error>) -> Option<ExportDone> needs { std.sys.Fs } fails { Error } {
+    if s.dest != "" && s.dest == s.input { fail .Invalid { message: "An export cannot replace the video that it reads." } }
+    let ext = s.choices.format.extension()
+    let folder = s.target_folder()
+    make_folder(folder)?
+    let temp = free_path(folder, ".${s.stem}.partial", ext)
+    let passlog = "$temp.pass"
+    defer drop_work(temp, passlog)
+    let got = encode_to_fit(src, s.choices, enc, temp, passlog, run_one)?
+    let .Some(made) = got else { return .None }
+    let (plan, note) = made
+    let size = size_of_file(temp)?
+    let path = if s.dest != "" { s.dest.clone() } else { free_path(folder, s.stem, ext) }
+    try {
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+    }
+    .Some(ExportDone { path, size, w: plan.w, h: plan.h, note: note.clone() })
+}
+
+/// The folder of the result.
+pub fn ExportSpec.target_folder(s: ExportSpec) -> str {
+    let folder = if s.dest != "" { std.path.parent(s.dest) ?? "." } else { s.folder.clone() }
+    if folder == "" { "." } else { folder }
+}

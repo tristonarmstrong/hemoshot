@@ -144,13 +144,13 @@ test "shortcut words and conflicts" {
     assert accel_words("<Control><Shift>4") == "Ctrl + Shift + 4"
     assert accel_words("<Primary><Alt>Page_Up") == "Ctrl + Alt + Page Up"
     assert accel_words("") == "Not set"
-    let fine: [str; 3] = ["<Control><Shift>4", "<Control><Shift>3", ""]
-    for i in 0..3u64 { assert conflict(fine, i) == "" }
-    let twice: [str; 3] = ["<Shift><Control>4", "<Control><Shift>4", ""]
+    let fine: [str; 5] = ["<Control><Shift>4", "<Control><Shift>3", "", "", ""]
+    for i in 0..5u64 { assert conflict(fine, i) == "" }
+    let twice: [str; 5] = ["<Shift><Control>4", "<Control><Shift>4", "", "", ""]
     assert conflict(twice, 0).contains("Capture the screen")
     assert conflict(twice, 1).contains("Select an area")
     assert conflict(twice, 2) == ""
-    let taken: [str; 3] = ["<Control><Alt>T", "", ""]
+    let taken: [str; 5] = ["<Control><Alt>T", "", "", "", ""]
     assert conflict(taken, 0).contains("terminal")
 }
 

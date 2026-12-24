@@ -1,0 +1,130 @@
+/// More controls for the side panel: colors, small pictures, switches, texts and fields.
+namespace reel
+
+const SIDE_W: f32 = 256.0
+/// The space between two tiles.
+const TILE_GAP: f32 = 6.0
+
+fn set(c: Change) -> CutMsg { CutMsg.Edit { change: c.clone(), first: true } }
+
+/// The width of a tile when `n` fill the panel.
+fn tile_w(n: u64) -> f32 { (SIDE_W - TILE_GAP * (n - 1).to_f32()) / n.to_f32() }
+
+/// A button with a picture or a color. A ring shows the present choice.
+@inline
+fn tile(mut v: ui.View<CutMsg>, key: str, name: str, w: f32, h: f32, on: bool, move msg: CutMsg, body: |mut ui.View<CutMsg>, f32, f32| -> ()) {
+    let clear = ui.Style { font: ui.Font.sized(0.0, 0), radius: 7.0, ..paint_box(0xffffff, 0.0) }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.button_box("hit", name, .Fill, .Fill, v.style(ui.Style { hover_bg: .Some(rgb(0xffffff, 0.18)), pressed_bg: .Some(rgb(0xffffff, 0.3)), ..clear }), move msg)
+        v.stack("face", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            panel(mut v, "in", Spot { x: 3.0, y: 3.0, w: w - 6.0, h: h - 6.0 }, ui.Style { clip_children: true, radius: 5.0, border_w: 1.0, border: .Some(rgb(0xffffff, 0.16)), ..paint_box(0x000000, 0.0) }) { mut v => body(mut v, w - 6.0, h - 6.0) }
+            if on { put(mut v, "ring", Spot { w, h }, ui.Style { radius: 7.0, border_w: 2.0, border: .Some(rgb(0xffffff, 0.95)), ..paint_box(0x000000, 0.0) }) }
+        }
+    }
+}
+
+/// The good colors, six in a row, and a field for all other ones. `now` has the ring.
+fn color_tiles(s: CutterState, now: film.Color, mut v: ui.View<CutMsg>) {
+    let present = color_word(now)
+    v.col("colors", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        for row in 0u64..2 {
+            v.row("row$row", ui.Box { w: .Fill, h: .Hug, gap: TILE_GAP }) { mut v =>
+                for i in row * 6..row * 6 + 6 {
+                    let c = SWATCHES[i]
+                    tile(mut v, "c$i", "Color ${hex_text(color_of(c))}", tile_w(6), 30.0, c == present, CutMsg.Color { c: color_of(c) }) { mut v, w, h => put(mut v, "color", Spot { w, h }, paint_box(c, 1.0)) }
+                }
+            }
+        }
+    }
+    v.row("hex", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        write(mut v, "sign", "#", words(FAINT, 13.0, ui.FACE_REGULAR))
+        type_box(s, mut v, "text", .Hex, hex_text(now), 96.0)
+        put_color(mut v, now)
+    }
+}
+
+priv fn put_color(mut v: ui.View<CutMsg>, c: film.Color) {
+    v.rect("now", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style: v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(rgb(0xffffff, 0.2)), ..paint_box(color_word(c), 1.0) }) })
+}
+
+/// A value that the user can type. A click opens the field, so that the keys of the window work until then.
+fn type_box(s: CutterState, mut v: ui.View<CutMsg>, key: str, field: Field, now: str, w: f32) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
+        let id = v.scope_id().child("field")
+        let look = ui.Style {
+            bg: .Some(rgb(GROUND, 1.0))
+            color: .Some(rgb(INK, 1.0))
+            border_w: 1.0
+            border: .Some(rgb(0xffffff, 0.16))
+            radius: 7.0
+            pad: ui.Insets.xy(10.0, 5.0)
+        }
+        if s.typed is .Some((f, text)) && f == field {
+            v.field("field", now, text, ui.FieldSpec { w: .Fill, h: .Fill, style: v.style(ui.Style { focus_for: id, ..look }) }) { move text => CutMsg.Typed { text } }
+            return
+        }
+        v.button_box("open", "Change $now", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), hover_bg: .Some(rgb(0x000000, 1.0)), pressed_bg: .Some(rgb(0x000000, 1.0)), ..look }), CutMsg.Type { field, id })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            write(mut v, "text", now, words(if field == .LookName { FAINT } else { INK }, 13.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// A name with a switch at the right. Without a value in `now`, the user cannot change it.
+fn toggle(mut v: ui.View<CutMsg>, name: str, now: Option<bool>, move msg: CutMsg) {
+    v.stack(name, ui.Box { w: .Fill, h: .Fixed(28.0) }) { mut v =>
+        let (on, off) = (now ?? false, now is .None)
+        let clear = ui.Style { font: ui.Font.sized(0.0, 0), radius: 6.0, ..paint_box(0xffffff, 0.0) }
+        if !off { v.button_box("hit", name, .Fill, .Fill, v.style(ui.Style { hover_bg: .Some(rgb(0xffffff, 0.03)), ..clear }), move msg) }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            write(mut v, "name", name, words(if off { DEAD } else { INK }, 13.0, ui.FACE_REGULAR))
+            v.space()
+            v.stack("switch", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), style: v.style(ui.Style { corners: .Capsule, opacity: if off { 0.4 } else { 1.0 }, ..paint_box(if on { ACCENT } else { 0x45454b }, 1.0) }) }) { mut v =>
+                put(mut v, "knob", Spot { x: if on { 17.0 } else { 3.0 }, y: 3.0, w: 14.0, h: 14.0 }, ui.Style { corners: .Circle, ..paint_box(0xf4f4f6, 1.0) })
+            }
+        }
+    }
+}
+
+/// A name, its value and its slider. The note is at the right.
+fn dial(mut v: ui.View<CutMsg>, name: str, note: str, at: f32, on: bool, send: (f32, bool) -> CutMsg) {
+    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            write(mut v, "name", name, words(if on { SOFT } else { DEAD }, 12.0, ui.FACE_MEDIUM))
+            v.space()
+            write(mut v, "note", note, words(if on { FAINT } else { DEAD }, 12.0, ui.FACE_REGULAR))
+        }
+        slider(mut v, "value", name, at, SIDE_W, on, send)
+    }
+}
+
+/// A sentence in lines that fit the panel.
+fn lines(mut v: ui.View<CutMsg>, key: str, text: str, color: u32) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        let all = broken(text, 42)
+        for i in 0..all.len() { write(mut v, "line$i", all[i], words(color, 12.0, ui.FACE_REGULAR)) }
+    }
+}
+
+/// Breaks a text at its spaces into lines of at most `most` letters.
+fn broken(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for w in text.split(" ") {
+        if line != "" && line.len() + 1 + w.len() > most {
+            out.push(line.clone())
+            line = ""
+        }
+        line = if line == "" { w.clone() } else { "$line $w" }
+    }
+    if line != "" { out.push(line) }
+    out
+}
+
+/// A soft button over the full width.
+fn wide_button(mut v: ui.View<CutMsg>, key: str, name: str, i: Option<Icon>, enabled: bool, move msg: CutMsg) {
+    word_button(mut v, key, name, i, Look { w: SIDE_W, h: 32.0, kind: .Soft, enabled }, move msg)
+}

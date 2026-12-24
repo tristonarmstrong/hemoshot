@@ -1,0 +1,180 @@
+/// The part of the picture that shows at each output time.
+///
+/// Each view is a rectangle in the picture. A move from one view to another is a straight line between the two
+/// rectangles, so each step is also in the picture. Moves use output time, so the speed of a piece does not change them.
+namespace film
+
+/// The visible part of the cropped picture. `size` is 1 for the full picture and 0.5 for level 2.
+@derive(Copy, Eq, Show) pub struct Sight { pub x: f64 = 0.0, pub y: f64 = 0.0, pub size: f64 = 1.0 }
+
+priv fn Sight.is_full(s: Sight) -> bool { s.size >= 1.0 }
+
+/// The normal length of a move.
+priv const MOVE_US: f64 = 700_000.0
+/// Zooms with a smaller distance touch, and the camera goes directly from one to the other.
+priv const JOIN_US: u64 = 50_000
+/// The distance between two points of a follow path.
+priv const FOLLOW_US: u64 = 16_000
+priv const MOST_FOLLOW: u64 = 1_000_000
+
+/// One zoom in the output. A cut in a zoom does not start a new shot.
+struct Shot {
+    zoom: Zoom
+    from: u64
+    to: u64
+    /// The shot starts at the end of the shot before it.
+    joined: bool = false
+    /// The next shot starts at the end of this one.
+    joins: bool = false
+    in_us: f64 = 0.0
+    out_us: f64 = 0.0
+    /// The top left corner of the view, or only one corner if the zoom does not follow.
+    corners: Vec<Spot> = []
+    step: u64 = FOLLOW_US
+}
+
+struct Camera { shots: Vec<Shot> = [] }
+
+/// `spot` gives the position of the pointer in the source at an output time.
+fn Camera.of(p: Project, t: Timeline, spot: u64 -> Option<Spot>) -> Camera {
+    let cam = Camera { shots: shots(p, t) }
+    let n = cam.shots.len()
+    for i in 1..n {
+        if cam.shots[i].from - cam.shots[i - 1].to > JOIN_US { continue }
+        cam.shots[i - 1].to = cam.shots[i].from
+        cam.shots[i - 1].joins = true
+        cam.shots[i].joined = true
+    }
+    let crop = p.shown()
+    for s in mut cam.shots {
+        s.time_moves()
+        s.step = std.num.max(FOLLOW_US, (s.to - s.from) / MOST_FOLLOW)
+        s.corners = corners(s, crop, p.source, spot)
+    }
+    cam
+}
+
+/// The zooms in the order of the output.
+priv fn shots(p: Project, t: Timeline) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for s in t.slots {
+        for z in p.zooms {
+            let a = std.num.max(z.start * 1000, s.source_from_us)
+            let b = std.num.min(z.end * 1000, s.source_end_us)
+            if a >= b { continue }
+            let from = if a == s.source_from_us { s.from_us } else { s.out_at(a) }
+            let to = if b == s.source_end_us { s.end_us } else { s.out_at(b) }
+            if to <= from { continue }
+            let last = out.len().saturating_sub(1)
+            if !out.is_empty() && out[last].zoom.id == z.id && from <= out[last].to + 1 {
+                out[last].to = to
+                continue
+            }
+            out.push(Shot { zoom: z, from, to })
+        }
+    }
+    out
+}
+
+/// The moves of a short zoom are shorter, so they do not overlap.
+priv fn Shot.time_moves(mut s: Shot) {
+    if !s.zoom.style.smooth { return }
+    let length = (s.to - s.from).to_f64()
+    let normal = MOVE_US / s.zoom.style.speed.to_f64()
+    s.in_us = std.f64.min(normal, if s.joins { length } else { length / 2.0 })
+    s.out_us = if s.joins { 0.0 } else { std.f64.min(normal, length / 2.0) }
+}
+
+priv fn Zoom.size(z: Zoom) -> f64 { 1.0 / z.style.level.to_f64() }
+
+/// The corner of a view of `size` with `middle` in its middle, but always in the picture.
+priv fn corner_of(middle: Spot, size: f64) -> Spot {
+    Spot { x: std.f64.clamp(middle.x - size / 2.0, 0.0, 1.0 - size), y: std.f64.clamp(middle.y - size / 2.0, 0.0, 1.0 - size) }
+}
+
+/// A point of the source, from 0 to 1 of the visible picture.
+priv fn in_crop(at: Spot, c: Crop) -> Spot {
+    Spot {
+        x: std.f64.clamp((at.x - c.x.to_f64()) / c.w.to_f64(), 0.0, 1.0),
+        y: std.f64.clamp((at.y - c.y.to_f64()) / c.h.to_f64(), 0.0, 1.0),
+    }
+}
+
+/// The path of the view. The view rests while the pointer is near its middle, and then it follows softly.
+priv fn corners(s: Shot, crop: Crop, source: Source, spot: u64 -> Option<Spot>) -> Vec<Spot> {
+    let size = s.zoom.size()
+    let fixed = in_crop(Spot { x: s.zoom.x.to_f64() * source.w.to_f64(), y: s.zoom.y.to_f64() * source.h.to_f64() }, crop)
+    // The view is already at the pointer when the first move ends.
+    let ready = s.from + std.num.min(s.in_us.to_u64(), s.to - s.from)
+    let first = spot(ready)
+    let .Some(start) = first else { return [corner_of(fixed, size)] }
+    if s.zoom.aim == .Fixed { return [corner_of(fixed, size)] }
+    let middle = in_crop(start, crop)
+    let slack = size * 0.25
+    let out: Vec<Spot> = []
+    let us = s.from
+    loop {
+        if us > ready {
+            if spot(std.num.min(us, s.to - 1)) is .Some(raw) {
+                let at = in_crop(raw, crop)
+                middle = Spot { x: std.f64.clamp(middle.x, at.x - slack, at.x + slack), y: std.f64.clamp(middle.y, at.y - slack, at.y + slack) }
+            }
+        }
+        out.push(corner_of(middle, size))
+        if us >= s.to { break }
+        us += s.step
+    }
+    let width = 100_000.0 + 400_000.0 * s.zoom.style.smoothness.to_f64() / s.zoom.style.speed.to_f64()
+    smooth(mut out, (width / s.step.to_f64()).round().to_u64())
+    out
+}
+
+/// The view of the shot without its moves. After the end, it stays.
+priv fn Shot.rest(s: Shot, us: u64) -> Sight {
+    let size = s.zoom.size()
+    let since = us - std.num.min(s.from, us)
+    let i = since / s.step
+    let last = s.corners.len() - 1
+    let c = if i >= last { s.corners[last] } else { s.corners[i].toward(s.corners[i + 1], (since % s.step).to_f64() / s.step.to_f64()) }
+    Sight { x: std.f64.clamp(c.x, 0.0, 1.0 - size), y: std.f64.clamp(c.y, 0.0, 1.0 - size), size }
+}
+
+/// A step on the line between two views. The level changes with an equal factor in equal times.
+priv fn Sight.toward(a: Sight, b: Sight, k: f64) -> Sight {
+    if k <= 0.0 { return a }
+    if k >= 1.0 { return b }
+    let share = k
+    if (a.size - b.size).abs() > 0.0001 {
+        share = (a.size - a.size * std.f64.pow(b.size / a.size, k)) / (a.size - b.size)
+    }
+    let size = a.size + (b.size - a.size) * share
+    Sight {
+        x: std.f64.clamp(a.x + (b.x - a.x) * share, 0.0, std.f64.max(1.0 - size, 0.0)),
+        y: std.f64.clamp(a.y + (b.y - a.y) * share, 0.0, std.f64.max(1.0 - size, 0.0)),
+        size,
+    }
+}
+
+fn Camera.at(c: Camera, us: u64) -> Sight {
+    let full = Sight {}
+    let i: u64 = 0
+    while i < c.shots.len() && us >= c.shots[i].to { i += 1 }
+    if i == c.shots.len() || us < c.shots[i].from { return full }
+    let s: view Shot = c.shots[i]
+    let soft = s.zoom.style.smoothness.to_f64()
+    let sight = s.rest(us)
+    let since = (us - s.from).to_f64()
+    if since < s.in_us {
+        let before = if s.joined { c.shots[i - 1].rest(us) } else { full }
+        sight = before.toward(sight, ease(since / s.in_us, soft))
+    }
+    let left = (s.to - us).to_f64()
+    if left < s.out_us { sight = full.toward(sight, ease(left / s.out_us, soft)) }
+    sight
+}
+
+/// The motion blur of the zoom at a time.
+fn Camera.blur_at(c: Camera, us: u64) -> f64 {
+    for s in c.shots { if us >= s.from && us < s.to { return s.zoom.style.motion_blur.to_f64() } }
+    0.0
+}

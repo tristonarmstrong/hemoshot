@@ -1,0 +1,49 @@
+/// The sound of the output as data. The export builds its `ffmpeg` command from it.
+namespace film
+
+pub fn Voice.label(v: Voice) -> str {
+    match v {
+        .Off => "Off"
+        .Standard => "Standard"
+        .Loud => "Loud"
+        .NoiseReduction => "Noise reduction"
+        .Podcast => "Podcast"
+        .Warm => "Warm"
+    }
+}
+
+/// The sound of one piece. The output is silent between the parts, and in a muted part.
+@derive(Copy, Eq, Show) pub struct SoundPart {
+    pub id: u64
+    /// The part of the source.
+    pub start_us: u64
+    pub end_us: u64
+    pub speed: f64
+    pub out_us: u64
+    pub length_us: u64
+    pub mute: bool
+}
+
+/// The pieces with sound, in the order of the output. Hidden pieces are not in the list.
+pub fn Project.sound_parts(p: Project) -> Vec<SoundPart> {
+    let t = p.timeline()
+    [SoundPart {
+        id: s.id,
+        start_us: s.source_from_us,
+        end_us: s.source_end_us,
+        speed: s.speed,
+        out_us: s.play_us,
+        length_us: s.hold_us - s.play_us,
+        mute: p.pieces[s.index].mute,
+    } for s in t.slots]
+}
+
+/// The output times of the click sounds. Empty if the click sound is off.
+pub fn Project.click_sounds(p: Project, track: PointerTrack) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if p.sound.click == .Off { return out }
+    let t = p.timeline()
+    for c in track.clicks { for us in t.outs_of(c.at * 1000) { out.push(us) } }
+    out.sort()
+    out
+}

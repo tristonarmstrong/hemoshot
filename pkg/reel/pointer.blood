@@ -1,0 +1,431 @@
+/// The pointer data of a recording. Our GNOME Shell extension collects it, and the recorder makes it fit the video.
+///
+/// The extension gives monotonic times and places in the units of the compositor. The data file has milliseconds and
+/// pixels of the finished video. Each segment of a recording has its own clock, which `PointerTap` measures.
+/// If the data is not certain, the recording has no data file. Wrong data is worse than no data.
+namespace reel
+
+/// Where the pointer is.
+@derive(Copy, Eq, Show, std.Json) pub enum PointerMode {
+    /// In the picture. The data is only for zooms and click effects.
+    Video
+    /// Only in the data. The editor draws it.
+    Editable
+}
+
+pub struct PointerPlan {
+    pub mode: PointerMode = .Video
+    /// The folder for the data. Empty means no data, and then the pointer is always in the picture.
+    pub folder: str = ""
+}
+
+/// The plan for the data folder of this user.
+pub fn pointer_plan(mode: PointerMode) -> PointerPlan needs { std.sys.Env } { PointerPlan { mode, folder: desk.pointer_dir() } }
+
+/// A data file: a header, and then the fields of `film.PointerTrack`.
+@derive(Eq, std.Json) pub struct PointerFile {
+    pub version: u32 = 1
+    pub mode: PointerMode = .Video
+    /// The path of the video when it was new.
+    pub video: str = ""
+    pub samples: Vec<film.Sample> = []
+    pub clicks: Vec<film.Click> = []
+    pub shapes: Vec<film.CursorShape> = []
+}
+
+/// The pointer data of a video. `.None` when it has none, or when the file is damaged.
+pub fn load_pointer_file(folder: str, video: str) -> Option<(PointerMode, film.PointerTrack)> needs { std.sys.Fs } {
+    let text = (desk.load_pointer(folder, video) catch { desk.Error.Missing { .. } | desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => .None }) ?? return .None
+    let file = std.json.decode<PointerFile>(text) catch { std.json.Bad { .. } => return .None }
+    if file.version != 1 { return .None }
+    let PointerFile { mode, samples, clicks, shapes, .. } = move file
+    let track = film.PointerTrack { samples: move samples, clicks: move clicks, shapes: move shapes }
+    track.clean()
+    .Some((mode, track))
+}
+
+// What the extension says.
+
+@derive(std.Json) priv struct PointerTarget { kind: str, x: f64 = 0.0, y: f64 = 0.0, w: f64, h: f64 }
+
+@derive(Copy, std.Json) priv struct Accepted { track: bool = false, w: f64 = 0.0, h: f64 = 0.0 }
+
+@derive(std.Json) struct ShapeData { id: u32 = 0, hot_x: f64 = 0.0, hot_y: f64 = 0.0, scale: f64 = 1.0, png: str = "" }
+
+@derive(std.Json) struct Batch {
+    at: Vec<u64> = []
+    x: Vec<f64> = []
+    y: Vec<f64> = []
+    on: Vec<bool> = []
+    shape: Vec<u32> = []
+    click_at: Vec<u64> = []
+    click_x: Vec<f64> = []
+    click_y: Vec<f64> = []
+    button: Vec<u8> = []
+    shapes: Vec<ShapeData> = []
+    /// Pairs: a new id, and the id of the equal shape that we have.
+    same: Vec<u32> = []
+    more: bool = false
+}
+
+// What the recorder keeps.
+
+/// A place at a monotonic time in microseconds.
+@derive(Copy) struct RawSample { us: u64, x: f64, y: f64, on: bool = true, shape: u32 = 0 }
+@derive(Copy) struct RawClick { us: u64, x: f64, y: f64, button: u8 = 1 }
+
+/// The data of one segment.
+struct PointerPart {
+    path: str = ""
+    /// The monotonic time, in microseconds, of the time 0 of the segment.
+    zero: Option<u64> = .None
+    samples: Vec<RawSample> = []
+    clicks: Vec<RawClick> = []
+}
+
+struct PointerTap {
+    plan: PointerPlan
+    /// The extension answers.
+    live: bool = false
+    /// The desktop does not draw the pointer in the picture.
+    hidden: bool = false
+    /// The extension knows which part of the desktop the video shows.
+    tracks: bool = false
+    /// The size of that part in the units of the compositor.
+    w: f64 = 0.0
+    /// Pixels of the video for each unit. 0 means that the size of the video gives it.
+    scale: f64 = 0.0
+    parts: Vec<PointerPart> = []
+    shapes: Vec<ShapeData> = []
+    same: Vec<u32> = []
+    turn: u64 = 0
+    /// The width of the area or the window in pixels of the stream, as the video shows it. 0 without an area.
+    cut_w: u32 = 0
+}
+
+/// Looks for the extension. Without a data folder it does nothing.
+fn PointerTap.open(mut c: bus.Conn, plan: PointerPlan) -> PointerTap needs { bus.Wire } {
+    let live = plan.folder != "" && c.shell_version().is_some()
+    PointerTap { plan: PointerPlan { mode: plan.mode, folder: plan.folder.clone() }, live, hidden: live && plan.mode == .Editable }
+}
+
+/// A failure ends the use of the extension. The recording continues.
+priv fn PointerTap.ask(mut t: PointerTap, mut cast: bus.Cast, member: str, move args: Vec<bus.Value>) -> Option<str> needs { bus.Wire } {
+    if !t.live { return .None }
+    let got = try cast.ask_shell(member, move args)
+    match move got {
+        .Ok(text) => .Some(text)
+        .Err(_) => {
+            t.live = false
+            .None
+        }
+    }
+}
+
+/// Tells the extension what the recording does, for the menu in the top bar.
+fn PointerTap.state(mut t: PointerTap, mut cast: bus.Cast, word: str, done_ms: u64) needs { bus.Wire } {
+    let _ = t.ask(mut cast, "State", [.Str(word.clone()), .U64(done_ms)])
+}
+
+/// The part of the desktop that the video shows. `.None` when the portal does not tell enough. `size` is the real picture:
+/// the portal does not always tell the size of a window.
+fn pointer_target(s: bus.Stream, area: Option<desk.Area>, window: bool, size: (u32, u32)) -> Option<(PointerTarget, f64)> {
+    let (w, h) = s.size ?? (0, 0)
+    if window {
+        // Without an area, the window fills the frame.
+        let (aw, ah) = if area is .Some(a) { (a.w.to_f64(), a.h.to_f64()) } else { (size.0.to_f64(), size.1.to_f64()) }
+        if aw <= 0.0 || ah <= 0.0 { return .None }
+        return .Some((PointerTarget { kind: "window", w: aw, h: ah }, 0.0))
+    }
+    let at = s.position ?? return .None
+    if w <= 0 || h <= 0 { return .None }
+    let whole = PointerTarget { kind: "place", x: at.0.to_f64(), y: at.1.to_f64(), w: w.to_f64(), h: h.to_f64() }
+    let .Some(a) = area else { return .Some((whole, 0.0)) }
+    let k = a.source_w.to_f64() / whole.w
+    .Some((PointerTarget { kind: "place", x: whole.x + a.x.to_f64() / k, y: whole.y + a.y.to_f64() / k, w: a.w.to_f64() / k, h: a.h.to_f64() / k }, k))
+}
+
+/// Tells the extension what the video shows.
+fn PointerTap.begin(mut t: PointerTap, mut cast: bus.Cast, area: Option<desk.Area>, window: bool, size: (u32, u32)) needs { bus.Wire } {
+    if !t.live { return }
+    // The extension also shows the recording in the top bar, so it gets a call without a target too.
+    let (target, scale) = pointer_target(cast.stream, area, window, size) ?? (PointerTarget { kind: "none", w: 0.0, h: 0.0 }, 0.0)
+    let .Some(text) = t.ask(mut cast, "Begin", [.Str(std.json.encode(target))]) else { return }
+    let got = std.json.decode<Accepted>(text) catch { std.json.Bad { .. } => Accepted {} }
+    t.tracks = got.track && got.w > 0.0
+    t.w = got.w
+    t.scale = if window && area is .Some(a) && got.w > 0.0 { a.w.to_f64() / got.w } else { scale }
+    if area is .Some(a) { t.cut_w = a.w / 2 * 2 }
+    t.state(mut cast, "waiting", 0)
+}
+
+priv fn PointerTap.clock_file(t: PointerTap) -> str { std.path.join(t.plan.folder, "clock.log") }
+
+/// Call this before a segment starts. It gives the command that also writes the clock of the segment.
+fn PointerTap.start_part(mut t: PointerTap, mut cast: bus.Cast, path: str, move argv: Vec<str>, done_ms: u64) -> Vec<str> needs { bus.Wire, std.sys.Fs } {
+    t.state(mut cast, "recording", done_ms)
+    if !t.tracks { return argv }
+    t.parts.push(PointerPart { path: path.clone() })
+    let made = try desk.make_folder(t.plan.folder)
+    if made.is_err() { return argv }
+    let _ = remove_quiet(t.clock_file())
+    with_clock(argv, t.clock_file())
+}
+
+/// The command of a segment with a log that tells when the time 0 is. The log is exact, because the pipeline uses the
+/// clock of the system (see `desk.record_argv`).
+fn with_clock(argv: Vec<str>, log: str) -> Vec<str> {
+    let out: Vec<str> = ["env", "GST_DEBUG=pipeline:5", "GST_DEBUG_NO_COLOR=1", "GST_DEBUG_FILE=$log"]
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// Call this about ten times each second during a segment.
+fn PointerTap.tick(mut t: PointerTap, mut cast: bus.Cast) needs { bus.Wire, std.sys.Fs } {
+    if !t.tracks || t.parts.len() == 0 { return }
+    t.read_clock()
+    if !t.live { return }
+    t.turn += 1
+    if t.turn % 10 == 0 { t.take(mut cast) }
+}
+
+/// Call this when a segment ends.
+fn PointerTap.end_part(mut t: PointerTap, mut cast: bus.Cast) needs { bus.Wire, std.sys.Fs } {
+    if !t.tracks || t.parts.len() == 0 { return }
+    t.read_clock()
+    let _ = remove_quiet(t.clock_file())
+    if t.live { t.take(mut cast) }
+}
+
+/// Restart: the segments go away. The extension does not send its shapes again, so they stay.
+fn PointerTap.drop_parts(mut t: PointerTap) { t.parts.clear() }
+
+/// Gets the data that the extension has.
+priv fn PointerTap.take(mut t: PointerTap, mut cast: bus.Cast) needs { bus.Wire } {
+    loop {
+        let .Some(text) = t.ask(mut cast, "Take", []) else { break }
+        let b = std.json.decode<Batch>(text) catch {
+            std.json.Bad { .. } => {
+                t.live = false
+                break
+            }
+        }
+        let more = b.more
+        t.keep(move b)
+        if !more { return }
+    }
+    // The extension stopped. The pointer must not stay at its last place.
+    let last = t.parts.len() - 1
+    t.parts[last].samples.push(RawSample { us: std.sys.Clock.now() / 1000, x: 0.0, y: 0.0, on: false })
+}
+
+fn PointerTap.keep(mut t: PointerTap, move b: Batch) {
+    let last = t.parts.len() - 1
+    let n = std.num.min(std.num.min(std.num.min(b.at.len(), b.x.len()), std.num.min(b.y.len(), b.on.len())), b.shape.len())
+    for i in 0..n { t.parts[last].samples.push(RawSample { us: b.at[i], x: b.x[i], y: b.y[i], on: b.on[i], shape: b.shape[i] }) }
+    let m = std.num.min(std.num.min(b.click_at.len(), b.click_x.len()), std.num.min(b.click_y.len(), b.button.len()))
+    for i in 0..m { t.parts[last].clicks.push(RawClick { us: b.click_at[i], x: b.click_x[i], y: b.click_y[i], button: b.button[i] }) }
+    t.same.append_copy(b.same)
+    for s in b.shapes { t.shapes.push(ShapeData { id: s.id, hot_x: s.hot_x, hot_y: s.hot_y, scale: s.scale, png: s.png.clone() }) }
+}
+
+// The clock of a segment.
+
+/// What the log of GStreamer tells, in nanoseconds: how long before the last line the pipeline had the time 0.
+///
+/// Each line starts with the time since the start of the process. One line has the clock of the pipeline ("now") and
+/// its time 0 ("base_time"). Only the difference is useful.
+fn clock_age(text: str) -> Option<u64> {
+    let zero: Option<u64> = .None
+    let last: u64 = 0
+    for line in text.lines() {
+        let at = stamp_ns(line) ?? continue
+        last = at
+        if zero.is_some() || !line.contains("now=") { continue }
+        let now = stamp_after(line, "now=") ?? continue
+        let base = stamp_after(line, "base_time ") ?? continue
+        // `at` minus the running time. The process is older than the time 0.
+        if now < base || at < now - base { return .None }
+        zero = .Some(at - (now - base))
+    }
+    .Some(last - (zero ?? return .None))
+}
+
+priv fn stamp_after(line: str, key: str) -> Option<u64> {
+    let at = line.find(key) ?? return .None
+    stamp_ns(line[at + key.len()..])
+}
+
+/// `6:24:21.635125482` at the start of a text, in nanoseconds.
+priv fn stamp_ns(text: str) -> Option<u64> {
+    let end: u64 = 0
+    while end < text.len() && ((text.byte(end) >= '0' && text.byte(end) <= '9') || text.byte(end) == ':' || text.byte(end) == '.') { end += 1 }
+    let stamp: str = text[0..end].clone()
+    let parts = stamp.replace(".", ":").split(":")
+    if parts.len() != 4 || parts[3].len() != 9 || parts[0].len() > 6 || parts[1].len() != 2 || parts[2].len() != 2 { return .None }
+    let n: Vec<u64> = []
+    for p in parts { n.push(std.num.parse_u64(p) ?? return .None) }
+    .Some(((n[0] * 60 + n[1]) * 60 + n[2]) * 1_000_000_000 + n[3])
+}
+
+priv fn PointerTap.read_clock(mut t: PointerTap) needs { std.sys.Fs, std.sys.Clock } {
+    let last = t.parts.len() - 1
+    if t.parts[last].zero.is_none() { t.parts[last].zero = zero_time(t.clock_file()) }
+}
+
+/// The log file has the wall time of its last line. So the time 0 becomes a monotonic time, in microseconds.
+/// `.None` if the log does not have the line yet.
+priv fn zero_time(path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let before = std.sys.Fs.stat(path)?.modified.ns
+        let age = clock_age(std.sys.Fs.read_text(path)?) ?? return .None
+        // A line that came during the read makes the time wrong. The next call tries again.
+        if std.sys.Fs.stat(path)?.modified.ns != before { return .None }
+        let since = std.sys.Clock.wall().ns - before
+        if since < 0 { return .None }
+        let now = std.sys.Clock.now()
+        if now < since.to_u64() + age { return .None }
+        .Some((now - since.to_u64() - age) / 1000)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+// From the segments to the video.
+
+/// The time of the first frame or sound of a segment, and its length, in microseconds.
+@derive(Copy) struct PartSpan { start: f64 = 0.0, length: f64 }
+
+priv fn span_of(path: str) -> Option<PartSpan> needs { std.sys.Process } {
+    let got = desk.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time,duration", "-of", "csv=p=0", "-i", "file:$path"], 60) catch { desk.Error.Missing { .. } | desk.Error.Failed { .. } | desk.Error.File { .. } | desk.Error.Invalid { .. } => return .None }
+    let words = (std.bytes.to_str(got.out.view_of()) ?? "").trim().split(",")
+    if words.len() != 2 { return .None }
+    let start = std.num.parse_f64(words[0]) ?? return .None
+    let length = std.num.parse_f64(words[1]) ?? return .None
+    if length <= 0.0 { return .None }
+    .Some(PartSpan { start: start * 1e6, length: length * 1e6 })
+}
+
+/// Puts the data on the time of the joined video. Places keep the units of the compositor.
+/// `.None` when a segment has no clock.
+fn join_parts(parts: Vec<PointerPart>, spans: Vec<PartSpan>) -> Option<film.PointerTrack> {
+    let out = film.PointerTrack {}
+    let offset: f64 = 0.0
+    for i in 0..parts.len() {
+        let p: view PointerPart = parts[i]
+        let zero = (p.zero ?? return .None).to_f64() + spans[i].start
+        let length = spans[i].length
+        // The last sample before the start tells where the pointer is at the start.
+        let first: Option<RawSample> = .None
+        let count = out.samples.len()
+        for s in p.samples {
+            let t = s.us.to_f64() - zero
+            if t >= length { break }
+            if t <= 0.0 {
+                first = .Some(s)
+                continue
+            }
+            if first is .Some(f) {
+                out.samples.push(film_sample(offset, f))
+                first = .None
+            }
+            out.samples.push(film_sample(offset + t, s))
+        }
+        if first is .Some(f) { out.samples.push(film_sample(offset, f)) }
+        // The pointer stays until the end of the segment. Then it jumps.
+        if i + 1 < parts.len() && out.samples.len() > count {
+            let hold = out.samples[out.samples.len() - 1]
+            let end = ms_of(offset + length - 1000.0)
+            if end > hold.at { out.samples.push(film.Sample { at: end, ..hold }) }
+        }
+        for c in p.clicks {
+            let t = c.us.to_f64() - zero
+            if t >= 0.0 && t < length { out.clicks.push(film.Click { at: ms_of(offset + t), x: c.x.to_f32(), y: c.y.to_f32(), button: c.button }) }
+        }
+        offset += length
+    }
+    .Some(out)
+}
+
+priv fn ms_of(us: f64) -> u64 { std.f64.max(us / 1000.0, 0.0).round().to_u64() }
+
+priv fn film_sample(us: f64, s: RawSample) -> film.Sample {
+    film.Sample { at: ms_of(us), x: s.x.to_f32(), y: s.y.to_f32(), visible: s.on, shape: s.shape }
+}
+
+/// The picture of a shape, so that one of its pixels is one pixel of the video.
+fn shape_picture(s: ShapeData, scale: f64) -> Option<film.CursorShape> {
+    let png = std.enc.base64_decode_vec(std.bytes.of_str(s.png).view_of(), .Standard) catch { std.Malformed { .. } => return .None }
+    let img = image.decode(png.view_of(), image.Caps.default()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let k = s.scale * scale
+    let w = std.f64.clamp((img.w.to_f64() * k).round(), 1.0, 512.0).to_u32()
+    let h = std.f64.clamp((img.h.to_f64() * k).round(), 1.0, 512.0).to_u32()
+    let kx = w.to_f64() / img.w.to_f64()
+    let ky = h.to_f64() / img.h.to_f64()
+    if w != img.w || h != img.h { img = image.resize(img, w, h) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None } }
+    let image.Image { pixels, .. } = move img
+    .Some(film.CursorShape { id: s.id, w, h, hot_x: (s.hot_x * kx).to_f32(), hot_y: (s.hot_y * ky).to_f32(), pixels: move pixels })
+}
+
+/// The data on its way to the file, after the recording and before the video is complete.
+struct PointerDraft { track: Option<film.PointerTrack> = .None, length_ms: u64 = 0 }
+
+/// Call this before `Files.finish`, because it reads the segments. It also ends the work of the extension.
+fn PointerTap.collect(mut t: PointerTap, mut cast: bus.Cast, done_ms: u64) -> PointerDraft needs { bus.Wire, std.sys.Process } {
+    t.state(mut cast, "saving", done_ms)
+    let _ = t.ask(mut cast, "End", [])
+    if !t.tracks || t.parts.len() == 0 { return PointerDraft {} }
+    let spans: Vec<PartSpan> = []
+    let sum: f64 = 0.0
+    for p in t.parts {
+        let span = span_of(p.path) ?? return PointerDraft {}
+        spans.push(span)
+        sum += span.length
+    }
+    PointerDraft { track: join_parts(t.parts, spans), length_ms: ms_of(sum) }
+}
+
+/// Writes the data file for the finished video. Without the data, an editable recording gets a warning.
+fn PointerTap.save(mut t: PointerTap, move d: PointerDraft, mut f: Finished) needs { std.sys.Fs, std.sys.Process } {
+    let ended = !t.live
+    let saved = try t.write(move d, f.path)
+    if !t.hidden || (saved is .Ok(true) && !ended) { return }
+    if f.warning != "" { f.warning.push(" ") }
+    f.warning.push(if saved is .Ok(true) { "The pointer is missing at the end, because the GNOME extension stopped." } else { "The video has no pointer, because its data is not complete." })
+}
+
+/// False when the data does not fit the video.
+priv fn PointerTap.write(mut t: PointerTap, move d: PointerDraft, video: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    let PointerDraft { track, length_ms } = move d
+    let .Some(track) = move track else { return false }
+    let info = desk.probe_video(video)?
+    // A segment that is not in the video moves all later times.
+    let allowed = 100 + 40 * t.parts.len()
+    if info.duration_ms + allowed < length_ms || info.duration_ms > length_ms + allowed { return false }
+    let k = info.width.to_f64() / t.w
+    // The user can choose a smaller video. An area without that choice has exactly its own scale.
+    if t.scale > 0.0 && t.cut_w > 0 { k = t.scale * info.width.to_f64() / t.cut_w.to_f64() }
+    t.finish_track(mut track, k)
+    let film.PointerTrack { samples, clicks, shapes } = move track
+    let file = PointerFile { mode: t.plan.mode, video: video.clone(), samples: move samples, clicks: move clicks, shapes: move shapes }
+    desk.save_pointer(t.plan.folder, video, std.json.encode(file))?
+    true
+}
+
+/// Changes the places to pixels, and adds the shapes that the samples use.
+fn PointerTap.finish_track(t: PointerTap, mut track: film.PointerTrack, k: f64) {
+    let other = Map.new<u32, u32>()
+    for i in 0..t.same.len() / 2 { other.insert(t.same[i * 2], t.same[i * 2 + 1]) }
+    let used = Set.new<u32>()
+    for s in mut track.samples {
+        s.x = (s.x.to_f64() * k).to_f32()
+        s.y = (s.y.to_f64() * k).to_f32()
+        s.shape = other.lookup(s.shape) ?? s.shape
+        if s.visible { let _ = used.insert(s.shape) }
+    }
+    for c in mut track.clicks {
+        c.x = (c.x.to_f64() * k).to_f32()
+        c.y = (c.y.to_f64() * k).to_f32()
+    }
+    for s in t.shapes {
+        if used.contains(s.id) && shape_picture(s, k) is .Some(p) { track.shapes.push(p.clone()) }
+    }
+}

@@ -11,6 +11,7 @@
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/xdg-output-unstable-v1-client-protocol.h"
+#include "third_party/cursor-shape-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -32,6 +33,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+// Only the types: the library is loaded with dlopen, so it is not a build or link dependency.
+#if __has_include(<wayland-cursor.h>)
+#  define UI_LINUX_HAS_WL_CURSOR 1
+#  include <dlfcn.h>
+#  include <wayland-cursor.h>
+#else
+#  define UI_LINUX_HAS_WL_CURSOR 0
+#endif
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
 #if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
@@ -131,6 +140,20 @@ typedef struct LinuxShell {
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
+    // The pointer shape. Lock mu to use these fields: set_cursor and the pointer events both write them.
+    uint32_t              cursor_kind;      // UI_CURSOR_*
+    uint32_t              ptr_serial;       // of the last enter
+    bool                  ptr_in;
+    struct wp_cursor_shape_manager_v1 *shape_mgr;
+    struct wp_cursor_shape_device_v1  *shape_dev;
+    // The fallback with no cursor-shape: a theme from libwayland-cursor and our own cursor surface.
+    struct wl_shm        *wl_shm;
+    struct wl_surface    *cursor_surf;
+#if UI_LINUX_HAS_WL_CURSOR
+    void                   *cursor_lib;
+    struct wl_cursor_theme *cursor_theme;
+    int                     cursor_theme_scale;
+#endif
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];
@@ -287,6 +310,7 @@ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out, uint64_t cap);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);

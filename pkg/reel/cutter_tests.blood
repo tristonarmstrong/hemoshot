@@ -1,0 +1,269 @@
+/// The state of the video editor, without a window.
+namespace reel
+
+priv const LANE_MID: f32 = LANE_Y + 30.0
+
+priv fn cutter() -> CutterState {
+    let s = CutterState { first: ui.app.Size { w: 1120.0, h: 736.0 } }
+    s.open(Clip { path: "/a/b.mp4", duration_ms: 10_000, w: 1920, h: 1080, sound: true })
+    s
+}
+
+priv fn tool(mut s: CutterState, t: Tool) { s.update(.Tool { tool: t }) }
+
+/// The x of an output frame.
+priv fn x_at(s: CutterState, frame: u64) -> f32 { s.lane().x_of(film.sample_us(frame, 30.0)) }
+
+/// Moves the pointer from one point of the lane to another one, in steps.
+priv fn pull(mut s: CutterState, from: f32, to: f32) {
+    s.update(.LineDown { x: from, y: LANE_MID })
+    for i in 1u32..5 { s.update(.LineMove { x: from + (to - from) * i.to_f32() / 4.0 }) }
+    s.update(.Up)
+}
+
+/// Three pieces: 0-100, 100-200, 200-300.
+priv fn three() -> CutterState {
+    let s = cutter()
+    s.seek(100)
+    tool(mut s, .Split)
+    s.seek(200)
+    tool(mut s, .Split)
+    s.update(.Escape)
+    s
+}
+
+test "the video editor plays, trims and scrubs" {
+    let s = cutter()
+    s.update(.Play)
+    assert s.playing && s.work == [Do.Play]
+    // A click on the track moves there and goes on.
+    s.update(.LineDown { x: s.track_w() / 2.0 + 1.0, y: LANE_MID })
+    assert !s.playing && s.at == 150
+    s.update(.Up)
+    assert s.playing && s.work == [Do.Play, Do.Pause, Do.Play]
+    tool(mut s, .StartHere)
+    assert !s.playing && pieces_text(s) == "150-300" && s.at == 0 && s.frames() == 150
+    s.update(.Step { by: -900 })
+    assert s.at == 0
+    s.update(.ToEnd)
+    assert s.at == 149
+    s.update(.Play)
+    assert s.at == 0
+}
+
+test "the start handle keeps the end at its place, and brings back what it removed" {
+    let s = cutter()
+    let end = s.lane().x_of(s.line.length_us)
+    s.update(.LineDown { x: -4.0, y: LANE_MID })
+    s.update(.LineMove { x: -4.0 + s.track_w() * 0.1 })
+    assert pieces_text(s) == "30-300" && (s.lane().x_of(s.line.length_us) - end).abs() < 0.6 && s.at == 0
+    s.update(.LineMove { x: -4.0 + s.track_w() * 0.2 })
+    s.update(.Up)
+    // The timeline still shows the full recording, with the removed part before the piece.
+    assert pieces_text(s) == "60-300" && (s.lane().x_of(0) - s.track_w() * 0.2).abs() < 0.6
+    pull(mut s, s.lane().x_of(0) - 4.0, -200.0)
+    assert pieces_text(s) == "0-300"
+    // Two drags are two steps, and a step has all moves of a drag.
+    s.update(.Undo)
+    assert pieces_text(s) == "60-300"
+    s.update(.Undo)
+    assert pieces_text(s) == "0-300" && !s.past.can_undo()
+    s.update(.Redo)
+    assert pieces_text(s) == "60-300"
+}
+
+test "the end handle freezes the last frame after the end of the recording" {
+    let s = cutter()
+    let end = s.track_w()
+    // Some pixels too far is no freeze.
+    pull(mut s, end + 2.0, end + 14.0)
+    assert pieces_text(s) == "0-300"
+    pull(mut s, end + 2.0, end + 2.0 + s.track_w() * 0.1)
+    assert pieces_text(s) == "0-300+1000" && s.frames() == 330 && s.at == 329
+    // Back: first the freeze goes away, and then the video becomes shorter.
+    pull(mut s, s.lane().x_of(s.line.length_us) + 2.0, s.lane().x_of(9_000_000) + 2.0)
+    assert pieces_text(s) == "0-270"
+}
+
+test "split, move, delete, duplicate and paste" {
+    let s = three()
+    assert pieces_text(s) == "0-100,100-200,200-300" && s.selected == 0
+    // The last piece goes to the front.
+    pull(mut s, x_at(s, 250), 5.0)
+    assert pieces_text(s) == "200-300,0-100,100-200" && s.at == 0
+    s.update(.LineDown { x: x_at(s, 150), y: LANE_MID })
+    s.update(.Up)
+    assert s.selected == 1 && s.at == 150
+    tool(mut s, .Delete)
+    assert pieces_text(s) == "200-300,100-200" && s.selected == 0 && s.at == 100
+    tool(mut s, .Duplicate)
+    assert pieces_text(s) == "200-300,100-200,100-200"
+    tool(mut s, .Cut)
+    tool(mut s, .Paste)
+    tool(mut s, .Paste)
+    assert s.project.pieces.len() == 4
+    for _ in 0u32..5 { s.update(.Undo) }
+    assert pieces_text(s) == "200-300,0-100,100-200"
+    // A new change forgets the undone ones.
+    tool(mut s, .Mute)
+    assert !s.past.can_redo()
+}
+
+test "the last piece stays" {
+    let s = cutter()
+    tool(mut s, .Delete)
+    tool(mut s, .Hide)
+    assert pieces_text(s) == "0-300" && s.say != "" && !s.past.can_undo()
+    let t = three()
+    t.selected = 1
+    tool(mut t, .Hide)
+    assert t.frames() == 200 && t.chips(t.lane()).len() == 1
+    // A click on its mark selects it.
+    let (id, r) = t.chips(t.lane())[0]
+    t.selected = 0
+    t.update(.LineDown { x: r.x + 4.0, y: r.y + 4.0 })
+    t.update(.Up)
+    assert t.selected == id && id == 1
+    tool(mut t, .Hide)
+    assert t.frames() == 300
+}
+
+test "the speed keeps the picture, and a slider is one step" {
+    let s = cutter()
+    s.seek(200)
+    for i in 1u32..20 { s.update(.Edit { change: .Speed { speed: 1.0 + i.to_f64() * 0.1 }, first: i == 1 }) }
+    assert s.project.pieces[0].speed > 2.8 && s.frames() < 110
+    s.update(.Edit { change: .Speed { speed: 2.0 }, first: true })
+    assert s.at >= 99 && s.at <= 101 && s.frames() == 150
+    s.update(.Undo)
+    s.update(.Undo)
+    assert s.project.pieces[0].speed == 1.0 && !s.past.can_undo()
+    s.update(.Play)
+    let n = s.work.len()
+    s.update(.Edit { change: .Mute { on: true }, first: true })
+    assert s.work.len() == n + 1 && s.playing
+}
+
+test "gaps" {
+    let s = three()
+    s.selected = s.project.pieces[1].id
+    tool(mut s, .Gap)
+    assert pieces_text(s) == "0-100,100-200_1000,200-300" && s.frames() == 330
+    let x = s.lane().x_of(s.line.slots[1].play_us)
+    pull(mut s, x - 6.0, x - 6.0 + s.track_w() / 11.0)
+    assert s.project.pieces[1].gap_before_ms >= 1966 && s.project.pieces[1].gap_before_ms <= 2034
+    let now = s.lane().x_of(s.line.slots[1].play_us)
+    pull(mut s, now - 6.0, -100.0)
+    assert pieces_text(s) == "0-100,100-200,200-300"
+}
+
+test "start here and end here work on the piece that shows" {
+    let s = three()
+    s.seek(120)
+    tool(mut s, .StartHere)
+    assert pieces_text(s) == "0-100,120-200,200-300" && s.at == 100
+    s.seek(109)
+    tool(mut s, .EndHere)
+    assert pieces_text(s) == "0-100,120-130,200-300" && s.at == 109
+}
+
+test "the timeline becomes larger around the pointer, and scrolls" {
+    let s = cutter()
+    assert s.bar().is_none()
+    let us = s.lane().us(300.0)
+    s.update(.LineWheel { x: 300.0, by: -240.0, zoom: true })
+    assert s.zoom != 0.0 && (s.lane().x(us) - 300.0).abs() < 0.5 && s.bar().is_some()
+    s.update(.LineWheel { x: 300.0, by: 100_000.0, zoom: false })
+    assert (s.lane().x_of(10_000_000) - s.track_w()).abs() < 1.0
+    s.seek(0)
+    s.follow()
+    assert s.lane().x_of(0) >= 0.0
+    // The largest zoom shows single frames.
+    for _ in 0u32..60 { s.update(.LineWheel { x: 300.0, by: -240.0, zoom: true }) }
+    assert (s.lane().scale * 1_000_000.0 / 30.0 - 24.0).abs() < 0.01
+    for _ in 0u32..60 { s.update(.Zoom { factor: 0.5 }) }
+    assert s.zoom == 0.0 && s.lane().scroll == 0.0
+}
+
+test "an export blocks the editor, and closing asks" {
+    let s = cutter()
+    // Without the panel, there is no export.
+    s.update(.Save { to: .Folder })
+    assert s.progress is .None
+    s.update(.Panel { open: true })
+    s.update(.Save { to: .Folder })
+    assert s.progress == .Some(0u32) && !s.panel && s.work == [Do.Remember, Do.Export]
+    tool(mut s, .Split)
+    s.update(.Play)
+    assert !s.playing && s.project.pieces.len() == 1
+    s.update(.Close)
+    assert s.ask_close && !s.over
+    s.update(.CloseNow)
+    assert s.over && s.work == [Do.Remember, Do.Export, Do.Halt]
+}
+
+test "a small crop ignores a size that is too large" {
+    let s = cutter()
+    s.update(.Side { side: 720 })
+    assert s.plan().w == 1280 && s.plan().h == 720
+    s.update(.Crop)
+    let r = s.view()
+    s.update(.ViewDown { x: r.x, y: r.y })
+    s.update(.ViewMove { x: r.x + r.w / 4.0, y: r.y + r.h / 4.0 })
+    s.update(.ViewMove { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    s.update(.Up)
+    assert s.crop() == desk.CropBox { x: 960, y: 540, w: 960, h: 540 }
+    assert s.plan().w == 960 && s.plan().h == 540
+    s.update(.Undo)
+    assert s.project.crop is .None
+}
+
+test "the panel blocks an export that cannot work" {
+    let s = cutter()
+    s.open(Clip { path: "/a/b.mp4", duration_ms: 100_000, w: 1920, h: 1080, sound: true })
+    s.update(.Panel { open: true })
+    s.update(.Custom)
+    s.update(.CustomText { text: "x" })
+    assert s.blocked() != ""
+    s.update(.Save { to: .Choose })
+    assert s.ask == .None && s.progress is .None
+    // 100 kB cannot hold 100 seconds.
+    s.update(.CustomText { text: "0.1" })
+    assert s.blocked() != ""
+    s.update(.Limit { bytes: 25 * desk.MB })
+    assert s.blocked() == ""
+    // HEVC needs an encoder that works.
+    s.update(.Format { format: .Hevc })
+    assert s.choices.format == .Mp4
+    s.update(.Save { to: .Choose })
+    assert s.ask == .Dest && s.progress is .None
+}
+
+test "the time that is left" {
+    let s = cutter()
+    s.progress = .Some(0)
+    s.advance(100, 1, 1_000_000_000)
+    s.advance(400, 1, 4_000_000_000)
+    assert s.left_s == 6
+    s.advance(0, 2, 5_000_000_000)
+    assert s.left_s == 0 && s.attempt == 2
+    assert progress_status(2, 0).contains("Try 2 of 3")
+}
+
+test "the speed slider" {
+    for v in [0.25f64, 0.5, 1.0, 2.0, 4.0, 8.0, 30.0] { assert speed_at(speed_place(v)) == v }
+    assert speed_at(0.0) == 0.25 && speed_at(1.0) == 30.0
+    assert speed_text(1.0) == "1x" && speed_text(1.5) == "1.5x" && speed_text(0.25) == "0.25x"
+}
+
+test "the small pictures are at fixed places" {
+    let c = Clip { duration_ms: 100_000, w: 1920, h: 1080 }
+    let level = thumb_level(c, 50.0)
+    assert level == 2
+    // Frames that are near use the same picture.
+    assert thumb_for(c, level, 1000) == thumb_for(c, level, 1010)
+    assert thumb_for(c, level, 2999).frame < 3000
+    let s = cutter()
+    let all = s.wanted_thumbs()
+    assert all.len() > 5 && all.len() <= 17
+}

@@ -1,0 +1,111 @@
+/// The sound part of the setup window: the device buttons, the level meters and the lists.
+namespace reel
+
+@derive(Copy, Eq) enum List { Mics, Apps }
+
+/// A long name keeps its start.
+priv fn short(text: str, keep: u64) -> str {
+    if text.len() <= keep { return text.clone() }
+    "${text[0..text.floor_char_boundary(keep)]}…"
+}
+
+/// The text of the microphone button.
+fn mic_name(s: RecorderState) -> str {
+    if s.sound.mic == "" { return "Default" }
+    s.devices.mic_label(s.sound.mic) ?? "Default"
+}
+
+/// The text of the button for the system sound.
+fn app_name(s: RecorderState) -> str {
+    if s.sound.app == "" { return "All apps" }
+    if s.devices.streams(s.sound.app).len() == 0 { return "${short(s.sound.app, 14)} (silent)" }
+    s.sound.app.clone()
+}
+
+/// What the user must know about a chosen device that is not there. Empty when all is well.
+fn sound_warning(s: RecorderState) -> str {
+    if s.choices.mic && s.sound.mic != "" && s.devices.mic_label(s.sound.mic).is_none() {
+        return "The saved microphone is not connected. The default one is used."
+    }
+    if s.choices.system_audio && s.sound.app != "" && s.devices.streams(s.sound.app).len() == 0 {
+        return silent_app(s.sound.app)
+    }
+    ""
+}
+
+/// A level from 0 to 1 as a thin bar under a sound row. Without the source, the place stays empty.
+priv fn level_bar(mut v: ui.View<Msg>, key: str, on: bool, level: f32) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(4.0), pad: ui.Insets { left: 156.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        if !on { return }
+        let track = v.style(ui.Style { radius: 2.0, ..paint_box(0xffffff, 0.08) })
+        v.row("track", ui.Box { w: .Fill, h: .Fixed(4.0), style: track }) { mut v =>
+            let fill = v.style(ui.Style { radius: 2.0, ..paint_box(if level > 0.95 { ACCENT } else { GOOD }, 1.0) })
+            let w = std.f32.clamp(level, 0.0, 1.0) * 228.0
+            if w >= 1.0 { v.rect("fill", ui.Box { w: .Fixed(w), h: .Fixed(4.0), style: fill }) }
+        }
+    }
+}
+
+priv fn pick_button(mut v: ui.View<Msg>, key: str, name: str, l: Look, move msg: Msg) {
+    button(mut v, key, name, l, move msg) { mut v =>
+        write(mut v, "name", short(name, 26), words(INK, 13.0, ui.FACE_REGULAR))
+        icon(mut v, "down", .Down, rgb(SOFT, 1.0))
+    }
+}
+
+/// The two sound sources: an on and off button, the choice of the source, and its level.
+fn sound_rows(s: RecorderState, mut v: ui.View<Msg>) {
+    let c = s.choices
+    v.row("mic-row", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0 }) { mut v =>
+        word_button(mut v, "mic", "Microphone", .Some(.Mic), Look { w: 148.0, kind: if c.mic { .On } else { .Soft } }, Msg.Mic)
+        v.describe_switch(c.mic)
+        pick_button(mut v, "mic-pick", mic_name(s), Look { w: 228.0, kind: .Soft }, Msg.OpenList { list: .Mics })
+    }
+    level_bar(mut v, "mic-level", c.mic, s.mic_level)
+    v.row("system-row", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0 }) { mut v =>
+        word_button(mut v, "system", "System sound", .Some(if c.system_audio { .Sound } else { .Mute }), Look { w: 148.0, kind: if c.system_audio { .On } else { .Soft } }, Msg.System)
+        v.describe_switch(c.system_audio)
+        pick_button(mut v, "app-pick", app_name(s), Look { w: 228.0, kind: .Soft }, Msg.OpenList { list: .Apps })
+    }
+    level_bar(mut v, "system-level", c.system_audio, s.system_level)
+}
+
+priv fn item(mut v: ui.View<Msg>, i: u64, name: str, on: bool, move msg: Msg) {
+    v.row_at("item", i, ui.Box { w: .Fill, h: .Fixed(32.0) }) { mut v =>
+        button(mut v, "pick", name, Look { w: 320.0, h: 32.0, kind: if on { .On } else { .Soft } }, move msg) { mut v =>
+            write(mut v, "name", short(name, 40), words(INK, 13.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// The list of microphones, or of programs that play sound.
+fn sound_list(s: RecorderState, list: List, mut v: ui.View<Msg>) {
+    over(mut v, "list", true, 0.6) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.CloseList)
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let card = v.style(ui.Style { radius: 12.0, ..float_style() })
+            v.col("card", ui.Box { w: .Fixed(344.0), h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+                write(mut v, "title", if list == .Mics { "Microphone" } else { "System sound from" }, words(INK, 15.0, ui.FACE_SEMIBOLD))
+                let count = if list == .Mics { s.devices.mics.len() } else { s.devices.apps.len() }
+                let high = std.num.min(count + 1, 8) * 36
+                v.scroll("items", ui.Box { w: .Fill, h: .Fixed(high.to_f64().to_f32()) }) { mut v =>
+                    v.col("all", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        if list == .Mics {
+                            item(mut v, 0, "Default", s.sound.mic == "", Msg.ChooseMic { index: 0 })
+                            for i in 0..count {
+                                item(mut v, i + 1, s.devices.mics[i].label, s.sound.mic == s.devices.mics[i].name, Msg.ChooseMic { index: i + 1 })
+                            }
+                        } else {
+                            item(mut v, 0, "All apps", s.sound.app == "", Msg.ChooseApp { index: 0 })
+                            for i in 0..count {
+                                item(mut v, i + 1, s.devices.apps[i].name, s.sound.app == s.devices.apps[i].name, Msg.ChooseApp { index: i + 1 })
+                            }
+                        }
+                    }
+                }
+                if list == .Apps && count == 0 { write(mut v, "none", "No app plays sound now.", words(FAINT, 12.0, ui.FACE_REGULAR)) }
+                word_button(mut v, "close", "Close", .None, Look { w: 320.0, h: 32.0, kind: .Plain }, Msg.CloseList)
+            }
+        }
+    }
+}

@@ -1,0 +1,340 @@
+/// The sound of one program for a recording.
+///
+/// The recording must not read the streams of the program directly. A browser ends and starts streams at each pause, and
+/// a GStreamer source stops when its stream ends. So we make a private node that always runs: the hub. The recording
+/// reads the hub, and this file links each stream of the program to it. The program also plays on its usual speaker.
+///
+/// One `pw-cli` process makes the hub and the links. PipeWire removes them when that process ends, and that process ends
+/// with this one. The hub has a media class of our own. So the desktop does not see a new speaker, and never uses it.
+namespace desk
+
+/// An object in the answer of `pw-cli ls`. Only the properties that we use.
+@derive(Eq) struct GraphItem {
+    kind: str = ""
+    id: u32 = 0
+    serial: u32 = 0
+    class: str = ""
+    name: str = ""
+    /// For a port: its node, its direction and its channel.
+    node: u32 = 0
+    out: bool = false
+    channel: str = ""
+    /// For a link: its two ports.
+    from: u32 = 0
+    to: u32 = 0
+}
+
+/// A link that must exist.
+@derive(Copy, Eq) struct Wire { from_node: u32, from: u32, to_node: u32, to: u32 }
+
+/// Reads the answers of `pw-cli` line by line.
+struct GraphReader {
+    items: Vec<GraphItem> = []
+    /// The start of a line that is not complete.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    done: bool = false
+    /// `pw-cli` told about a new stream or port.
+    news: bool = false
+}
+
+priv const ASK: str = "ls Node\nls Port\nls Link\nls bloodshot-end\n"
+
+priv fn id_number(text: str) -> u32 { std.num.min(std.num.parse_u64(text) ?? 0, std.u32.MAX.to_u64()).to_u32() }
+
+priv fn keep_property(mut i: GraphItem, key: str, value: str) {
+    match key {
+        "object.serial" => i.serial = id_number(value)
+        "media.class" => i.class = value.clone()
+        "node.name" => i.name = value.clone()
+        "node.id" => i.node = id_number(value)
+        "port.direction" => i.out = value == "out"
+        "audio.channel" => i.channel = value.clone()
+        "link.output.port" => i.from = id_number(value)
+        "link.input.port" => i.to = id_number(value)
+        _ => {}
+    }
+}
+
+/// `pw-cli` repeats each command. The last command of `ASK` finds nothing, and its line ends the answer.
+/// Between the answers, `pw-cli` also tells what changes. These lines start with "remote".
+priv fn read_line(mut r: GraphReader, raw: str) {
+    let line = raw.trim()
+    if line.ends_with("ls bloodshot-end") {
+        r.done = true
+        return
+    }
+    if line.starts_with("remote ") {
+        // The properties that follow must not change the last item.
+        r.items.push(GraphItem {})
+        if line.contains(" added global: ") && (line.contains(":Node/") || line.contains(":Port/")) { r.news = true }
+        return
+    }
+    if line.starts_with("id ") {
+        let comma = line.find(", type PipeWire:Interface:") ?? return
+        let kind = line[comma + 26..].clone()
+        r.items.push(GraphItem { id: id_number(line[3..comma]), kind: kind[0..kind.find("/") ?? kind.len()].clone() })
+        return
+    }
+    let at = line.find(" = \"") ?? return
+    if r.items.len() == 0 || !line.ends_with("\"") || at + 4 >= line.len() { return }
+    let last = r.items.len() - 1
+    let key: str = line[0..at].clone()
+    let value: str = line[at + 4..line.len() - 1].clone()
+    keep_property(mut r.items[last], key, value)
+}
+
+fn GraphReader.take(mut r: GraphReader, bytes: [u8]) {
+    for b in bytes {
+        if b != '\n' {
+            r.rest.push_byte(b)
+            continue
+        }
+        // A name that is not UTF-8 has no use here.
+        let line = std.bytes.to_str(r.rest.view_of()) ?? ""
+        r.rest.clear()
+        read_line(mut r, line)
+    }
+}
+
+priv fn node_named(items: Vec<GraphItem>, name: str) -> u32 {
+    for i in items { if i.kind == "Node" && i.name == name { return i.id } }
+    0
+}
+
+/// The left and the right port of a node. A node with one channel gives the same port two times.
+/// `.None` while the node has no ports.
+priv fn sides(items: Vec<GraphItem>, node: u32, out: bool) -> Option<(u32, u32)> {
+    let ports: Vec<u32> = []
+    let left: u32 = 0
+    let right: u32 = 0
+    for i in items {
+        if i.kind != "Port" || i.node != node || i.out != out { continue }
+        if i.channel == "FL" { left = i.id }
+        if i.channel == "FR" { right = i.id }
+        ports.push(i.id)
+    }
+    if left != 0 && right != 0 { return .Some((left, right)) }
+    if ports.len() == 0 { return .None }
+    .Some((ports[0], ports[std.num.min(ports.len() - 1, 1)]))
+}
+
+priv fn wire_nodes(mut out: Vec<Wire>, items: Vec<GraphItem>, from: u32, to: u32) {
+    let a = sides(items, from, true) ?? return
+    let b = sides(items, to, false) ?? return
+    out.push(Wire { from_node: from, from: a.0, to_node: to, to: b.0 })
+    out.push(Wire { from_node: from, from: a.1, to_node: to, to: b.1 })
+    // A film with more than two channels has the speech in the center.
+    for i in items {
+        if i.kind != "Port" || i.node != from || !i.out || i.channel != "FC" { continue }
+        for side in [b.0, b.1] { out.push(Wire { from_node: from, from: i.id, to_node: to, to: side }) }
+    }
+}
+
+priv fn is_linked(items: Vec<GraphItem>, w: Wire) -> bool {
+    for i in items { if i.kind == "Link" && i.from == w.from && i.to == w.to { return true } }
+    false
+}
+
+/// The serials of all streams that play sound now.
+priv fn playing(items: Vec<GraphItem>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in items { if i.kind == "Node" && i.class == "Stream/Output/Audio" { out.push(i.serial) } }
+    out
+}
+
+pub linear struct AppSound {
+    priv child: Option<std.sys.IoChild> = .None
+    priv app: str = ""
+    /// The node name of the hub.
+    priv hub: str = ""
+    priv reader: GraphReader = GraphReader {}
+    /// The answer is not complete.
+    priv waits: bool = false
+    priv turn: u64 = 0
+    /// Look at each turn, because a segment has started.
+    priv hurry: u64 = 0
+    /// The hub is there and has its ports.
+    priv ready: bool = false
+    /// The streams of all programs at the last look, and the ones of our program.
+    priv all: Vec<u32> = []
+    priv mine: Vec<u32> = []
+    /// The program has no stream now.
+    priv silent: bool = false
+    /// `pw-cli` ended by itself, now or before.
+    priv broken: bool = false
+    priv gap: bool = false
+}
+
+/// The node name of the GStreamer source that reads the hub.
+priv fn take_name(hub: str) -> str { "$hub-take" }
+
+/// The GStreamer elements that read the hub. This process makes the link, so the session manager must not make one.
+priv fn hub_source(hub: str) -> Vec<str> {
+    ["pipewiresrc", "autoconnect=false", "do-timestamp=true", "provide-clock=false", "stream-properties=p,node.name=${take_name(hub)}", "!", "audio/x-raw,format=F32LE,rate=48000,channels=2"]
+}
+
+/// Starts `pw-cli`, which makes the hub. With the lowest priority, the hub never sets the speed of the speaker.
+priv fn start_hub(hub: str) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    let cmd = command(["setpriv", "--pdeathsig", "KILL", "pw-cli"])?
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, path } => fail spawn_error("setpriv", std.sys.io(kind, path))
+    }
+    let _ = send(mut child, std.bytes.of_str("create-node adapter { factory.name=support.null-audio-sink node.name=$hub media.class=Bloodshot/Hub audio.position=[FL FR] priority.driver=-1 adapter.auto-port-config={ mode=dsp monitor=true position=preserve } }\n").view_of())
+    child
+}
+
+/// Makes the hub `hub` for the sound of the program `app`. Without a name for the hub, it does nothing.
+/// It fails when there is no hub after some seconds, because a source without a hub stops the full recording.
+pub fn AppSound.open(app: str, hub: str) -> AppSound needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if hub == "" { return AppSound {} }
+    let a = AppSound { child: .Some(start_hub(hub)?), app: app.clone(), hub: hub.clone() }
+    for _ in 0..60 {
+        a.hurry = 1
+        a.tick()
+        if a.ready || a.broken { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if a.ready { return a }
+    a.close()
+    fail .Failed { program: "pw-cli", message: "PipeWire did not make the link" }
+}
+
+/// Removes the hub and its links.
+pub fn AppSound.close(move a: AppSound) needs { std.sys.Process } {
+    let AppSound { child, .. } = move a
+    match move child {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+/// Puts `next` in the place of the process, and ends the process that was there.
+priv fn AppSound.set_child(mut a: AppSound, move next: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut a.child, .Some(move next))
+    match move old {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+/// Call this when a segment starts. Its source gets its link as soon as it is there.
+pub fn AppSound.start_part(mut a: AppSound) { a.hurry = 30 }
+
+/// Call this about ten times each second. It links the new streams of the program, and the new source of the recording.
+pub fn AppSound.tick(mut a: AppSound) needs { std.sys.Process } {
+    if a.hub == "" { return }
+    a.turn += 1
+    let due = a.waits || a.hurry > 0 || a.turn % 5 == 0
+    if a.hurry > 0 { a.hurry -= 1 }
+    if a.broken && due { a.start_again() }
+    let old = std.mem.replace(mut a.child, .None)
+    match move old {
+        .Some(c) => {
+            // A new stream gets its link at once. Without news, a look comes two times each second.
+            if !due { read_answer(mut c, mut a.reader, 1_000_000) }
+            if due || a.reader.news { a.look(mut c) }
+            a.set_child(move c)
+        }
+        .None => {}
+    }
+}
+
+/// `pw-cli` ended. The next turns make the hub again.
+priv fn AppSound.lost_helper(mut a: AppSound) {
+    a.broken = true
+    a.gap = true
+    a.hurry = 30
+}
+
+/// Makes the hub again. The recording continues, and only the sound has a gap.
+priv fn AppSound.start_again(mut a: AppSound) needs { std.sys.Process } {
+    let made = try start_hub(a.hub)
+    match move made {
+        .Ok(c) => {
+            a.set_child(move c)
+            a.reader = GraphReader {}
+            a.waits = false
+            a.broken = false
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Reads what `pw-cli` wrote, until the answer is complete or nothing comes for `wait_ns`.
+priv fn read_answer(mut c: std.sys.IoChild, mut r: GraphReader, wait_ns: u64) {
+    let bytes = std.bytes.Bytes.new()
+    while !r.done {
+        bytes.clear()
+        let got = c.read_stdout_within(mut bytes, wait_ns) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return }
+        r.take(bytes.view_of())
+    }
+}
+
+priv fn AppSound.look(mut a: AppSound, mut c: std.sys.IoChild) needs { std.sys.Process } {
+    if !a.waits {
+        a.reader.news = false
+        a.reader.items.clear()
+        if !send(mut c, std.bytes.of_str(ASK).view_of()) {
+            a.lost_helper()
+            return
+        }
+        a.waits = true
+    }
+    // The answer comes after some milliseconds. If not, the next turn takes it.
+    read_answer(mut c, mut a.reader, 20_000_000)
+    if a.reader.done {
+        a.reader.done = false
+        a.waits = false
+        a.link(mut c)
+    } else {
+        let ended = c.try_wait() catch { std.sys.IoError { .. } => .None }
+        if ended.is_some() {
+            a.lost_helper()
+        }
+    }
+}
+
+priv fn AppSound.link(mut a: AppSound, mut c: std.sys.IoChild) needs { std.sys.Process } {
+    let all = playing(a.reader.items)
+    // `pw-dump` is slow, but it gives the names that the user chose from. Only new streams need it.
+    if all != a.all && sound_devices() is .Some(d) {
+        a.mine = d.streams(a.app)
+        a.all = all
+    }
+    let hub = node_named(a.reader.items, a.hub)
+    a.ready = hub != 0 && sides(a.reader.items, hub, true).is_some() && sides(a.reader.items, hub, false).is_some()
+    a.silent = true
+    let streams: Vec<Wire> = []
+    for i in a.reader.items {
+        if i.kind != "Node" || i.class != "Stream/Output/Audio" || !a.mine.contains(i.serial) { continue }
+        a.silent = false
+        if a.ready { wire_nodes(mut streams, a.reader.items, i.id, hub) }
+    }
+    // A passive link does not keep the program or its speaker awake.
+    add_links(mut c, a.reader.items, streams, true)
+    let take = node_named(a.reader.items, take_name(a.hub))
+    if !a.ready || take == 0 { return }
+    let source: Vec<Wire> = []
+    wire_nodes(mut source, a.reader.items, hub, take)
+    add_links(mut c, a.reader.items, source, false)
+    if source.len() > 0 { a.hurry = 0 }
+}
+
+/// Makes the links that are not there. If one fails, the next look tries it again.
+priv fn add_links(mut c: std.sys.IoChild, items: Vec<GraphItem>, wires: Vec<Wire>, passive: bool) {
+    let missing = ""
+    for w in wires {
+        if !is_linked(items, w) { missing.push("create-link ${w.from_node} ${w.from} ${w.to_node} ${w.to} { link.passive=$passive }\n") }
+    }
+    if missing != "" { let _ = send(mut c, std.bytes.of_str(missing).view_of()) }
+}
+
+/// What the user must know at the end of the recording, or "".
+pub fn AppSound.note(a: AppSound) -> str {
+    if a.silent { return "${a.app} stopped its sound. The rest of the recording has no sound from it." }
+    if a.gap { return "The sound of ${a.app} has a gap, because pw-cli stopped." }
+    ""
+}

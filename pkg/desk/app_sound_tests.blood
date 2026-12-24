@@ -1,0 +1,70 @@
+namespace desk
+
+priv const GRAPH: str = """
+pipewire-0>> ls Node
+	id 5, type PipeWire:Interface:Node/3
+ 		object.serial = "50"
+ 		application.name = "Firefox"
+ 		node.name = "Firefox"
+ 		media.class = "Stream/Output/Audio"
+	id 6, type PipeWire:Interface:Node/3
+ 		object.serial = "60"
+ 		node.name = "h"
+ 		media.class = "Bloodshot/Hub"
+pipewire-0>> ls Port
+	id 11, type PipeWire:Interface:Port/3
+ 		node.id = "5"
+ 		audio.channel = "FL"
+ 		port.direction = "out"
+	id 12, type PipeWire:Interface:Port/3
+ 		node.id = "5"
+ 		audio.channel = "FR"
+ 		port.direction = "out"
+	id 21, type PipeWire:Interface:Port/3
+ 		node.id = "6"
+ 		audio.channel = "FR"
+ 		port.direction = "in"
+	id 22, type PipeWire:Interface:Port/3
+ 		node.id = "6"
+ 		audio.channel = "FL"
+ 		port.direction = "in"
+	id 23, type PipeWire:Interface:Port/3
+ 		node.id = "6"
+ 		audio.channel = "FL"
+ 		port.direction = "out"
+pipewire-0>> ls Link
+	id 30, type PipeWire:Interface:Link/3
+ 		link.output.port = "11"
+ 		link.input.port = "22"
+"""
+
+test "the answer of pw-cli gives the links that are missing" {
+    let r = GraphReader {}
+    r.take(std.bytes.of_str(GRAPH).view_of())
+    assert !r.done && !r.news
+    // A change that comes between the answers. It also removes the prompt.
+    r.take(std.bytes.of_str("\nremote 0 added global: \tid 9, type PipeWire:Interface:Port/3\n \t\tlink.input.port = \"7\"\nls blood").view_of())
+    r.take(std.bytes.of_str("shot-end\n").view_of())
+    assert r.done && r.news && playing(r.items) == [50u32]
+    let wires: Vec<Wire> = []
+    wire_nodes(mut wires, r.items, 5, node_named(r.items, "h"))
+    assert wires == [Wire { from_node: 5, from: 11, to_node: 6, to: 22 }, Wire { from_node: 5, from: 12, to_node: 6, to: 21 }]
+    assert is_linked(r.items, wires[0]) && !is_linked(r.items, wires[1])
+}
+
+test "each kind of program gets both sides" {
+    let port = GraphItem { kind: "Port", id: 1, node: 9, out: true, channel: "MONO" }
+    assert sides([port.clone()], 9, true) == .Some((1u32, 1u32))
+    assert sides([port.clone()], 9, false).is_none() && sides([port.clone()], 8, true).is_none()
+    // A film with six channels: the center goes to both sides.
+    let film: Vec<GraphItem> = []
+    let names: Vec<str> = ["FL", "FR", "FC", "LFE", "SL", "SR"]
+    for i in 0..names.len() { film.push(GraphItem { id: i.to_u32() + 1, channel: names[i].clone(), ..port.clone() }) }
+    film.push(GraphItem { kind: "Port", id: 20, node: 2, channel: "FL" })
+    film.push(GraphItem { kind: "Port", id: 21, node: 2, channel: "FR" })
+    let wires: Vec<Wire> = []
+    wire_nodes(mut wires, film, 9, 2)
+    let pairs: Vec<(u32, u32)> = []
+    for w in wires { pairs.push((w.from, w.to)) }
+    assert pairs == [(1u32, 20u32), (2, 21), (3, 20), (3, 21)]
+}

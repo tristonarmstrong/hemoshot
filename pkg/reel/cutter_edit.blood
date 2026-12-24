@@ -1,0 +1,253 @@
+/// The changes of the project: each one is an undo step. To add a setting, add a `Change` and its line in `apply`.
+namespace reel
+
+/// A new value in the project. The piece is the selected one.
+@derive(Eq) enum Change {
+    Speed { speed: f64 }
+    Mute { on: bool }
+    HidePointer { on: bool }
+    Hide { on: bool }
+    /// How long the last frame stays, and the empty time before the piece.
+    Hold { ms: u64 }
+    Gap { ms: u64 }
+    /// The full picture means no crop.
+    Crop { b: desk.CropBox }
+    Volume { x: f32 }
+    Voice { voice: film.Voice }
+    /// The path of the background music. Empty removes it.
+    Music { path: str }
+    MusicVolume { x: f32 }
+    MusicMute { on: bool }
+    MusicLoop { on: bool }
+    ClickSound { on: bool }
+    ClickVolume { x: f32 }
+    /// Full new values. The page takes the present value and changes one part of it.
+    Frame { f: film.Frame }
+    Zoom { z: film.Zoom }
+    Region { r: film.Region }
+    Pointer { p: film.PointerStyle }
+    Click { c: film.ClickStyle }
+}
+
+/// A command for the pieces.
+@derive(Copy, Eq) enum Tool {
+    Split, Delete, Duplicate, Copy, Cut, Paste
+    /// Remove what is before or after the frame that shows.
+    StartHere, EndHere
+    Mute, Hide, Hold, Gap, ResetSpeed
+    /// Forget all edits. Undo brings them back.
+    StartOver
+}
+
+/// The piece that the side panel and the trim handles work on: the selected one, or the only one.
+fn CutterState.target(s: CutterState) -> Option<film.Piece> {
+    if s.project.piece(s.selected) is .Some(a) { return .Some(a) }
+    if s.project.pieces.len() == 1 { .Some(s.project.pieces[0]) } else { .None }
+}
+
+/// The piece for a command: the selected one, or the one that shows.
+fn CutterState.present(s: CutterState) -> Option<film.Piece> {
+    if s.target() is .Some(a) { return .Some(a) }
+    let .Some(at) = s.place() else { return .None }
+    s.project.piece(at.id)
+}
+
+/// Changes the project. Changes with the same `s.tag` are one undo step. False if nothing changed.
+fn CutterState.edit(mut s: CutterState, work: |mut film.Project| -> bool) -> bool {
+    let old = s.project.clone()
+    // A drag of a slider changes the project many times, and the picture must not move away in small steps.
+    if s.anchor_tag != s.tag {
+        s.anchor = s.place()
+        s.anchor_tag = s.tag
+    }
+    let place = s.anchor
+    if !work(mut s.project) || s.project == old { return false }
+    s.past.push(old, s.tag)
+    // A warning about an earlier try is old now.
+    if s.notice is .Some(n) && n.bad { s.notice = .None }
+    s.changed(place)
+    true
+}
+
+/// Makes the values that come from the project. `place` is what the output showed before the change.
+priv fn CutterState.changed(mut s: CutterState, place: Option<film.Place>) {
+    s.line = s.project.timeline()
+    s.revision += 1
+    s.count_rows()
+    if s.project.piece(s.selected) is .None { s.selected = 0 }
+    if s.picked_zoom() is .None && s.picked_region() is .None { s.picked = .None }
+    // An old project from the undo list does not know the pointer data that came later.
+    s.project.has_pointer = s.apart
+    // The same picture stays, for example after a change of the speed.
+    if place is .Some(p) && p.part == .Play && s.line.out_of(p.id, p.source_us) is .Some(us) { s.at = (us.to_f64() * s.clip.fps / 1_000_000.0 + 0.45).to_u64() }
+    s.at = std.num.min(s.at, std.num.max(s.frames(), 1) - 1)
+    if s.frames() == 0 { s.pause() }
+    s.again()
+}
+
+/// Undo, or redo if `on` is true.
+fn CutterState.step_back(mut s: CutterState, on: bool) {
+    if s.drag != .None { return }
+    let place = s.place()
+    let went = if on { s.past.redo(mut s.project) } else { s.past.undo(mut s.project) }
+    if went { s.changed(place) }
+}
+
+/// Applies one value to the project.
+fn CutterState.change(mut s: CutterState, c: Change) {
+    let id: u64 = if s.target() is .Some(a) { a.id } else { 0 }
+    let full = whole(s.clip)
+    let hides_last = c is .Hide { on } && on && s.last_visible(id)
+    if hides_last {
+        s.say = "One piece must stay visible."
+        return
+    }
+    let _ = s.edit() { mut p => apply(mut p, id, c, full) }
+}
+
+priv fn apply(mut p: film.Project, id: u64, c: Change, full: desk.CropBox) -> bool {
+    match c {
+        .Speed { speed } => return p.set_speed(id, speed)
+        .Mute { on } => return p.set_mute(id, on)
+        .HidePointer { on } => return p.set_hide_pointer(id, on)
+        .Hide { on } => return p.set_hidden(id, on)
+        .Hold { ms } => return p.set_hold(id, ms)
+        .Gap { ms } => return p.set_gap(id, ms, .Black)
+        .Crop { b } => p.crop = if b == full { .None } else { .Some(film.Crop { x: b.x, y: b.y, w: b.w, h: b.h }) }
+        .Volume { x } => p.sound.volume = x
+        .Voice { voice } => p.sound.voice = voice
+        .Music { path } => p.sound.music = path.clone()
+        .MusicVolume { x } => p.sound.music_volume = x
+        .MusicMute { on } => p.sound.music_mute = on
+        .MusicLoop { on } => p.sound.music_loop = on
+        .ClickSound { on } => p.sound.click = if on { .Soft } else { .Off }
+        .ClickVolume { x } => p.sound.click_volume = x
+        .Frame { f } => p.frame = f.clone()
+        .Zoom { z } => return p.set_zoom(z)
+        .Region { r } => return p.set_region(r)
+        .Pointer { p: style } => p.pointer = style
+        .Click { c: style } => p.click = style
+    }
+    true
+}
+
+/// True if no other piece shows.
+priv fn CutterState.last_visible(s: CutterState, id: u64) -> bool {
+    for a in s.project.pieces { if a.id != id && !a.hidden { return false } }
+    true
+}
+
+/// How long a new freeze or a new gap is.
+priv const STILL_MS: u64 = 1000
+
+fn CutterState.use_tool(mut s: CutterState, t: Tool) {
+    if s.drag != .None { return }
+    s.tag += 1
+    if t == .Delete && s.remove_picked() { return }
+    if t == .StartOver {
+        let fresh = s.fresh.clone()
+        s.selected = 0
+        s.notice = .None
+        let _ = s.edit() { mut p =>
+            p = fresh.clone()
+            true
+        }
+        return
+    }
+    if t == .Split {
+        s.split()
+        return
+    }
+    let .Some(a) = s.present() else { return }
+    match t {
+        .StartHere | .EndHere => {
+            s.pause()
+            s.trim_here(t == .EndHere)
+        }
+        .Copy => {
+            s.copied = .Some(a)
+            s.say = "Copied the piece"
+        }
+        .Cut => if s.remove(a.id) { s.copied = .Some(a) }
+        .Delete => { let _ = s.remove(a.id) }
+        .Duplicate => s.put_after(a, a.id)
+        .Paste => if s.copied is .Some(c) { s.put_after(c, a.id) }
+        .Mute => s.change_piece(a.id, .Mute { on: !a.mute })
+        .Hide => s.change_piece(a.id, .Hide { on: !a.hidden })
+        .Hold => s.change_piece(a.id, .Hold { ms: if a.hold_ms == 0 { STILL_MS } else { 0 } })
+        .Gap => s.change_piece(a.id, .Gap { ms: if a.gap_before_ms == 0 { STILL_MS } else { 0 } })
+        .ResetSpeed => s.change_piece(a.id, .Speed { speed: 1.0 })
+        .Split | .StartOver => {}
+    }
+}
+
+/// Selects a piece and changes it.
+priv fn CutterState.change_piece(mut s: CutterState, id: u64, c: Change) {
+    if s.project.pieces.len() > 1 { s.selected = id }
+    s.change(c)
+}
+
+priv fn CutterState.split(mut s: CutterState) {
+    s.pause()
+    let us = film.sample_us(s.at, s.clip.fps)
+    let made: u64 = 0
+    let _ = s.edit() { mut p =>
+        if p.split(us) is .Some(id) { made = id }
+        made != 0
+    }
+    if made == 0 { s.say = "A piece must have at least ${film.LEAST_PIECE_MS / 100}/10 second on each side of a split." } else { s.selected = made }
+}
+
+/// Deletes a piece. The play head goes to the piece after it.
+priv fn CutterState.remove(mut s: CutterState, id: u64) -> bool {
+    if s.project.pieces.len() < 2 || s.last_visible(id) {
+        s.say = "One piece must stay."
+        return false
+    }
+    let from = s.at
+    for a in s.line.slots { if a.id == id { from = film.first_frame(a.from_us, s.clip.fps) } }
+    let went = s.edit() { mut p => p.delete(id) }
+    if went { s.at = std.num.min(from, std.num.max(s.frames(), 1) - 1) }
+    went
+}
+
+/// Puts a copy of `a` after the piece `id` and selects it.
+priv fn CutterState.put_after(mut s: CutterState, a: film.Piece, id: u64) {
+    let made: u64 = 0
+    let _ = s.edit() { mut p =>
+        let at = p.pieces.len()
+        for i in 0..p.pieces.len() { if p.pieces[i].id == id { at = i + 1 } }
+        made = p.paste(a, at)
+        true
+    }
+    s.selected = made
+}
+
+/// Moves an edge of the present piece to the frame that shows.
+priv fn CutterState.trim_here(mut s: CutterState, end: bool) {
+    let .Some(at) = s.place() else { return }
+    let fps = s.clip.fps
+    let id = at.id
+    let frame = s.line.source_frame(at)
+    if at.part == .Gap { return }
+    if at.part == .Hold {
+        // The end goes into the freeze.
+        if !end { return }
+        for a in s.line.slots {
+            if a.id != id { continue }
+            let ms = film.frame_ms(s.at + 1 - film.first_frame(a.hold_us, fps), fps)
+            let _ = s.edit() { mut p => p.set_hold(id, ms) }
+            return
+        }
+    }
+    // The frame that shows stays in the video.
+    let went = s.edit() { mut p =>
+        if end {
+            let cut = p.trim_end(id, film.frame_ms(frame + 1, fps))
+            p.set_hold(id, 0) || cut
+        } else {
+            p.trim_start(id, film.frame_ms(frame, fps))
+        }
+    }
+    if went && !end { for a in s.line.slots { if a.id == id { s.at = film.first_frame(a.play_us, fps) } } }
+}

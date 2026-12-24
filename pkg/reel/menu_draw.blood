@@ -1,0 +1,87 @@
+/// The menus: the commands for a piece, and the sizes for services.
+namespace reel
+
+const MENU_W: f32 = 232.0
+priv const ITEM_H: f32 = 28.0
+priv const LINE_H: f32 = 9.0
+
+/// One line of the menu. An empty name is a line between two groups.
+struct Item { name: str = "", key: str = "", msg: CutMsg = CutMsg.MenuClose, off: bool = false }
+
+priv fn piece_item(name: str, key: str, t: Tool, off: bool) -> Item { Item { name: name.clone(), key: key.clone(), msg: CutMsg.Tool { tool: t }, off } }
+
+/// All commands for a piece.
+priv fn piece_items(s: CutterState) -> Vec<Item> {
+    let many = s.project.pieces.len() > 1
+    let a = s.present() ?? film.Piece {}
+    [
+        piece_item("Split here", "S", .Split, false)
+        piece_item("Duplicate", "Ctrl+D", .Duplicate, false)
+        piece_item("Copy", "Ctrl+C", .Copy, false)
+        piece_item("Cut", "Ctrl+X", .Cut, !many)
+        piece_item("Paste after it", "Ctrl+V", .Paste, s.copied.is_none())
+        Item {}
+        piece_item(if a.mute { "Turn the sound on" } else { "Mute" }, "M", .Mute, !s.clip.sound)
+        piece_item(if a.hidden { "Show" } else { "Hide" }, "", .Hide, !many)
+        piece_item(if a.hold_ms > 0 { "Remove the freeze" } else { "Freeze the last frame" }, "", .Hold, false)
+        piece_item(if a.gap_before_ms > 0 { "Remove the black part" } else { "Add black before it" }, "", .Gap, false)
+        piece_item("Reset the speed", "", .ResetSpeed, a.speed == 1.0)
+        Item {}
+        Item { name: "Add a zoom here", key: "Z", msg: CutMsg.Span { tool: .AddZoom } }
+        Item {}
+        piece_item("Delete", "Del", .Delete, !many)
+        piece_item("Start over", "", .StartOver, false)
+    ]
+}
+
+/// The sizes for services. The key shows the size.
+priv fn size_items(s: CutterState) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for c in film.social_sizes() {
+        let change = s.frame_with() { mut f =>
+            f.aspect = .Custom
+            f.custom_w = c.w
+            f.custom_h = c.h
+        }
+        out.push(Item { name: c.name.clone(), key: "${c.w} x ${c.h}", msg: set(change) })
+    }
+    out
+}
+
+fn open_menu(s: CutterState, x: f32, y: f32, mut v: ui.View<CutMsg>) {
+    let all = if s.sizes { size_items(s) } else { piece_items(s) }
+    let h: f32 = 12.0
+    for i in all { h += if i.name == "" { LINE_H } else { ITEM_H } }
+    over(mut v, "menu", true, 0.0) { mut v =>
+        v.key(.Escape, ui.Mods {}, CutMsg.MenuClose)
+        // A click beside the menu closes it.
+        v.button_box("away", "Close the menu", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), ..paint_box(0x000000, 0.0) }), CutMsg.MenuClose)
+        let left = std.f32.clamp(x, 8.0, std.f32.max(s.w - MENU_W - 8.0, 8.0))
+        let top = std.f32.clamp(y - h, 8.0, std.f32.max(s.h - h - 8.0, 8.0))
+        panel(mut v, "box", Spot { x: left, y: top, w: MENU_W, h }, ui.Style { radius: 10.0, ..float_style() }) { mut v =>
+            v.col("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+                for n in 0..all.len() { menu_item(all[n], n, mut v) }
+            }
+        }
+    }
+}
+
+priv fn menu_item(i: Item, n: u64, mut v: ui.View<CutMsg>) {
+    if i.name == "" {
+        v.row("rule$n", ui.Box { w: .Fill, h: .Fixed(LINE_H), align: .Center, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(paint_box(0xffffff, 0.1)) })
+        }
+        return
+    }
+    let clear = rgb(0xffffff, 0.0)
+    let hit = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(rgb(0xffffff, 0.09)), pressed_bg: .Some(rgb(0xffffff, 0.14)), radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
+    v.stack("item$n", ui.Box { w: .Fill, h: .Fixed(ITEM_H) }) { mut v =>
+        if !i.off { v.button_box("hit", i.name, .Fill, .Fill, hit, i.msg.clone()) }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            write(mut v, "name", i.name, words(if i.off { DEAD } else { INK }, 13.0, ui.FACE_REGULAR))
+            v.space()
+            write(mut v, "key", i.key, words(if i.off { DEAD } else { FAINT }, 12.0, ui.FACE_REGULAR))
+        }
+    }
+}

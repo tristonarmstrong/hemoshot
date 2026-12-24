@@ -11,13 +11,14 @@ bloodshot: screenshots, annotation, and screen recording
   bloodshot scroll                select an area, scroll it, and get one tall picture
   bloodshot window                select a window in the desktop dialog
   bloodshot edit [FILE]           open the image editor
-  bloodshot record [stop|pause|discard]
+  bloodshot record [stop|pause|restart|discard]
   bloodshot video [FILE]          open the video editor
   bloodshot text FILE             print the text in an image
   bloodshot qr FILE               print the QR codes in an image
   bloodshot history               open the history window
   bloodshot settings              open the settings window
   bloodshot hotkeys install|remove
+  bloodshot extension install|remove|status
   bloodshot --version
 """
 
@@ -34,6 +35,7 @@ bloodshot: screenshots, annotation, and screen recording
     History
     Settings
     Hotkeys { install: bool }
+    Extension { word: str }
     Help
     Version
     Bad { why: str }
@@ -66,8 +68,8 @@ pub fn parse(args: [str]) -> Command {
         "window" => .Window
         "edit" => .Edit { file }
         "record" => match file {
-            "" | "stop" | "pause" | "discard" => .Record { control: file }
-            _ => .Bad { why: "record accepts stop, pause or discard" }
+            "" | "stop" | "pause" | "restart" | "discard" => .Record { control: file }
+            _ => .Bad { why: "record accepts stop, pause, restart or discard" }
         }
         "video" => .Video { file }
         "text" => if file == "" { .Bad { why: "text needs a file" } } else { .Text { file } }
@@ -78,6 +80,10 @@ pub fn parse(args: [str]) -> Command {
             "install" => .Hotkeys { install: true }
             "remove" => .Hotkeys { install: false }
             _ => .Bad { why: "hotkeys needs install or remove" }
+        }
+        "extension" => match file {
+            "install" | "remove" | "status" => .Extension { word: file }
+            _ => .Bad { why: "extension needs install, remove or status" }
         }
         "help" | "--help" | "-h" => .Help
         "--version" => .Version

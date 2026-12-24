@@ -1,0 +1,8 @@
+{
+  "uuid": "bloodshot@klectr.dev",
+  "name": "bloodshot",
+  "description": "Gives the pointer and the clicks to the bloodshot recorder, and shows a menu in the top bar while it records. It never reads the keyboard.",
+  "url": "https://github.com/tristonarmstrong/bloodshot",
+  "version": 1,
+  "shell-version": ["51"]
+}

@@ -24,10 +24,14 @@ namespace reel
     Source { source: Source }
     Mic
     System
-    Fps { fps: u32 }
     Format { format: desk.VideoFormat }
     Countdown { seconds: u32 }
     Hide { on: bool }
+    OpenList { list: List }
+    CloseList
+    /// 0 is the default. Other numbers are a place in the list, from 1.
+    ChooseMic { index: u64 }
+    ChooseApp { index: u64 }
     ForgetScreen
     Start
     Cancel
@@ -43,6 +47,15 @@ struct RecorderState {
     pub choices: Choices
     pub area: Option<ScreenArea>
     pub token: str
+    pub sound: SoundChoice = SoundChoice {}
+    pub devices: desk.SoundDevices = desk.SoundDevices {}
+    pub list: Option<List> = .None
+    /// The loop reads the devices again.
+    pub refresh: bool = false
+    pub mic_level: f32 = 0.0
+    pub system_level: f32 = 0.0
+    /// A notification tells how to stop, and the user needs time to read it.
+    pub reading: bool = false
     pub phase: Phase = .Setup
     pub message: str = ""
     /// Recorded before `at_ns`.
@@ -94,13 +107,34 @@ fn RecorderState.update(mut s: RecorderState, m: Msg) {
         }
         .Mic => s.choices.mic = !s.choices.mic
         .System => s.choices.system_audio = !s.choices.system_audio
-        .Fps { fps } => s.choices.fps = fps
         .Format { format } => s.choices.format = format
         .Countdown { seconds } => s.choices.countdown = seconds
         .Hide { on } => s.choices.hide = .Some(on)
+        .OpenList { list } => {
+            s.list = .Some(list)
+            s.refresh = true
+        }
+        .CloseList => s.list = .None
+        .ChooseMic { index } => {
+            if index == 0 { s.sound.mic = "" }
+            else if s.devices.mics.get_view(index - 1) is .Some(device) {
+                s.sound.mic = device.name.clone()
+                s.choices.mic = true
+            }
+            s.list = .None
+        }
+        .ChooseApp { index } => {
+            if index == 0 { s.sound.app = "" }
+            else if s.devices.apps.get_view(index - 1) is .Some(a) {
+                s.sound.app = a.name.clone()
+                s.choices.system_audio = true
+            }
+            s.list = .None
+        }
         .ForgetScreen => s.token = ""
         .Start => if s.phase == .Setup {
             s.phase = .Asking
+            s.list = .None
             s.message = ""
             s.start = true
         }
@@ -141,6 +175,8 @@ fn RecorderState.hear(mut s: RecorderState, n: News) {
                 .Asking => {}
                 .Ready => {
                     s.phase = .Counting
+                    // After Restart, the bar comes back to show the countdown.
+                    if s.choices.countdown > 0 { s.hidden = false }
                     s.until_ns = at_ns + s.choices.countdown.to_u64() * 1_000_000_000
                 }
                 .Recording => s.phase = .Recording
@@ -164,13 +200,18 @@ fn RecorderState.hear(mut s: RecorderState, n: News) {
             s.hidden = false
             s.ask = .None
             s.message = why.clone()
+            // A device can have gone, so read the list again.
+            s.refresh = true
             s.phase = if s.phase == .Leaving { .Over } else { .Setup }
         }
     }
 }
 
 /// How long the desktop needs to take the bar off the screen.
-priv const HIDE_NS: u64 = 350_000_000
+const HIDE_NS: u64 = 350_000_000
+
+/// How long the user can read how to stop, when there is no countdown.
+priv const READ_NS: u64 = 2_000_000_000
 
 /// Ends the countdown and starts the recording.
 fn RecorderState.tick(mut s: RecorderState, now_ns: u64) {
@@ -179,16 +220,17 @@ fn RecorderState.tick(mut s: RecorderState, now_ns: u64) {
     if s.phase == .Counting && s.will_hide() {
         s.hidden = true
         s.phase = .Hiding
-        s.until_ns = now_ns + HIDE_NS
+        s.until_ns = now_ns + if s.reading && s.choices.countdown == 0 { READ_NS } else { HIDE_NS }
     } else if s.phase == .Counting || s.phase == .Hiding {
         // The engine answers with `.Recording`.
         s.until_ns = std.u64.MAX
+        s.reading = false
         s.orders.push(.Go)
     }
 }
 
 const SETUP_W: f32 = 424.0
-const SETUP_H: f32 = 488.0
+const SETUP_H: f32 = 600.0
 const BAR_W: f32 = 376.0
 const BAR_H: f32 = 84.0
 
@@ -199,6 +241,7 @@ fn draw_recorder(id: Win, s: RecorderState, mut v: ui.View<Msg>) {
             if id == .Setup { setup(s, mut v) } else { bar(s, mut v) }
         }
         if id == .Setup && s.phase == .Asking { waiting(mut v) }
+        if id == .Setup && s.list is .Some(list) { sound_list(s, list, mut v) }
     }
     if id == .Setup {
         v.key(.Enter, ui.Mods {}, Msg.Start)
@@ -214,6 +257,13 @@ fn draw_recorder(id: Win, s: RecorderState, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.Cancel)
 }
 
+/// The title of a group.
+priv fn caption(mut v: ui.View<Msg>, name: str) {
+    v.row(name, ui.Box { w: .Fill, h: .Fixed(16.0), align: .End }) { mut v =>
+        write(mut v, "name", name, words(FAINT, 11.0, ui.FACE_SEMIBOLD))
+    }
+}
+
 /// A name on the left and a control on the right.
 @inline
 priv fn line(mut v: ui.View<Msg>, name: str, body: |mut ui.View<Msg>| -> ()) {
@@ -226,26 +276,16 @@ priv fn line(mut v: ui.View<Msg>, name: str, body: |mut ui.View<Msg>| -> ()) {
 
 priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
     let c = s.choices
-    v.col("setup", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 20.0 } }) { mut v =>
+    v.col("setup", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 20.0 } }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
             write(mut v, "title", "Record", words(INK, 15.0, ui.FACE_SEMIBOLD))
         }
+        caption(mut v, "Picture")
         v.row("sources", ui.Box { w: .Fill, h: .Fixed(80.0), gap: 8.0 }) { mut v =>
             source_card(s, mut v, .Screen, "Screen", .Screen, "")
             source_card(s, mut v, .Window, "Window", .Window, "")
             let size = if s.area is .Some(a) { "${a.w} x ${a.h}" } else { "" }
             source_card(s, mut v, .Area, "Area", .Area, size)
-        }
-        v.row("sound", ui.Box { w: .Fill, h: .Fixed(36.0), gap: 8.0 }) { mut v =>
-            word_button(mut v, "mic", "Microphone", .Some(.Mic), Look { w: 188.0, kind: if c.mic { .On } else { .Soft } }, Msg.Mic)
-            v.describe_switch(c.mic)
-            word_button(mut v, "system", "System sound", .Some(if c.system_audio { .Sound } else { .Mute }), Look { w: 188.0, kind: if c.system_audio { .On } else { .Soft } }, Msg.System)
-            v.describe_switch(c.system_audio)
-        }
-        line(mut v, "Frames per second") { mut v =>
-            let items: Vec<Pick<Msg>> = []
-            for n in [15u32, 24, 30, 60] { items.push(Pick<Msg> { name: "$n", on: c.fps == n, msg: Msg.Fps { fps: n } }) }
-            segments(mut v, "fps", 46.0, items)
         }
         line(mut v, "Format") { mut v =>
             segments(mut v, "format", 94.0, [
@@ -253,6 +293,9 @@ priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
                 Pick<Msg> { name: "WebM", on: c.format == .Webm, msg: Msg.Format { format: .Webm } },
             ])
         }
+        caption(mut v, "Sound")
+        sound_rows(s, mut v)
+        caption(mut v, "While recording")
         line(mut v, "Countdown") { mut v =>
             let items: Vec<Pick<Msg>> = []
             for n in [0u32, 3, 5, 10] { items.push(Pick<Msg> { name: if n == 0 { "Off" } else { "$n s" }, on: c.countdown == n, msg: Msg.Countdown { seconds: n } }) }
@@ -279,9 +322,11 @@ priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
 /// An error, or a word about the saved screen.
 priv fn note(s: RecorderState, mut v: ui.View<Msg>) {
     v.row("note", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
-        if s.message != "" {
+        let problem = if s.message != "" { s.message.clone() } else { sound_warning(s) }
+        if problem != "" {
             icon(mut v, "warn", .Warn, rgb(ROSE, 1.0))
-            v.text_box("message", s.message, .Fill, .Hug, v.style(words(ROSE, 12.0, ui.FACE_REGULAR)))
+            // A long sentence takes a second line.
+            v.col("words", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("message", problem, v.style(words(ROSE, 12.0, ui.FACE_REGULAR))) }
         } else if s.token != "" {
             write(mut v, "same", if s.source() == .Window { "Records the same window as last time." } else { "Records the same screen as last time." }, words(FAINT, 12.0, ui.FACE_REGULAR))
             v.space()

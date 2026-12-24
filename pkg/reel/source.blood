@@ -1,0 +1,282 @@
+/// The frames of the recording in the order of the output. One `ffmpeg` decodes each piece in sequence, and the one
+/// for the next piece starts early, so a cut needs no wait. The preview and the export use the same frames.
+namespace reel
+
+/// What a decoder needs to know about the recording and the picture.
+@derive(Eq) struct Reading {
+    pub path: str = ""
+    /// The color matrix of the video, for the `scale` filter.
+    pub matrix: str = "bt709"
+    pub fps: f64 = 30.0
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+fn Reading.size(r: Reading) -> u64 { r.w.to_u64() * r.h.to_u64() * 4 }
+
+/// A fast piece does not need each frame. The sieve lets through the frames near the ones that the output shows. It
+/// uses full numbers, so `ffmpeg` and this program agree on each frame. `n` counts from the first frame of the run.
+@derive(Copy, Eq, Show) struct Sieve { pub on: bool = false, pub offset: u64 = 0, pub step: u64 = 1, pub width: u64 = 1 }
+
+priv const PPM: u64 = 1_000_000
+
+fn Sieve.takes(s: Sieve, n: u64) -> bool { !s.on || (n * PPM + s.offset) % s.step < s.width }
+
+/// The filter for `ffmpeg`, with a comma at its end, or an empty text.
+fn Sieve.filter(s: Sieve) -> str {
+    if !s.on { return "" }
+    "select='lt(mod(n*$PPM+${s.offset}\\,${s.step})\\,${s.width})',"
+}
+
+/// The output frames `from` up to, but not with, `end`, which one piece fills.
+@derive(Copy, Eq, Show) struct Run {
+    /// The id of the piece.
+    pub piece: u64 = 0
+    pub from: u64 = 0
+    pub end: u64 = 0
+    /// The first frame of the source.
+    pub first: u64 = 0
+    pub sieve: Sieve = Sieve {}
+}
+
+/// The frame of the source that output frame `n` shows. `None` if the output is empty.
+fn wanted_frame(t: film.Timeline, n: u64, fps: f64) -> Option<u64> {
+    if t.place(film.sample_us(n, fps)) is .Some(at) { .Some(t.source_frame(at)) } else { .None }
+}
+
+/// Splits the output from frame `start` into runs. `fps` is the frame rate of the output.
+fn runs_of(t: film.Timeline, start: u64, fps: f64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for s in t.slots {
+        let from = std.num.max(film.first_frame(s.from_us, fps), start)
+        let end = std.num.max(film.first_frame(s.end_us, fps), if out.is_empty() && s.end_us == t.length_us { from + 1 } else { 0 })
+        if end <= from { continue }
+        let .Some(first) = wanted_frame(t, from, fps) else { continue }
+        let r = Run { piece: s.id, from, end, first }
+        r.sieve = sieve_for(t, r, s.speed * t.source.fps / fps, fps)
+        out.push(r)
+    }
+    out
+}
+
+/// `step` is the number of source frames for each output frame.
+priv fn sieve_for(t: film.Timeline, r: Run, step: f64, fps: f64) -> Sieve {
+    if step < 3.0 { return Sieve {} }
+    // A frame passes if it is at most this much too early or too late.
+    let slack: f64 = 0.1
+    let .Some(at) = t.place(film.sample_us(r.from, fps)) else { return Sieve {} }
+    if at.part != .Play { return Sieve {} }
+    let exact = at.source_us.to_f64() * t.source.fps / PPM.to_f64() - r.first.to_f64()
+    let s = Sieve {
+        on: true
+        offset: ((1.0 + slack - std.f64.clamp(exact, 0.0, 1.0)) * PPM.to_f64()).to_u64()
+        step: (step * PPM.to_f64()).round().to_u64()
+        width: ((1.0 + slack * 2.0) * PPM.to_f64()).to_u64()
+    }
+    // Each frame that the output shows must pass. A wrong frame could show what a hidden region covers.
+    for n in r.from..r.end {
+        let .Some(want) = wanted_frame(t, n, fps) else { return Sieve {} }
+        if want < r.first || !s.takes(want - r.first) { return Sieve {} }
+    }
+    s
+}
+
+/// The command that writes the frames from `first` as raw pixels. `-noaccurate_seek` gives the frames before the seek
+/// time too, so the `fps` filter finds the picture that a still screen shows at this time.
+fn reading_argv(r: Reading, first: u64, sieve: Sieve) -> Vec<str> {
+    let at = decimals(first.to_f64() / r.fps, 6)
+    let filter = "fps=${decimals(r.fps, 6)}:start_time=0,${sieve.filter()}scale=${r.w}:${r.h}:in_color_matrix=${r.matrix},format=rgba"
+    ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-noaccurate_seek", "-ss", at, "-i", "file:${r.path}", "-map", "0:v:0"
+        , "-an", "-sn", "-fps_mode", "passthrough", "-vf", filter, "-f", "rawvideo", "pipe:1"]
+}
+
+/// A number with a fixed count of decimals.
+fn decimals(x: f64, count: u64) -> str {
+    let unit: u64 = 1
+    for _ in 0..count { unit = unit * 10 }
+    let n = (std.f64.max(x, 0.0) * unit.to_f64() + 0.5).to_u64()
+    if count == 0 { return "$n" }
+    let f = "${n % unit}"
+    while f.len() < count { f = "0$f" }
+    "${n / unit}.$f"
+}
+
+/// Starts a program. Its error output goes away, because the user gets a sentence of this app.
+fn start_child(argv: Vec<str>, stdin: std.sys.StdinMode, move out: std.sys.Stream, move err: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { desk.Error } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = stdin
+    o.stdout = move out
+    o.stderr = move err
+    std.sys.spawn_io(cmd, o) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail desk.Error.Missing { program: argv[0].clone() }
+        std.sys.IoError { kind, .. } => fail desk.Error.Failed { program: argv[0].clone(), message: kind.message() }
+    }
+}
+
+/// One decoder that runs.
+linear struct Decoder {
+    priv child: std.sys.IoChild
+    pub run: Run
+    /// The position of the next frame that comes, from the start of the run.
+    priv next: u64
+    /// Bytes of the next frame that came too early.
+    priv early: std.bytes.Bytes
+    /// The frame that comes in now.
+    priv work: std.bytes.Bytes
+}
+
+/// What a read gave.
+@derive(Copy, Eq, Show) enum Got { Frame, End, Failed }
+
+fn open_decoder(r: Reading, run: Run) -> Decoder needs { std.sys.Process } fails { desk.Error } {
+    let child = start_child(reading_argv(r, run.first, run.sieve), .Null, std.sys.Stream.Capture, std.sys.Stream.Null)?
+    Decoder { child: move child, run, next: 0, early: std.bytes.Bytes.new(), work: std.bytes.Bytes.new() }
+}
+
+fn Decoder.close(move d: Decoder) needs { std.sys.Process } {
+    let Decoder { child, .. } = move d
+    child.abort()
+}
+
+/// Reads one frame of `size` bytes into `into`. If there is none, `into` stays.
+priv fn Decoder.read(mut d: Decoder, mut into: std.bytes.Bytes, size: u64) -> Got {
+    d.work.clear()
+    d.work.reserve(size + 65_536)
+    d.work.push_bytes(d.early.view_of())
+    d.early.clear()
+    while d.work.len() < size {
+        let n = d.child.read_stdout_some(mut d.work) catch { std.sys.IoError { .. } => return .Failed }
+        if n == 0 { return d.how_it_ended() }
+    }
+    d.early.push_bytes(d.work.view_of()[size..])
+    d.work.truncate(size)
+    std.mem.swap(mut into, mut d.work)
+    .Frame
+}
+
+/// The end of the pictures is not a failure, but a program that died is one.
+priv fn Decoder.how_it_ended(mut d: Decoder) -> Got {
+    let end = d.child.wait_within(2_000_000_000) catch { std.sys.IoError { .. } => return .Failed }
+    if end is .Some(.Code { code }) && code == 0 { .End } else { .Failed }
+}
+
+/// Reads up to the frame `want` of the source, or the last one before it. `held` is the frame in `into` now.
+fn Decoder.read_to(mut d: Decoder, want: u64, mut into: std.bytes.Bytes, mut held: Option<u64>, size: u64) -> Got {
+    loop {
+        while !d.run.sieve.takes(d.next) { d.next += 1 }
+        let coming = d.run.first + d.next
+        if held is .Some(_) && coming > want { return .Frame }
+        let got = d.read(mut into, size)
+        if got != .Frame { return got }
+        held = .Some(coming)
+        d.next += 1
+    }
+}
+
+/// The frames of a part of the output. Close it at the end.
+linear struct Projector {
+    pub reading: Reading
+    priv fps: f64
+    priv runs: Vec<Run>
+    /// The next run that has no decoder yet.
+    priv coming: u64 = 0
+    /// The decoder of the present run is the first one.
+    priv decoders: Vec<Decoder>
+    /// The present frame, its number in the source and its piece.
+    pub frame: std.bytes.Bytes
+    priv held: Option<u64> = .None
+    priv piece: u64 = 0
+}
+
+/// How early the decoder for the next piece starts.
+priv const EARLY_S: f64 = 1.5
+priv const MOST_DECODERS: u64 = 3
+
+fn open_projector(r: Reading, t: film.Timeline, start: u64, fps: f64) -> Projector {
+    Projector { reading: r.clone(), fps, runs: runs_of(t, start, fps), decoders: Vec.new_linear<Decoder>(), frame: std.bytes.Bytes.new() }
+}
+
+fn Projector.close(move p: Projector) needs { std.sys.Process } {
+    let Projector { decoders, .. } = move p
+    std.Vec.drain_with(move decoders) { move d => d.close() }
+}
+
+/// Starts the decoders that output frame `n` needs, and the ones that it needs soon.
+priv fn Projector.prepare(mut p: Projector, n: u64) needs { std.sys.Process } fails { desk.Error } {
+    let soon = n + (p.fps * EARLY_S).to_u64()
+    while p.coming < p.runs.len() && p.runs[p.coming].from <= soon && p.decoders.len() < MOST_DECODERS {
+        p.decoders.push_linear(open_decoder(p.reading, p.runs[p.coming])?)
+        p.coming += 1
+    }
+}
+
+/// Closes the decoders of the pieces before output frame `n`.
+priv fn Projector.leave(mut p: Projector, n: u64) needs { std.sys.Process } {
+    while p.decoders.len() > 0 && p.decoders[0].run.end <= n {
+        match move p.decoders.try_remove(0) {
+            .Some(d) => d.close()
+            .None => return
+        }
+    }
+}
+
+/// Puts the picture for output frame `n` in `frame`. `want` is its number in the source. The numbers `n` only grow.
+/// Near the end of a recording, the sound can be longer than the pictures. Then the last picture stays.
+fn Projector.show(mut p: Projector, n: u64, want: u64) needs { std.sys.Process } fails { desk.Error } {
+    p.leave(n)
+    p.prepare(n)?
+    if p.decoders.len() == 0 { return }
+    let run = p.decoders[0].run
+    if run.piece != p.piece {
+        p.piece = run.piece
+        p.held = .None
+    }
+    if p.held is .Some(h) && h >= want { return }
+    let size = p.reading.size()
+    let got = p.decoders[0].read_to(want, mut p.frame, mut p.held, size)
+    if got == .Failed { fail desk.Error.Failed { program: "ffmpeg", message: "it stopped while it read the video" } }
+    if got == .End {
+        if p.held is .None { p.find_last(want)? }
+        p.held = .Some(std.u64.MAX)
+    }
+}
+
+/// How far before a missing frame the last picture can be, in seconds.
+priv const LOOK_BACK_S: f64 = 3.0
+
+/// Finds the last picture before the frame `want`, which the recording does not have. Without one, the frame is black.
+priv fn Projector.find_last(mut p: Projector, want: u64) needs { std.sys.Process } fails { desk.Error } {
+    let first = want.saturating_sub((p.reading.fps * LOOK_BACK_S).to_u64())
+    let d = open_decoder(p.reading, Run { first })?
+    let size = p.reading.size()
+    let _ = d.read_to(want, mut p.frame, mut p.held, size)
+    d.close()
+    if p.held is .Some(_) { return }
+    p.frame.clear()
+    p.frame.resize(size, 0)
+    for i in 0..size / 4 { p.frame.set(i * 4 + 3, 255) }
+}
+
+/// The frame `want` of the source alone.
+fn single_frame(r: Reading, want: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { desk.Error } {
+    let p = Projector { reading: r.clone(), fps: r.fps, runs: [Run { piece: 1, from: 0, end: 1, first: want }], decoders: Vec.new_linear<Decoder>(), frame: std.bytes.Bytes.new() }
+    let got = try p.show(0, want)
+    let frame = std.mem.replace(mut p.frame, std.bytes.Bytes.new())
+    p.close()
+    got?
+    frame
+}
+
+/// The size to decode for an output of `out_w` by `out_h`, so that the picture needs no larger pixels than it shows.
+/// A zoom needs more pixels.
+fn reading_size(p: film.Project, out_w: u32, out_h: u32) -> (u32, u32) {
+    let l = p.layout(out_w, out_h)
+    let c = p.shown()
+    let level: f64 = 1.0
+    for z in p.zooms { level = std.f64.max(level, z.style.level.to_f64()) }
+    let k = std.f64.max(l.pic_w.to_f64() / c.w.to_f64(), l.pic_h.to_f64() / c.h.to_f64()) * level
+    if k > 0.8 { return (p.source.w, p.source.h) }
+    (even((p.source.w.to_f64() * k).to_f32()), even((p.source.h.to_f64() * k).to_f32()))
+}

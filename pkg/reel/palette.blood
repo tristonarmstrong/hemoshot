@@ -1,0 +1,96 @@
+/// The colors and the gradients that the window offers. They are our own.
+namespace reel
+
+fn color_of(c: u32) -> film.Color { film.Color { r: (c >> 16).to_u8(), g: (c >> 8 & 0xff).to_u8(), b: (c & 0xff).to_u8() } }
+
+fn color_word(c: film.Color) -> u32 { (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32() }
+
+const SWATCHES: [u32; 12] = [0x000000, 0xffffff, 0x2b2d3a, 0x8a8f9c, 0xe5484d, 0xf08a3c, 0xf2c14e, 0x4cb782, 0x2f9e9e, 0x3f7de0, 0x7a5cd6, 0xd65c9e]
+
+/// `1a2b3c`.
+fn hex_text(c: film.Color) -> str { std.enc.hex_str([c.r, c.g, c.b]) }
+
+/// Reads `1a2b3c`, `#1a2b3c` or `abc`.
+fn parse_hex(text: str) -> Option<film.Color> {
+    let t = text.trim()
+    if t.starts_with("#") { t = t[1..].trim() }
+    if t.len() != 6 && t.len() != 3 { return .None }
+    let word: u32 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let digit: u8 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        word = word << 4 | digit.to_u32()
+        if t.len() == 3 { word = word << 4 | digit.to_u32() }
+    }
+    .Some(color_of(word))
+}
+
+priv fn blend(shape: film.Shape, angle: f32, colors: [u32]) -> film.Gradient {
+    let last = (colors.len() - 1).to_f32()
+    let stops: Vec<film.Stop> = []
+    for i in 0..colors.len() { stops.push(film.Stop { at: i.to_f32() / last, color: color_of(colors[i]) }) }
+    film.Gradient { shape, angle, stops }
+}
+
+/// The gradients to start from, 8 in a row.
+fn gradients() -> Vec<film.Gradient> {
+    [
+        blend(.Linear, 45.0, [0x5e5ce6, 0xff6482]), blend(.Linear, 45.0, [0x3a7bd5, 0x3ad5c0]), blend(.Linear, 45.0, [0xf6734a, 0xf7c65b])
+        blend(.Linear, 45.0, [0x8f5cf0, 0x4aa8ff]), blend(.Linear, 45.0, [0x1f9d73, 0xb5e36a]), blend(.Linear, 45.0, [0xe0457b, 0xf7a072])
+        blend(.Linear, 90.0, [0x20243a, 0x4c5a86]), blend(.Linear, 90.0, [0x101014, 0x3a3a44]), blend(.Linear, 60.0, [0x2b1a5a, 0xa03c9c, 0xff9466])
+        blend(.Linear, 60.0, [0x0d3b4f, 0x1f8a8f, 0xd6f0b0]), blend(.Linear, 90.0, [0xf7ede2, 0xe8c7b0]), blend(.Linear, 45.0, [0xe4ecf7, 0xb4c6e4])
+        blend(.Radial, 0.0, [0x6a7cff, 0x1c1f45]), blend(.Radial, 0.0, [0xffb36a, 0x8c2f4c]), blend(.Angular, 0.0, [0xff6b6b, 0xffd56b, 0x6bd5a0, 0x6b9dff, 0xff6b6b])
+        blend(.Angular, 90.0, [0x2a2f4a, 0x7f8ff0, 0x2a2f4a])
+    ]
+}
+
+/// A frame around the picture that was plain gets some space, or the background would not show.
+fn with_space(old: film.Frame, fill: film.Fill) -> film.Frame {
+    let f = old.clone()
+    if fill != .None && f.padding == 0.0 && f.fill == .None && f.aspect == .Original {
+        f.padding = 0.08
+        if f.radius == 0.0 { f.radius = 0.02 }
+        if f.shadow == 0.0 { f.shadow = 0.4 }
+    }
+    f.fill = fill
+    f
+}
+
+// ---- The stops of a gradient
+
+/// Moves a stop. It gives the new number of the stop, because the stops stay in the order of their places.
+fn move_stop(g: film.Gradient, i: u64, at: f32) -> (film.Gradient, u64) {
+    let new = g.clone()
+    let s = film.Stop { at, ..g.stops[i] }
+    let _ = new.stops.try_remove(i)
+    let to: u64 = 0
+    while to < new.stops.len() && (new.stops[to].at < at || (new.stops[to].at == at && to < i)) { to += 1 }
+    new.stops.insert(to, s) catch { std.NotFound => new.stops.push(s) }
+    (new, to)
+}
+
+priv fn middle(a: u8, b: u8) -> u8 { ((a.to_u32() + b.to_u32()) / 2).to_u8() }
+
+/// Adds a stop in the largest space, with the color of that place.
+fn add_stop(g: film.Gradient) -> (film.Gradient, u64) {
+    let new = g.clone()
+    let best: u64 = 0
+    for i in 0..g.stops.len() - 1 { if g.stops[i + 1].at - g.stops[i].at > g.stops[best + 1].at - g.stops[best].at { best = i } }
+    let (a, b) = (g.stops[best], g.stops[best + 1])
+    let color = film.Color { r: middle(a.color.r, b.color.r), g: middle(a.color.g, b.color.g), b: middle(a.color.b, b.color.b) }
+    let stop = film.Stop { at: (a.at + b.at) / 2.0, color }
+    new.stops.insert(best + 1, stop) catch { std.NotFound => new.stops.push(stop) }
+    (new, best + 1)
+}
+
+/// The same colors in the other direction.
+fn flip_stops(g: film.Gradient) -> film.Gradient {
+    let new = g.clone()
+    new.stops.clear()
+    let n = g.stops.len()
+    for i in 0..n {
+        let s = g.stops[n - 1 - i]
+        new.stops.push(film.Stop { at: 1.0 - s.at, color: s.color })
+    }
+    new
+}

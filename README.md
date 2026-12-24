@@ -1,68 +1,234 @@
-# bloodshot
+<div align="center">
 
-Screenshots, annotation, and screen recording for Linux, written in [Blood](https://github.com/anomalyco/blood).
-It is made for GNOME on Wayland.
+<img src="data/bloodshot.svg" width="128" alt="bloodshot logo">
 
-## Build
+<h1>bloodshot</h1>
+
+<p>Screenshots, annotation and screen recording for GNOME on Wayland.</p>
+
+<p>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Linux-333333?style=flat-square" alt="Platform: Linux"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/desktop-GNOME%20Wayland-4a86cf?style=flat-square" alt="Desktop: GNOME on Wayland"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Blood%200.0.19-b3261e?style=flat-square" alt="Built with Blood 0.0.19"></a>
+</p>
+
+<p>
+  <a href="#quick-start"><strong>Install</strong></a> ·
+  <a href="docs/">Documentation</a> ·
+  <a href="https://github.com/tristonarmstrong/bloodshot/issues">Report a bug</a>
+</p>
+
+<img src="docs/readme/video-editor.webp" width="100%" alt="Video editor with a preview, a side panel and a timeline with a zoom">
+
+</div>
+
+[Features](#features) · [Quick start](#quick-start) · [Build](#build-from-source) · [FAQ](#faq) · [Limits](#limits) · [Contributing](#contributing)
+
+## About
+
+bloodshot takes screenshots, adds annotations to them, records the screen and edits the recordings.
+It is for people who use GNOME on Wayland.
+It is written in [Blood](https://github.com/anomalyco/blood).
+It is light and easy to compile: no Rust, Qt, GTK or CMake.
+
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/readme/image-editor.webp" width="100%" alt="Image editor with an arrow, a box, text, numbered steps, a highlight and blurred lines on a demo picture">
+      <p><strong>Image editor</strong><br>Draw arrows, lines, boxes, ellipses, pen lines, text and numbered steps. Highlight, pixelate, blur, focus, crop and add a backdrop.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/export-panel.webp" width="100%" alt="Export panel with format, quality, size, frame rate and file size choices">
+      <p><strong>Export</strong><br>Save MP4 (H.264 or HEVC), WebM or GIF. Set the quality, the size and the largest file size.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><img src="docs/readme/recorder-setup.webp" width="60%" alt="Recorder setup window with picture, format, sound and countdown choices"></p>
+      <p><strong>Screen recording</strong><br>Record a screen, a window or an area at 30 frames per second. Add the microphone, the system sound or the sound of one program.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/readme/settings.webp" width="100%" alt="Settings window with the capture choices">
+      <p><strong>Settings</strong><br>Set the folders, file names, formats, shortcuts, text language and upload server.</p>
+    </td>
+  </tr>
+</table>
+
+- **Screenshots.** Capture all monitors, an area or a window, with an optional delay.
+- **Scroll capture.** Scroll a page and get one tall picture.
+- **Video editor.** Trim, split, crop and change the speed. Add zooms, a background frame and music. Hide parts of the picture.
+- **Projects.** Save the annotations and change them later. Export PNG, JPEG or WebP.
+- **Text and QR codes.** Read them from a picture.
+- **History.** Find your screenshots, recordings and projects.
+- **Upload.** Send a capture to your own XBackBone server.
+
+## Quick start
+
+bloodshot has no release download. You build and install it from the source.
+First install the [requirements](#build-from-source).
 
 ```sh
-./build.sh        # builds both parts, one after the other
-./install.sh      # builds and installs to ~/.local; ./install.sh --remove removes it
+git clone https://github.com/tristonarmstrong/bloodshot.git
+cd bloodshot
+./install.sh                  # builds and installs to ~/.local, without sudo
+bloodshot hotkeys install     # adds the GNOME shortcuts
+bloodshot area                # select an area
 ```
 
-bloodshot is one app with two parts. You can build and install each part separately:
+If the shell does not find `bloodshot`, add `~/.local/bin` to your `PATH`.
+GNOME can ask for permission at the first capture and the first recording.
 
-| Part | Content | First build | Command |
-|---|---|---|---|
-| core | Screenshots, image editor, history, settings | 15 seconds, 1.4 GB of memory | `./build.sh core`, `./install.sh core` |
-| recorder | Screen recording and the video editor | 10 seconds, 1.0 GB of memory | `./build.sh recorder`, `./install.sh recorder` |
+### Shortcuts
 
-The core works without the recorder. Then it hides the recording buttons and settings.
-`./install.sh --remove recorder` removes only the recorder. After you add or remove it, run `bloodshot hotkeys install` again.
+| Keys | Function |
+|---|---|
+| Ctrl+Shift+3 | Capture the screen |
+| Ctrl+Shift+4 | Select an area |
+| Ctrl+Shift+5 | Record. Press it again to stop. |
+| Ctrl+Shift+Alt+P | Pause the recording |
+| Ctrl+Shift+Alt+R | Delete the recording and start again |
 
-You need `blood` 0.0.19, Clang 16 or newer, and some development headers. `build.sh` lists the missing ones.
-Those numbers are from an 8-core Apple Silicon computer, without the download. A later build is faster.
-`build.sh` downloads one prebuilt file, `wgpu-native`, and checks its checksum.
+You can change the shortcuts in the settings.
 
-These programs are optional. bloodshot starts them when you use the function:
+### Commands
+
+| Command | Function |
+|---|---|
+| `bloodshot area [--delay N]` | Select an area. Then copy, save, edit, read the text, record or scroll. |
+| `bloodshot screen [--delay N]` | Capture all monitors |
+| `bloodshot scroll` | Select an area, scroll it and get one tall picture |
+| `bloodshot window` | Select a window in the desktop dialog |
+| `bloodshot edit [FILE]` | Annotate a picture or open a project |
+| `bloodshot record` | Record. A second `record` stops the recording. |
+| `bloodshot record stop\|pause\|restart\|discard` | Control the recording |
+| `bloodshot video [FILE]` | Edit and export a video |
+| `bloodshot text FILE`, `bloodshot qr FILE` | Print the text or the QR codes |
+| `bloodshot history`, `bloodshot settings` | Open the history or the settings |
+| `bloodshot hotkeys install\|remove` | Add or remove the GNOME shortcuts |
+| `bloodshot extension install\|remove\|status` | Add, remove or show the GNOME extension |
+
+### GNOME extension
+
+The extension is optional and needs GNOME Shell 51. It gives two things:
+
+- **Editable pointer.** bloodshot saves the pointer and the clicks apart from the picture. You change them in the video editor. The pointer shows in the exported video.
+- **Menu in the top bar.** It shows while you record. A setting keeps it there all the time.
+
+```sh
+bloodshot extension install
+```
+
+Then log out and log in again. The extension never reads the keyboard.
+Without the extension, the pointer is always in the picture.
+
+The pointer data is in `~/.local/share/bloodshot/pointer`. It stays with its video after a new name or a move.
+When a recording starts, bloodshot removes data that is more than 90 days old and has no video.
+
+### Optional programs
+
+bloodshot starts these programs when you use the function:
 
 | Function | Program |
 |---|---|
 | Clipboard | `wl-copy` |
 | Recording | `gst-launch-1.0` with the PipeWire, openh264 and libav plugins |
+| Sound devices and level meters | `pw-dump`, `pw-cli`, `setpriv`, and the GStreamer PulseAudio and level plugins |
+| Do not disturb | `gsettings` |
 | Video editor | `ffmpeg`, `ffprobe`, `ffplay` |
 | Text recognition | `tesseract` and its language data |
 | Upload | `curl` |
 
-## Use
+### Remove
 
-| Command | Function |
-|---|---|
-| `bloodshot area` | Select an area. Then copy, save, edit, read the text, record, or scroll. |
-| `bloodshot screen [--delay N]` | Capture all monitors |
-| `bloodshot scroll` | Select an area, scroll the page, and get one tall picture |
-| `bloodshot window` | Select a window in the desktop dialog |
-| `bloodshot edit [FILE]` | Annotate a picture or open a project |
-| `bloodshot record` | Record a screen, a window or an area. A second `record` stops it. |
-| `bloodshot record stop\|pause\|discard` | Control the running recording |
-| `bloodshot video [FILE]` | Trim, crop, change the speed, and export |
-| `bloodshot text FILE`, `bloodshot qr FILE` | Print the text or the QR codes |
-| `bloodshot history`, `bloodshot settings` | Open the history or the settings |
-| `bloodshot hotkeys install\|remove` | Add or remove the GNOME shortcuts |
+```sh
+./install.sh --remove             # removes bloodshot; your pictures and settings stay
+./install.sh --remove recorder    # removes only the recorder
+```
 
-The shortcuts are Ctrl+Shift+3 (screen), Ctrl+Shift+4 (area) and Ctrl+Shift+5 (record). Change them in the settings.
+Run `bloodshot extension remove` before you remove bloodshot, if you installed the extension.
 
-GNOME can ask for permission at the first capture and the first recording.
+## Build from source
+
+Requirements:
+
+- `blood` 0.0.19
+- Clang 16 or newer
+- `curl`, `unzip` and `sha256sum`
+- Development files for `wayland-client`, `xkbcommon`, `xcb`, `xcb-randr`, `harfbuzz`, `freetype2`, `fontconfig` and `dbus-1`
+
+`build.sh` lists the missing files and the package names for Fedora, Debian and Arch.
+It downloads one prebuilt library, `wgpu-native`, and checks its checksum.
+
+```sh
+./build.sh             # builds both parts, one after the other
+./build.sh core        # or only one part
+./build.sh recorder
+```
+
+bloodshot is one app. Its two parts build separately, so each build stays small:
+
+| Part | Content | Time from an empty cache | Peak memory |
+|---|---|---|---|
+| core | Screenshots, image editor, history, settings | 9.5 s | 1.99 GB |
+| recorder | Screen recording and video editor | 13.5 s | 1.76 GB |
+
+We measured this on an Apple M1 Pro computer that runs Linux. A later build is faster.
+
+The core works without the recorder. Then it hides the recording functions.
+Use `./install.sh core` or `./install.sh recorder` to install one part. The recorder needs the core.
+After you add or remove the recorder, run `bloodshot hotkeys install` again.
+
+## FAQ
+
+<details>
+<summary>The extension does not work after the installation. Why?</summary>
+
+GNOME finds a new extension only after a login. Log out and log in again.
+Run `bloodshot extension status` to see its state.
+
+</details>
+
+<details>
+<summary>Why does my video have no pointer data?</summary>
+
+bloodshot saves pointer data only for its own recordings, and only with the GNOME extension.
+
+</details>
+
+<details>
+<summary>Which window gives the pointer data when two windows have the same size?</summary>
+
+bloodshot takes the window of that size that you used last.
+
+</details>
 
 ## Limits
 
 - The area selection covers one monitor.
-- There is no tray icon or webcam picture.
-- Scroll capture works downward only. Move its small window out of the area before you scroll.
+- There is no webcam picture.
+- Scroll capture goes down only. Move its small window out of the area before you scroll.
+- The extension supports only GNOME Shell 51. It does not work at the lock screen.
 - X11 is not tested.
+- We ran the build only on aarch64. `build.sh` also accepts x86_64.
 
-## Code
+## Contributing
 
-`docs/spec.md` has the scope. `docs/architecture.md` has the packages and the tests.
-`pkg/ui`, `pkg/image`, `pkg/abi` and `pkg/verify` are copies from Blood 0.0.19, with small changes in `pkg/ui`.
-Their licence is `pkg/ui/LICENSE-blood`.
+Report bugs and ideas in [Issues](https://github.com/tristonarmstrong/bloodshot/issues).
+Read [docs/spec.md](docs/spec.md) for the scope and [docs/architecture.md](docs/architecture.md) for the packages and the tests.
+Run the tests of the package that you change. Use `tools/b`, which limits the memory of Blood:
+
+```sh
+tools/b test pkg/editor/
+tools/lab-test pkg/reel/
+```
+
+## Acknowledgments
+
+- `pkg/ui`, `pkg/image`, `pkg/abi` and `pkg/verify` are copies from [Blood](https://github.com/anomalyco/blood) 0.0.19, with changes in `pkg/ui`. Their license is [MIT](pkg/ui/LICENSE-blood).
+- [wgpu-native](https://github.com/gfx-rs/wgpu-native) draws the windows.
+
+## License
+
+bloodshot has no license file yet. The copied Blood packages keep their [MIT license](pkg/ui/LICENSE-blood).

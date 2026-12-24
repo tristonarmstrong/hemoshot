@@ -1,0 +1,88 @@
+/// The changes of the zooms and of the hidden regions.
+namespace film
+
+/// Add a zoom. If other zooms are in its time, it becomes shorter. Gives its id, or `None` if there is no space.
+pub fn Project.add_zoom(mut p: Project, z: Zoom) -> Option<u64> {
+    let id = new_id(p)
+    let new = Zoom { id, ..z }
+    new.clean(p.source.length_ms)
+    // The zoom under the start leaves no space for it, so the new zoom starts after it.
+    for o in p.zooms {
+        if o.start <= new.start && o.end > new.start { new.start = o.end }
+        if o.start > new.start { new.end = std.num.min(new.end, o.start) }
+    }
+    if new.end < new.start + least_zoom(p.source.length_ms) { return .None }
+    p.zooms.push(new)
+    p.zooms.sort_by { a, b => a.start.cmp(b.start) }
+    .Some(id)
+}
+
+pub fn Project.zoom(p: Project, id: u64) -> Option<Zoom> {
+    for z in p.zooms { if z.id == id { return .Some(z) } }
+    .None
+}
+
+/// Replace the zoom with the same id. The zooms beside it limit its time. True if it is different now.
+pub fn Project.set_zoom(mut p: Project, z: Zoom) -> bool {
+    let length = p.source.length_ms
+    for i in 0..p.zooms.len() {
+        if p.zooms[i].id != z.id { continue }
+        let low = if i == 0 { 0u64 } else { p.zooms[i - 1].end }
+        let high = if i + 1 == p.zooms.len() { length } else { p.zooms[i + 1].start }
+        let new = z
+        new.clean(length)
+        let least = least_zoom(length)
+        if high < low + least { return false }
+        new.start = std.num.clamp(new.start, low, high - least)
+        new.end = std.num.clamp(new.end, new.start + least, high)
+        if new == p.zooms[i] { return false }
+        p.zooms[i] = new
+        return true
+    }
+    false
+}
+
+pub fn Project.remove_zoom(mut p: Project, id: u64) -> bool {
+    let n = p.zooms.len()
+    p.zooms.retain { z => z.id != id }
+    p.zooms.len() != n
+}
+
+/// Replace all zooms, for example with the result of `auto_zooms`.
+pub fn Project.set_zooms(mut p: Project, all: Vec<Zoom>) {
+    p.zooms = [Zoom { id: 0, ..z } for z in all]
+    p.clean()
+}
+
+/// Add a hidden region. Gives its id.
+pub fn Project.add_region(mut p: Project, r: Region) -> u64 {
+    let id = new_id(p)
+    let new = Region { id, ..r }
+    new.clean(p.source.length_ms)
+    p.regions.push(new)
+    id
+}
+
+pub fn Project.region_of(p: Project, id: u64) -> Option<Region> {
+    for r in p.regions { if r.id == id { return .Some(r) } }
+    .None
+}
+
+/// Replace the region with the same id. True if it is different now.
+pub fn Project.set_region(mut p: Project, r: Region) -> bool {
+    let new = r
+    new.clean(p.source.length_ms)
+    for old in mut p.regions {
+        if old.id != r.id { continue }
+        if old == new { return false }
+        old = new
+        return true
+    }
+    false
+}
+
+pub fn Project.remove_region(mut p: Project, id: u64) -> bool {
+    let n = p.regions.len()
+    p.regions.retain { r => r.id != id }
+    p.regions.len() != n
+}

@@ -1,0 +1,85 @@
+/// The small pictures of the timeline. They are at fixed places in the recording, in several levels: each level has
+/// two times as many as the one before it. So a cut or a small zoom needs no new pictures.
+namespace reel
+
+priv const FIRST_COUNT: u64 = 16
+/// The most pictures that stay on the GPU.
+const MOST_THUMBS: u64 = 320
+
+/// The number of source frames between two pictures.
+priv fn spacing(c: Clip, level: u64) -> f64 { c.frames().to_f64() / (FIRST_COUNT << level).to_f64() }
+
+/// The level for cells that are `frames` source frames wide.
+fn thumb_level(c: Clip, frames: f64) -> u64 {
+    let level: u64 = 0
+    while level < 16 && spacing(c, level) > frames && spacing(c, level) > 1.0 { level += 1 }
+    level
+}
+
+/// The picture for a source frame.
+fn thumb_for(c: Clip, level: u64, frame: u64) -> Thumb {
+    let step = spacing(c, level)
+    let index = std.num.min((frame.to_f64() / step).to_u64(), (FIRST_COUNT << level) - 1)
+    Thumb { key: (level << 32) | index, frame: std.num.min(((index.to_f64() + 0.5) * step).to_u64(), c.frames() - 1) }
+}
+
+/// One cell of the timeline: its place, its width, and its picture.
+@derive(Copy) struct Cell { pub x: f32, pub w: f32, pub level: u64, pub frame: u64 }
+
+fn CutterState.cell_w(s: CutterState) -> f32 {
+    std.f32.clamp(s.thumb_h() * s.clip.w.to_f32() / std.f32.max(s.clip.h.to_f32(), 1.0), 12.0, 240.0)
+}
+
+/// The cells of a part of the recording that is in the window. `from` is the x of the source time `source_us`.
+fn CutterState.cells(s: CutterState, l: Lane, from: f32, to: f32, source_us: f64, speed: f64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let w = s.cell_w()
+    if !(l.scale > 0.0) || to - from < 3.0 { return out }
+    let frames = w.to_f64() / l.scale * speed * s.clip.fps / 1_000_000.0
+    let level = thumb_level(s.clip, frames)
+    let x = from + std.f32.max(((-TRACK_PAD - from) / w).floor(), 0.0) * w
+    while x < to && x < s.track_w() + TRACK_PAD {
+        let us = source_us + (std.f32.min(x + w / 2.0, (x + to) / 2.0) - from).to_f64() / l.scale * speed
+        let frame = std.num.min((std.f64.max(us, 0.0) * s.clip.fps / 1_000_000.0).to_u64(), s.clip.frames() - 1)
+        out.push(Cell { x, w: std.f32.min(w, to - x), level, frame })
+        x += w
+    }
+    out
+}
+
+/// The cells of a piece, without its freeze.
+fn CutterState.piece_cells(s: CutterState, l: Lane, a: film.Slot) -> Vec<Cell> {
+    s.cells(l, l.x_of(a.play_us), l.x_of(a.hold_us), a.source_from_us.to_f64(), a.speed)
+}
+
+/// The cells of the parts that the trim removed.
+fn CutterState.removed_cells(s: CutterState, l: Lane, a: film.Slot) -> Vec<Cell> {
+    let (lead, tail) = s.removed()
+    let out = s.cells(l, l.x(a.play_us.to_f64() - lead), l.x_of(a.play_us), 0.0, a.speed)
+    if tail > 0.0 { out.append_move(s.cells(l, l.x_of(a.end_us), l.x(a.end_us.to_f64() + tail), a.source_end_us.to_f64(), a.speed)) }
+    out
+}
+
+/// The picture for a cell. If it is not ready, a picture of a lower level takes its place.
+fn CutterState.thumb(s: CutterState, c: Cell) -> ui.ImageId {
+    let level = c.level + 1
+    while level > 0 {
+        level -= 1
+        if s.thumbs.get_cloned(thumb_for(s.clip, level, c.frame).key) is .Some(id) { return id }
+    }
+    ui.ImageId { raw: 0 }
+}
+
+/// All pictures that the window shows now.
+fn CutterState.wanted_thumbs(s: CutterState) -> Vec<Thumb> {
+    let l = s.lane()
+    let all: Vec<Cell> = []
+    for a in s.line.slots { all.append_move(s.piece_cells(l, a)) }
+    if s.sole() is .Some(a) { all.append_move(s.removed_cells(l, a)) }
+    let out: Vec<Thumb> = []
+    for c in all {
+        let t = thumb_for(s.clip, c.level, c.frame)
+        if !out.contains(t) { out.push(t) }
+    }
+    out
+}

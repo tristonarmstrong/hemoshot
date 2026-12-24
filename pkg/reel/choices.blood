@@ -9,16 +9,34 @@ namespace reel
     pub use_area: bool = true
     pub mic: bool = false
     pub system_audio: bool = false
-    pub fps: u32 = 30
     pub format: desk.VideoFormat = .Mp4
     /// The wait before the start: 0, 3, 5 or 10 seconds.
     pub countdown: u32 = 3
     /// Hide the control bar while it records. `.None` hides it for a screen or an area, and not for a window.
     pub hide: Option<bool> = .None
+    pub mono: bool = false
+    pub quality: desk.VideoQuality = .High
+    /// The largest shorter side of the video in pixels. 0 keeps the size.
+    pub max_size: u32 = 0
+    /// Turn off the notification banners while it records.
+    pub quiet: bool = false
+    /// Keep the pointer out of the picture, so that the video editor can change it. It needs our GNOME extension.
+    pub apart: bool = false
+}
+
+/// The sound devices that the user chose. An empty name means the default, and all programs.
+@derive(Eq) pub struct SoundChoice {
+    /// The node name of the microphone.
+    pub mic: str = ""
+    /// The program whose sound to record.
+    pub app: str = ""
 }
 
 pub struct RecordOptions {
     pub choices: Choices = Choices {}
+    pub sound: SoundChoice = SoundChoice {}
+    /// The folder for what the recorder remembers: the encoder, and the note about the banners.
+    pub state_dir: str = ""
     /// The area to record, in pixels of a picture of the desktop.
     pub area: Option<ScreenArea> = .None
     /// The token of the last recording of a screen. With it, the desktop can skip its dialog.
@@ -41,6 +59,7 @@ pub struct Recorded {
     pub restore_token: str = ""
     /// Save these for the next recording.
     pub choices: Choices = Choices {}
+    pub sound: SoundChoice = SoundChoice {}
     /// A problem that did not lose the recording, for example "the disk is full". Empty when all is well.
     pub warning: str = ""
 }

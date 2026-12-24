@@ -130,6 +130,7 @@ class Mock:
             self.export(session, "org.freedesktop.portal.Session")
             self.respond(sender, options, call, {"session_handle": GLib.Variant("s", session)})
         elif method == "SelectSources":
+            self.cursor_mode = options.get("cursor_mode", 1)
             self.respond(sender, options, call, {})
         elif method == "Start" and self.mode == "live":
             self.live_start(sender, options, call)
@@ -159,18 +160,19 @@ class Mock:
         if options is None:  # Only choose the window that has the focus now, for a later cast.
             self.window = ask(base, name, "CreateSession", GLib.Variant("(a{sv})", ({},)))[0]
             self.window = (self.window, ask(self.window, name + ".Session", "RecordWindow",
-                                            GLib.Variant("(a{sv})", ({"cursor-mode": GLib.Variant("u", 1)},)))[0])
+                                            GLib.Variant("(a{sv})", ({"cursor-mode": GLib.Variant("u", int(os.environ.get("MOCK_WINDOW_CURSOR", "1")))},)))[0])
             return
         chosen = getattr(self, "window", None)
         session = chosen[0] if chosen else ask(base, name, "CreateSession", GLib.Variant("(a{sv})", ({},)))[0]
         monitor = os.environ.get("MOCK_MONITOR", "Meta-0")
         stream = chosen[1] if chosen else ask(session, name + ".Session", "RecordMonitor",
-                     GLib.Variant("(sa{sv})", (monitor, {"cursor-mode": GLib.Variant("u", 1)})))[0]
+                     GLib.Variant("(sa{sv})", (monitor, {"cursor-mode": GLib.Variant("u", self.cursor_mode >> 1)})))[0]
 
         def added(bus, dest, path, iface, member, args):
             node = args.unpack()[0]
             self.log(f"live node {node}")
-            size = tuple(int(n) for n in os.environ["MOCK_SIZE"].split("x"))
+            # MOCK_LOGICAL is the size in the units of the compositor, for a screen with a scale.
+            size = tuple(int(n) for n in os.environ.get("MOCK_LOGICAL", os.environ["MOCK_SIZE"]).split("x"))
             self.respond(sender, options, call, {
                 "streams": GLib.Variant("a(ua{sv})", [(node, {"size": GLib.Variant("(ii)", size), "position": GLib.Variant("(ii)", (0, 0))})]),
                 "restore_token": GLib.Variant("s", "token-live")})

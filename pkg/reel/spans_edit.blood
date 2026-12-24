@@ -1,0 +1,208 @@
+/// The zooms and the hidden areas: the selection, the commands, and their drags on the timeline.
+namespace reel
+
+/// The selected zoom or hidden area.
+@derive(Copy, Eq, Show) enum Picked { None, Zoom { id: u64 }, Region { id: u64 } }
+
+@derive(Copy, Eq, Show) enum Edge { Middle, Left, Right }
+
+/// A zoom or an area during a drag on the timeline. `at` is the source time under the pointer at the start of the drag.
+@derive(Copy, Eq) struct Span { pub what: Picked, pub edge: Edge, pub at: u64, pub start: u64, pub end: u64, pub low: u64, pub high: u64 }
+
+/// A command for the zooms or the hidden areas.
+@derive(Copy, Eq) enum SpanTool {
+    AddZoom, AutoZoom
+    /// Give the style of the selected zoom to all zooms, and to new ones.
+    ForAll
+    ResetZoom
+    /// Show or hide the box for the place of a zoom.
+    Aim
+    Remove
+    /// Hide from the frame that shows, or up to it, or always.
+    StartHere, EndHere, Always
+    Pick { id: u64 }
+    RemoveArea { id: u64 }
+}
+
+/// How long a new zoom is.
+priv const ZOOM_MS: u64 = 3000
+
+fn CutterState.picked_zoom(s: CutterState) -> Option<film.Zoom> { if s.picked is .Zoom { id } { s.project.zoom(id) } else { .None } }
+
+fn CutterState.picked_region(s: CutterState) -> Option<film.Region> { if s.picked is .Region { id } { s.project.region_of(id) } else { .None } }
+
+/// The source frame that shows, for a command. In a gap it is the first frame of the piece.
+priv fn CutterState.source_frame(s: CutterState) -> Option<u64> {
+    let .Some(at) = s.place() else { return .None }
+    .Some(s.line.source_frame(at))
+}
+
+fn CutterState.span_tool(mut s: CutterState, t: SpanTool) {
+    if s.drag != .None { return }
+    s.tag += 1
+    match t {
+        .AddZoom => s.add_zoom()
+        .AutoZoom => s.auto_zoom()
+        .ForAll => if s.picked_zoom() is .Some(z) {
+            let _ = s.edit() { mut p =>
+                p.zoom_style = z.style
+                for o in mut p.zooms { o.style = z.style }
+                true
+            }
+            s.say = "All zooms have this style now, and new ones get it"
+        }
+        .ResetZoom => if s.picked_zoom() is .Some(z) { s.change(.Zoom { z: film.Zoom { style: film.ZoomStyle {}, ..z } }) }
+        .Aim => {
+            s.pause()
+            if s.aiming { s.end_aim() } else { s.aiming = true }
+        }
+        .Remove => { let _ = s.remove_picked() }
+        .StartHere | .EndHere | .Always => {
+            let .Some(r) = s.picked_region() else { return }
+            let .Some(n) = s.source_frame() else { return }
+            s.pause()
+            let length = s.project.source.length_ms
+            let (from, to) = (film.frame_ms(n, s.clip.fps), std.num.min(film.frame_ms(n + 1, s.clip.fps), length))
+            s.change(.Region { r: match t {
+                .StartHere => film.Region { start: from, end: if r.end > from { r.end } else { length }, ..r }
+                .EndHere => film.Region { start: if r.start < to { r.start } else { 0 }, end: to, ..r }
+                _ => film.Region { start: 0, end: length, ..r }
+            } })
+        }
+        .Pick { id } => {
+            s.picked = .Region { id }
+            s.selected = 0
+            if s.project.region_of(id) is .Some(r) && !s.is_now(r) { s.show_source(r.start) }
+        }
+        .RemoveArea { id } => { let _ = s.edit() { mut p => p.remove_region(id) } }
+    }
+}
+
+/// Moves the play head to the first place of the output that shows a source time.
+priv fn CutterState.show_source(mut s: CutterState, ms: u64) {
+    let all = s.line.outs_of(ms * 1000)
+    if !all.is_empty() { s.seek(film.first_frame(all[0], s.clip.fps)) }
+    s.follow()
+}
+
+priv fn CutterState.add_zoom(mut s: CutterState) {
+    let .Some(n) = s.source_frame() else { return }
+    s.pause()
+    let start = film.frame_ms(n, s.clip.fps)
+    s.tab = .Zoom
+    for z in s.project.zooms {
+        if z.start <= start && start < z.end {
+            s.pick_span(.Zoom { id: z.id })
+            s.say = "This zoom is already here"
+            return
+        }
+    }
+    let follow = !s.track.samples.is_empty()
+    let new = film.Zoom { start, end: start + ZOOM_MS, aim: if follow { .Follow } else { .Fixed }, style: s.project.zoom_style }
+    let made: Option<u64> = .None
+    let _ = s.edit() { mut p =>
+        made = p.add_zoom(new)
+        made.is_some()
+    }
+    if made is .Some(id) {
+        s.pick_span(.Zoom { id })
+        s.aiming = !follow
+        if follow { s.end_aim() }
+    } else { s.say = "There is no space for a zoom here." }
+}
+
+/// Shows the result of the selected zoom: its middle, because a zoom starts slowly.
+fn CutterState.end_aim(mut s: CutterState) {
+    s.aiming = false
+    if s.picked_zoom() is .Some(z) { s.show_source((z.start + z.end) / 2) }
+}
+
+/// Replaces all zooms with zooms at the clicks.
+priv fn CutterState.auto_zoom(mut s: CutterState) {
+    if s.track.samples.is_empty() { return }
+    let all = s.project.auto_zooms(s.track)
+    if all.is_empty() {
+        s.say = "The pointer has no clicks and no stops, so there is nothing to zoom to."
+        return
+    }
+    let n = all.len()
+    let _ = s.edit() { mut p =>
+        p.set_zooms(all)
+        true
+    }
+    s.picked = .None
+    s.say = if n == 1 { "Added 1 zoom" } else { "Added $n zooms" }
+}
+
+/// Deletes the selected zoom or area. False if there is none.
+fn CutterState.remove_picked(mut s: CutterState) -> bool {
+    match s.picked {
+        .None => false
+        .Zoom { id } => s.edit() { mut p => p.remove_zoom(id) }
+        .Region { id } => s.edit() { mut p => p.remove_region(id) }
+    }
+}
+
+/// Selects a zoom or an area and shows its page.
+fn CutterState.pick_span(mut s: CutterState, p: Picked) {
+    if s.picked != p { s.aiming = false }
+    s.picked = p
+    s.selected = 0
+    s.cropping = false
+    if p is .Zoom { .. } { s.tab = .Zoom }
+    if p is .Region { .. } { s.tab = .Hide }
+}
+
+// ---- The lanes
+
+/// The source time under a point of the track.
+priv fn CutterState.source_at(s: CutterState, x: f32) -> u64 {
+    let length = s.line.length_us
+    if length == 0 { return 0 }
+    let us = std.f64.clamp(s.lane().us(x), 0.0, length.to_f64())
+    if us >= length.to_f64() { return s.line.slots[s.line.slots.len() - 1].source_end_us }
+    if s.line.place(us.to_u64()) is .Some(p) { p.source_us } else { 0 }
+}
+
+/// Starts a drag of a zoom or an area.
+fn CutterState.span_down(mut s: CutterState, what: Picked, edge: Edge, x: f32) {
+    s.pause()
+    s.pick_span(what)
+    let length = s.project.source.length_ms
+    if s.picked_zoom() is .Some(z) {
+        // A zoom moves between the zooms beside it.
+        let (low, high) = (0u64, length)
+        for o in s.project.zooms {
+            if o.id == z.id { continue }
+            if o.end <= z.start { low = std.num.max(low, o.end) } else if o.start >= z.end { high = std.num.min(high, o.start) }
+        }
+        s.drag = .Span { span: Span { what, edge, at: s.source_at(x), start: z.start, end: z.end, low, high }, from: x, moves: false }
+    } else if s.picked_region() is .Some(r) {
+        s.drag = .Span { span: Span { what, edge, at: s.source_at(x), start: r.start, end: r.end, low: 0, high: length }, from: x, moves: false }
+    }
+    s.seek(film.frame_at(std.f64.max(s.lane().us(x), 0.0).to_u64(), s.clip.fps))
+}
+
+/// The time of the frame nearest to `ms` after a move of `by` microseconds.
+priv fn near_frame(ms: u64, by: i64, fps: f64) -> u64 { film.frame_ms((std.num.max(ms.to_i64() + by / 1000, 0).to_f64() * fps / 1000.0 + 0.5).to_u64(), fps) }
+
+/// The new times of a span when the pointer is at source time `now`.
+fn Span.moved(k: Span, now: u64, fps: f64) -> (u64, u64) {
+    let by = now.to_i64() - k.at.to_i64()
+    let least = std.num.min(film.LEAST_ZOOM_MS, k.high - k.low)
+    match k.edge {
+        .Left => (std.num.clamp(near_frame(k.start, by, fps), k.low, std.num.max(k.end, k.low + least) - least), k.end)
+        .Right => (k.start, std.num.clamp(near_frame(k.end, by, fps), std.num.min(k.start + least, k.high), k.high))
+        .Middle => {
+            let long = k.end - k.start
+            let start = std.num.clamp(near_frame(k.start, by, fps), k.low, k.high - long)
+            (start, start + long)
+        }
+    }
+}
+
+fn CutterState.span_move(mut s: CutterState, k: Span, x: f32) {
+    let (start, end) = k.moved(s.source_at(x), s.clip.fps)
+    if k.what is .Zoom { id } && s.project.zoom(id) is .Some(z) { s.change(.Zoom { z: film.Zoom { start, end, ..z } }) }
+    if k.what is .Region { id } && s.project.region_of(id) is .Some(r) { s.change(.Region { r: film.Region { start, end, ..r } }) }
+}

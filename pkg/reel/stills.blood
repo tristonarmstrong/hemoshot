@@ -1,0 +1,80 @@
+/// The worker that opens a video and makes single pictures of the output.
+namespace reel
+
+/// The frame of the source that the worker has now. A change of the look then needs no new decoder.
+priv struct Kept { reading: Reading = Reading {}, frame: Option<u64> = .None, pixels: std.bytes.Bytes }
+
+/// The most pixels of a source frame that the worker keeps in full.
+priv const MOST_FULL: u64 = 3840 * 2160
+
+fn serve_stills(asks: std.sync.Channel<Ask>, news: std.sync.Channel<Media>) needs { film.Loops, std.sys.Fs, std.sys.Process } {
+    let painter = Painter.new()
+    let kept = Kept { pixels: std.bytes.Bytes.new() }
+    loop {
+        let first = asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+        // Only the newest request for a picture counts, but a request to open always does.
+        let still: Option<Ask> = .None
+        take(move first, mut still, news)
+        loop {
+            let got = asks.try_recv()
+            match move got {
+                .Ok(a) => take(move a, mut still, news)
+                .Err(_) => break
+            }
+        }
+        if move still is .Some(.Still { movie, at, w, h, turn }) {
+            let got = try make_still(mut painter, mut kept, movie, at, w, h)
+            match move got {
+                .Ok(picture) => report(news, .Still { turn, picture, why: "" })
+                .Err(e) => report(news, .Still { turn, picture: image.Image { w: 0, h: 0, pixels: [] }, why: first_line(e) })
+            }
+        }
+    }
+}
+
+priv fn take(move a: Ask, mut still: Option<Ask>, news: std.sync.Channel<Media>) needs { std.sys.Fs, std.sys.Process } {
+    if a is .Open { path, turn, track, apart, folder } {
+        still = .None
+        let got = try open_clip(path)
+        match got {
+            .Ok(c) => {
+                report(news, .Opened { clip: c.clone(), turn })
+                if load_track(path, folder, track, apart) is .Some((data, alone)) { report(news, .Track { turn, track: data.clone(), apart: alone }) }
+            }
+            .Err(e) => report(news, .Broken { path: path.clone(), why: first_line(e), turn })
+        }
+        return
+    }
+    still = .Some(move a)
+}
+
+/// One picture of the output.
+priv fn make_still(mut painter: Painter, mut kept: Kept, m: Movie, at: u64, w: u32, h: u32) -> image.Image needs { film.Loops, std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    let t = m.project.timeline()
+    // The full picture is good for all values of the look, so a slider needs no new decoder. A very large one is slow.
+    let (rw, rh) = if m.clip.w.to_u64() * m.clip.h.to_u64() <= MOST_FULL { (m.clip.w, m.clip.h) } else { reading_size(m.project, w, h) }
+    let reading = m.clip.reading(rw, rh)
+    let want = wanted_frame(t, at, m.clip.fps) ?? 0
+    if kept.reading != reading || kept.frame != .Some(want) {
+        kept.frame = .None
+        kept.pixels = single_frame(reading, want)?
+        kept.reading = reading.clone()
+        kept.frame = .Some(want)
+    }
+    let out = image.Image { w: 0, h: 0, pixels: [] }
+    painter.draw(kept.pixels.view_of(), reading, m.project, m.track, film.sample_us(at, m.clip.fps), w, h, mut out)?
+    out
+}
+
+priv fn open_clip(path: str) -> Clip needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { fail desk.Error.Invalid { message: "The file does not exist." } }
+    let info = desk.probe_video(path) catch {
+        desk.Error.Missing { program } => fail desk.Error.Missing { program: program.clone() }
+        _ => fail desk.Error.Invalid { message: "ffmpeg cannot read this file as a video." }
+    }
+    if info.width == 0 || info.height == 0 || info.duration_ms == 0 { fail desk.Error.Invalid { message: "The file has no video." } }
+    // A cut file can have a good head and no pictures.
+    let first = try desk.frame_rgba(path, 0, 64, 36)
+    if first.is_err() { fail desk.Error.Invalid { message: "The file has no picture that ffmpeg can read." } }
+    Clip.of(path, info)
+}

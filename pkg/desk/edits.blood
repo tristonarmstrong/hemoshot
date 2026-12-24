@@ -1,0 +1,111 @@
+/// The saved edits of recordings, one file for each video. This package does not know the project inside: it is text.
+/// The recording itself never changes.
+namespace desk
+
+@derive(std.Json) priv struct SavedEdit {
+    pub version: u32 = 1
+    /// The full path of the video.
+    pub video: str = ""
+    /// The size in bytes and the length of the video. Another file with the same path has other values.
+    pub size: u64 = 0
+    pub length_ms: u64 = 0
+    /// The project as JSON text.
+    pub project: str = ""
+}
+
+/// One item of `list_edits`.
+pub struct EditEntry {
+    /// The file with the edits.
+    pub path: str = ""
+    /// The video that they belong to. It can be gone.
+    pub video: str = ""
+    /// Nanoseconds since 1970.
+    pub modified_ns: i64 = 0
+}
+
+/// What `open_edit` found.
+@derive(Eq) pub enum FoundEdit {
+    /// There are no edits for this video.
+    None
+    Project(str)
+    /// The path has edits, but for a video of another size or length.
+    Other
+    /// The file is damaged.
+    Damaged
+}
+
+priv const EDIT_SUFFIX: str = ".edit.json"
+
+/// `$XDG_DATA_HOME/bloodshot/edits`.
+pub fn edits_dir() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !root.starts_with("/") { root = std.path.join(home_dir(), ".local/share") }
+    std.path.join(root, "bloodshot/edits")
+}
+
+/// The file for the edits of a video. The name comes from the full path of the video.
+pub fn edit_path(dir: str, video: str) -> str {
+    let sum = std.hash.blake3(std.bytes.of_str(video).view_of())
+    std.path.join(dir, "${std.enc.hex_str(sum[0..16])}$EDIT_SUFFIX")
+}
+
+priv fn read_edit(path: str) -> Option<SavedEdit> needs { std.sys.Fs } {
+    try {
+        let e = std.json.decode<SavedEdit>(std.sys.Fs.read_text(path)?)?
+        if e.video == "" { return .None }
+        .Some(move e)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+    }
+}
+
+/// Reads the edits of a video. `size` and `length_ms` are the present values of the video.
+pub fn open_edit(path: str, video: str, size: u64, length_ms: u64) -> FoundEdit needs { std.sys.Fs } {
+    if !file_exists(path) { return .None }
+    let .Some(e) = read_edit(path) else { return .Damaged }
+    if e.video != video || e.size != size || e.length_ms != length_ms { return .Other }
+    .Project(e.project.clone())
+}
+
+/// Saves the edits of a video in one step. Only the user can read the file. Edits for a video that had another
+/// size or length stay in a `.bak` file.
+pub fn save_edit(path: str, video: str, size: u64, length_ms: u64, project: str) needs { std.sys.Fs } fails { Error } {
+    if open_edit(path, video, size, length_ms) is .Other { let _ = put_edit_away(path)? }
+    save_private(path, std.json.encode(SavedEdit { video: video.clone(), size, length_ms, project: project.clone() }))?
+}
+
+/// Renames a file with edits to a free `.bak` name, and gives this name.
+pub fn put_edit_away(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let backup = next_free("$path.bak")
+    try {
+        std.sys.Fs.rename(path, backup)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }
+    }
+    backup
+}
+
+/// Deletes the edits of a video. It is no error if there are none. The video stays.
+pub fn delete_edit(path: str) needs { std.sys.Fs } fails { Error } {
+    if !path.ends_with(EDIT_SUFFIX) { fail .Invalid { message: "not a file with edits" } }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return } else { fail .File { path: path.clone(), message: kind.message() } }
+    }
+}
+
+/// All saved edits, newest first. Damaged files are not in the list.
+pub fn list_edits(dir: str) -> Vec<EditEntry> needs { std.sys.Fs } {
+    let out: Vec<EditEntry> = []
+    let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for item in listed {
+        if !item.name.ends_with(EDIT_SUFFIX) || item.name.starts_with(".") { continue }
+        let path = std.path.join(dir, item.name)
+        let .Some(e) = read_edit(path) else { continue }
+        let modified_ns: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        out.push(EditEntry { path, video: e.video.clone(), modified_ns })
+    }
+    out.sort_by { a, b => if a.modified_ns != b.modified_ns { b.modified_ns.cmp(a.modified_ns) } else { a.path.cmp(b.path) } }
+    out
+}

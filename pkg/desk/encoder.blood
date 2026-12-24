@@ -1,0 +1,47 @@
+/// The video encoder, the bit rate and the size of a recording.
+namespace desk
+
+/// How much data each picture gets.
+@derive(Copy, Eq, std.Json) pub enum VideoQuality { Balanced, High, Ultra }
+
+pub const SOFTWARE_H264: str = "openh264enc"
+
+/// `side * limit / short`, rounded to the nearest even number.
+priv fn smaller(side: u64, limit: u64, short: u64) -> u32 { ((side * limit + short) / (short * 2) * 2).to_u32() }
+
+/// The size of the video when its shorter side can be `limit` pixels or less. 0 means no limit.
+/// The video only gets smaller. It keeps its shape, and both sides are even.
+pub fn video_size(w: u32, h: u32, limit: u32) -> (u32, u32) {
+    let (w64, h64) = (w.to_u64(), h.to_u64())
+    let short = std.num.min(w64, h64)
+    if limit == 0 || short <= limit.to_u64() { return ((w64 / 2 * 2).to_u32(), (h64 / 2 * 2).to_u32()) }
+    (smaller(w64, limit.to_u64(), short), smaller(h64, limit.to_u64(), short))
+}
+
+/// Bits per second. Text on a screen needs about 0.13 bits for each pixel at 30 pictures a second.
+/// More pictures a second need less than in proportion, because they differ less.
+pub fn video_bitrate(q: VideoQuality, w: u32, h: u32, fps: u32) -> u32 {
+    let per_pixel: f64 = match q {
+        .Balanced => 0.07
+        .High => 0.13
+        .Ultra => 0.24
+    }
+    let rate = std.f64.sqrt(fps.to_f64() / 30.0) * 30.0
+    let bits = per_pixel * (w.to_u64() * h.to_u64()).to_f64() * rate
+    std.num.clamp(bits, 1_500_000.0, 80_000_000.0).to_u32()
+}
+
+/// The H.264 encoder element with its settings. `bits` is in bits per second.
+pub fn h264_words(encoder: str, bits: u32, fps: u32) -> Vec<str> {
+    let kbit = bits / 1000
+    match encoder {
+        "vah264enc" => ["vah264enc", "rate-control=vbr", "bitrate=$kbit", "key-int-max=${fps * 2}"]
+        "v4l2h264enc" => ["v4l2h264enc", "extra-controls=controls,video_bitrate=$bits"]
+        "nvh264enc" => ["nvh264enc", "bitrate=$kbit", "gop-size=${fps * 2}"]
+        "x264enc" => ["x264enc", "speed-preset=veryfast", "tune=zerolatency", "bitrate=$kbit", "key-int-max=${fps * 2}"]
+        _ => [SOFTWARE_H264, "bitrate=$bits", "complexity=low", "gop-size=${fps * 2}"]
+    }
+}
+
+/// A hardware encoder can refuse a large picture, although its short trial worked.
+pub fn is_hardware(encoder: str) -> bool { encoder == "vah264enc" || encoder == "v4l2h264enc" || encoder == "nvh264enc" }

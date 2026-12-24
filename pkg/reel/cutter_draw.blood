@@ -1,4 +1,5 @@
-/// The view of the video editor.
+/// The view of the video editor: the frame of the window, the picture, the buttons for playback, and the layers.
+/// `line_draw.blood` has the timeline, and `side_draw.blood` has the side panel.
 namespace reel
 
 fn draw_cutter(s: CutterState, mut v: ui.View<CutMsg>) {
@@ -14,11 +15,14 @@ fn draw_cutter(s: CutterState, mut v: ui.View<CutMsg>) {
                 side(s, mut v)
             }
             transport(s, mut v)
-            film_line(s, mut v)
+            timeline(s, mut v)
         }
-        if s.progress is .Some(p) { export_card(s, p, mut v) } else {
+        if s.progress is .Some(p) { export_card(s, p, mut v) }
+        else if s.card is .Some(c) { done_card(s, c, mut v) }
+        else {
+            if s.panel { export_panel(s, mut v) }
             if s.notice is .Some(n) { notice(s, n, mut v) }
-            cut_tips(s, mut v)
+            if s.menu is .Some((x, y)) { open_menu(s, x, y, mut v) } else if s.looks_open { looks_panel(s, mut v) } else if !s.panel { cut_tips(s, mut v) }
         }
     }
     cut_keys(s, mut v)
@@ -37,8 +41,9 @@ priv fn cut_top(s: CutterState, mut v: ui.View<CutMsg>) {
             }
         }
         if s.scene == .Ready {
+            word_button(mut v, "looks", "Presets", .None, Look { w: 80.0, h: 32.0, kind: if s.looks_open { .On } else { .Quiet } }, CutMsg.Looks { open: true })
             word_button(mut v, "open", "Open", .None, Look { w: 68.0, h: 32.0 }, CutMsg.Open)
-            word_button(mut v, "export", "Export", .Some(.Save), Look { w: 100.0, h: 32.0, kind: .Main }, CutMsg.Export)
+            word_button(mut v, "export", "Export", .Some(.Save), Look { w: 100.0, h: 32.0, kind: .Main }, CutMsg.Panel { open: true })
         }
     }
 }
@@ -82,7 +87,8 @@ priv fn picture(s: CutterState, mut v: ui.View<CutMsg>) {
         if s.shot.raw != 0 {
             v.stack("shot", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v => v.image("frame", ui.Size { w: r.w, h: r.h }, s.shot) }
         }
-        if s.cropping || s.cut.crop.is_some() { crop_marks(s, mut v, r) }
+        if s.frames() == 0 { all_hidden(mut v, r) }
+        stage_marks(s, mut v, r)
     }
     v.on_input() { move e =>
         match e.kind {
@@ -95,166 +101,39 @@ priv fn picture(s: CutterState, mut v: ui.View<CutMsg>) {
     }
 }
 
-/// Darkens the part that goes away, and shows the handles.
-priv fn crop_marks(s: CutterState, mut v: ui.View<CutMsg>, r: Spot) {
-    let b = s.crop_spot()
-    let shade = paint_box(0x000000, if s.cropping { 0.6 } else { 0.8 })
-    put(mut v, "shade-n", Spot { x: r.x, y: r.y, w: r.w, h: b.y - r.y }, shade)
-    put(mut v, "shade-s", Spot { x: r.x, y: b.y + b.h, w: r.w, h: r.y + r.h - b.y - b.h }, shade)
-    put(mut v, "shade-w", Spot { x: r.x, y: b.y, w: b.x - r.x, h: b.h }, shade)
-    put(mut v, "shade-e", Spot { x: b.x + b.w, y: b.y, w: r.x + r.w - b.x - b.w, h: b.h }, shade)
-    if !s.cropping { return }
-    let thin = paint_box(0xffffff, 0.28)
-    for i in 1..3 {
-        let f = i.to_f32() / 3.0
-        put(mut v, "third-x$i", Spot { x: b.x + b.w * f, y: b.y, w: 1.0, h: b.h }, thin)
-        put(mut v, "third-y$i", Spot { x: b.x, y: b.y + b.h * f, w: b.w, h: 1.0 }, thin)
-    }
-    put(mut v, "edge", b, ui.Style { border_w: 1.5, border: .Some(rgb(0xffffff, 0.95)), ..paint_box(0x000000, 0.0) })
-    let knob = ui.Style { radius: 2.0, ..paint_box(0xffffff, 1.0) }
-    let (long, thick) = (18.0f32, 4.0f32)
-    for i in 0u32..4 {
-        let right = i % 2 == 1
-        let low = i >= 2
-        let x = if right { b.x + b.w - long + 2.0 } else { b.x - 2.0 }
-        let y = if low { b.y + b.h - 2.0 } else { b.y - 2.0 }
-        put(mut v, "corner-h$i", Spot { x, y, w: long, h: thick }, knob)
-        let x2 = if right { b.x + b.w - 2.0 } else { b.x - 2.0 }
-        let y2 = if low { b.y + b.h - long + 2.0 } else { b.y - 2.0 }
-        put(mut v, "corner-v$i", Spot { x: x2, y: y2, w: thick, h: long }, knob)
-    }
-    put(mut v, "mid-n", Spot { x: b.x + b.w / 2.0 - 9.0, y: b.y - 2.0, w: long, h: thick }, knob)
-    put(mut v, "mid-s", Spot { x: b.x + b.w / 2.0 - 9.0, y: b.y + b.h - 2.0, w: long, h: thick }, knob)
-    put(mut v, "mid-w", Spot { x: b.x - 2.0, y: b.y + b.h / 2.0 - 9.0, w: thick, h: long }, knob)
-    put(mut v, "mid-e", Spot { x: b.x + b.w - 2.0, y: b.y + b.h / 2.0 - 9.0, w: thick, h: long }, knob)
-}
-
-// ---- The settings
-
-@inline
-priv fn group(mut v: ui.View<CutMsg>, name: str, note: str, body: |mut ui.View<CutMsg>| -> ()) {
-    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-            write(mut v, "name", name, words(SOFT, 12.0, ui.FACE_MEDIUM))
-            v.space()
-            write(mut v, "note", note, words(FAINT, 12.0, ui.FACE_REGULAR))
-        }
-        body(mut v)
+/// The text in the picture when the output is empty.
+priv fn all_hidden(mut v: ui.View<CutMsg>, r: Spot) {
+    panel(mut v, "nothing", r, paint_box(0x000000, 1.0)) { mut v =>
+        v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => write(mut v, "text", "All pieces are hidden", words(SOFT, 13.0, ui.FACE_REGULAR)) }
     }
 }
 
-priv fn side(s: CutterState, mut v: ui.View<CutMsg>) {
-    let k = s.cut
-    let (w, h) = k.shape(s.clip)
-    v.col("side", ui.Box { w: .Fixed(CUT_SIDE), h: .Fill, gap: 20.0, pad: ui.Insets.all(16.0), style: v.style(paint_box(CHROME, 1.0)) }) { mut v =>
-        group(mut v, "Speed", "") { mut v =>
-            let items: Vec<Pick<CutMsg>> = []
-            for (name, speed) in [("0.25", 0.25f64), ("0.5", 0.5), ("0.75", 0.75), ("1x", 1.0), ("1.5", 1.5), ("2x", 2.0), ("4x", 4.0)] {
-                items.push(Pick<CutMsg> { name: name.clone(), on: k.speed == speed, msg: CutMsg.Speed { speed } })
-            }
-            segments(mut v, "speed", 34.2, items)
-        }
-        group(mut v, "Size", "") { mut v =>
-            let items: Vec<Pick<CutMsg>> = []
-            for (name, scale) in [("Original", Scale.Original), ("1080p", Scale.P1080), ("720p", Scale.P720), ("480p", Scale.P480)] {
-                items.push(Pick<CutMsg> { name: name.clone(), on: k.scale == scale, msg: CutMsg.Size { scale }, off: !scale.fits(w, h) })
-            }
-            segments(mut v, "size", 61.5, items)
-        }
-        group(mut v, "Format", "") { mut v =>
-            let items: Vec<Pick<CutMsg>> = []
-            for (name, format) in [("MP4", desk.ExportFormat.Mp4), ("WebM", desk.ExportFormat.Webm), ("GIF", desk.ExportFormat.Gif)] {
-                items.push(Pick<CutMsg> { name: name.clone(), on: k.format == format, msg: CutMsg.Format { format } })
-            }
-            segments(mut v, "format", 82.6, items)
-        }
-        let silent = if !s.clip.sound { "This video has none" } else if k.format == .Gif { "A GIF has none" } else { "" }
-        group(mut v, "Sound", silent) { mut v =>
-            segments(mut v, "sound", 125.0, [
-                Pick<CutMsg> { name: "Keep", on: s.loud(), msg: CutMsg.Mute { on: false }, off: silent != "" },
-                Pick<CutMsg> { name: "Mute", on: !s.loud(), msg: CutMsg.Mute { on: true }, off: silent != "" },
-            ])
-        }
-        group(mut v, "Crop", if k.crop is .Some(b) { "${b.w} x ${b.h}" } else { "" }) { mut v =>
-            v.row("crop", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0 }) { mut v =>
-                let reset = k.crop.is_some()
-                let name = if s.cropping { "Done" } else if reset { "Change" } else { "Crop the picture" }
-                word_button(mut v, "crop", name, .Some(if s.cropping { .Check } else { .Crop }), Look { w: if reset { 168.0 } else { 256.0 }, h: 32.0, kind: if s.cropping { .On } else { .Soft } }, CutMsg.Crop)
-                if reset { word_button(mut v, "reset", "Reset", .None, Look { w: 80.0, h: 32.0, kind: .Soft }, CutMsg.CropReset) }
-            }
-        }
-        v.spacer("push", .Fill, .Fill)
-        let (rw, rh) = k.scale.result(w, h)
-        v.col("result", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            write(mut v, "head", "Result", words(SOFT, 12.0, ui.FACE_MEDIUM))
-            write(mut v, "facts", "$rw x $rh, ${fine_time(desk.output_ms(k.edit(s.clip), s.clip.duration_ms))}", words(INK, 14.0, ui.FACE_MEDIUM))
-        }
-    }
-}
-
-// ---- Playback and trim
+// ---- Playback and commands
 
 priv fn transport(s: CutterState, mut v: ui.View<CutMsg>) {
-    v.row("bar", ui.Box { w: .Fill, h: .Fixed(CUT_BAR), align: .Center, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 0.0 }, style: v.style(paint_box(CHROME, 1.0)) }) { mut v =>
-        v.row("time", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-            write(mut v, "now", fine_time(s.clip.ms_of(s.at)), words(INK, 13.0, ui.FACE_TABULAR_MONO))
-            write(mut v, "all", "/ ${fine_time(s.clip.duration_ms)}", words(FAINT, 13.0, ui.FACE_TABULAR_MONO))
+    let small = Look { w: 32.0, h: 32.0 }
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(CUT_BAR), align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 }, style: v.style(paint_box(CHROME, 1.0)) }) { mut v =>
+        v.row("time", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            icon_button(mut v, "undo", "Undo", .Undo, Look { enabled: s.past.can_undo(), ..small }, CutMsg.Undo)
+            icon_button(mut v, "redo", "Redo", .Redo, Look { enabled: s.past.can_redo(), ..small }, CutMsg.Redo)
+            v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+            write(mut v, "now", fine_time(s.now_us() / 1000), words(INK, 13.0, ui.FACE_TABULAR_MONO))
+            write(mut v, "all", "/ ${fine_time(s.out_ms())}", words(FAINT, 13.0, ui.FACE_TABULAR_MONO))
         }
         v.row("play", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
             icon_button(mut v, "start", "Go to the start", .Back, Look {}, CutMsg.ToStart)
             icon_button(mut v, "play", if s.playing { "Pause" } else { "Play" }, if s.playing { .Pause } else { .Play }, Look { w: 44.0, kind: .Plain }, CutMsg.Play)
             icon_button(mut v, "end", "Go to the end", .Forward, Look {}, CutMsg.ToEnd)
         }
-        v.row("trim", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
-            if s.cut.span != (Span { start: 0, end: s.clip.frames() }) { word_button(mut v, "reset", "Reset trim", .None, Look { w: 88.0, h: 32.0 }, CutMsg.TrimReset) }
-            word_button(mut v, "from", "Start here", .None, Look { w: 88.0, h: 32.0, kind: .Soft }, CutMsg.TrimStart)
-            word_button(mut v, "to", "End here", .None, Look { w: 88.0, h: 32.0, kind: .Soft }, CutMsg.TrimEnd)
-        }
-    }
-}
-
-priv fn film_line(s: CutterState, mut v: ui.View<CutMsg>) {
-    let c = s.clip
-    let w = s.track_w()
-    // The input node starts at the window edge, so the handles get the pointer too.
-    v.stack("line", ui.Box { w: .Fill, h: .Fixed(CUT_LINE), style: v.style(paint_box(CHROME, 1.0)) }) { mut v =>
-        let y: f32 = 10.0
-        let l = TRACK_PAD
-        put(mut v, "track", Spot { x: l, y, w, h: TRACK_H }, paint_box(RAISED, 1.0))
-        let n = std.num.min(s.thumbs.len(), s.cells.to_u64())
-        if n > 0 {
-            let cell = w / n.to_f32()
-            for i in 0..n {
-                if s.thumbs[i].raw == 0 { continue }
-                v.stack("cell$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: l + cell * i.to_f32(), top: y } }) { mut v => v.image("thumb", ui.Size { w: cell, h: TRACK_H }, s.thumbs[i]) }
-            }
-        }
-        let a = l + c.x_of(s.cut.span.start, w)
-        let b = l + c.x_of(s.cut.span.end, w)
-        let shade = paint_box(CHROME, 0.78)
-        put(mut v, "off-a", Spot { x: l, y, w: a - l, h: TRACK_H }, shade)
-        put(mut v, "off-b", Spot { x: b, y, w: l + w - b, h: TRACK_H }, shade)
-        // The frame around the part that stays, with a handle at each end.
-        let red = paint_box(ACCENT, 1.0)
-        put(mut v, "top", Spot { x: a, y: y - 2.0, w: b - a, h: 2.0 }, red)
-        put(mut v, "low", Spot { x: a, y: y + TRACK_H, w: b - a, h: 2.0 }, red)
-        for (key, x) in [("hold-a", a - HANDLE_W), ("hold-b", b)] {
-            panel(mut v, key, Spot { x, y: y - 2.0, w: HANDLE_W, h: TRACK_H + 4.0 }, ui.Style { radius: 4.0, ..red }) { mut v =>
-                put(mut v, "grip", Spot { x: 5.0, y: 22.0, w: 2.0, h: 16.0 }, ui.Style { radius: 1.0, ..paint_box(0xffffff, 0.9) })
-            }
-        }
-        let p = l + c.x_of(s.at, w)
-        put(mut v, "head-shade", Spot { x: p - 2.0, y: y - 4.0, w: 4.0, h: TRACK_H + 8.0 }, paint_box(0x000000, 0.45))
-        put(mut v, "head", Spot { x: p - 1.0, y: y - 6.0, w: 2.0, h: TRACK_H + 12.0 }, paint_box(0xffffff, 1.0))
-        put(mut v, "knob", Spot { x: p - 5.0, y: y - 9.0, w: 10.0, h: 10.0 }, ui.Style { corners: .Circle, ..paint_box(0xffffff, 1.0) })
-    }
-    v.on_input() { move e =>
-        match e.kind {
-            .Down { button: .Left, .. } => .Send(CutMsg.LineDown { x: e.x - TRACK_PAD })
-            .Down { .. } => .Take
-            .Move => .Send(CutMsg.LineMove { x: e.x - TRACK_PAD })
-            .Up { .. } | .Cancel => .Send(CutMsg.Up)
-            _ => .Pass
+        v.row("tools", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+            word_button(mut v, "from", "Start here", .None, Look { w: 80.0, h: 32.0, kind: .Soft }, CutMsg.Tool { tool: .StartHere })
+            word_button(mut v, "to", "End here", .None, Look { w: 76.0, h: 32.0, kind: .Soft }, CutMsg.Tool { tool: .EndHere })
+            v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+            icon_button(mut v, "split", "Split", .Cut, small, CutMsg.Tool { tool: .Split })
+            icon_button(mut v, "delete", delete_name(s), .Trash, Look { enabled: s.project.pieces.len() > 1 || s.picked != .None, ..small }, CutMsg.Tool { tool: .Delete })
+            icon_button(mut v, "more", "More", .More, Look { kind: if s.menu.is_some() && !s.sizes { .On } else { .Quiet }, ..small }, CutMsg.Menu { x: s.w - MENU_W - 12.0, y: s.h - s.line_h() - CUT_BAR + 4.0 })
+            icon_button(mut v, "less", "Smaller timeline", .Minus, Look { enabled: s.zoom != 0.0, ..small }, CutMsg.Zoom { factor: 1.0 / 1.5 })
+            icon_button(mut v, "large", "Larger timeline", .Plus, small, CutMsg.Zoom { factor: 1.5 })
         }
     }
 }
@@ -278,6 +157,7 @@ priv fn export_card(s: CutterState, permille: u32, mut v: ui.View<CutMsg>) {
                     put(mut v, "all", Spot { w: 320.0, h: 6.0 }, ui.Style { radius: 3.0, ..paint_box(0xffffff, 0.12) })
                     put(mut v, "done", Spot { w: std.f32.max(320.0 * permille.to_f32() / 1000.0, 6.0), h: 6.0 }, ui.Style { radius: 3.0, ..paint_box(ACCENT, 1.0) })
                 }
+                write(mut v, "status", progress_status(s.attempt, s.left_s), words(SOFT, 12.0, ui.FACE_REGULAR))
                 v.row("ends", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
                     if s.ask_close {
                         word_button(mut v, "keep", "Continue", .None, Look { w: 92.0, h: 32.0, kind: .Plain }, CutMsg.CloseNot)
@@ -294,31 +174,50 @@ priv fn export_card(s: CutterState, permille: u32, mut v: ui.View<CutMsg>) {
 priv fn notice(s: CutterState, n: Notice, mut v: ui.View<CutMsg>) {
     over(mut v, "notice", false, 0.0) { mut v =>
         // The message is in the middle of the picture, not of the window.
-        let pad = ui.Insets { left: 0.0, right: if s.scene == .Ready { CUT_SIDE } else { 0.0 }, top: 0.0, bottom: CUT_BAR + CUT_LINE + 16.0 }
+        let pad = ui.Insets { left: 0.0, right: if s.scene == .Ready { CUT_SIDE } else { 0.0 }, top: 0.0, bottom: CUT_BAR + s.line_h() + 16.0 }
         v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad }) { mut v =>
             let look = v.style(ui.Style { fade_enter: true, ..float_style() })
             v.row("box", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 16.0, top: 0.0, bottom: 0.0 }, style: look }) { mut v =>
                 icon(mut v, "icon", if n.bad { .Warn } else { .Check }, if n.bad { rgb(ROSE, 1.0) } else { rgb(0x4cd97b, 1.0) })
                 write(mut v, "text", ui.tokens.fit(n.text, 88, .Right), words(INK, 13.0, ui.FACE_MEDIUM))
+                if n.undo { word_button(mut v, "over", "Start over", .None, Look { w: 84.0, h: 28.0, kind: .Plain }, CutMsg.Tool { tool: .StartOver }) }
             }
         }
     }
 }
 
+/// What the button with the bin deletes.
+priv fn delete_name(s: CutterState) -> str {
+    match s.picked {
+        .None => "Delete the piece"
+        .Zoom { .. } => "Delete the zoom"
+        .Region { .. } => "Delete the hidden area"
+    }
+}
+
+/// The names of the buttons that show only an icon, with their keys.
 priv fn cut_tips(s: CutterState, mut v: ui.View<CutMsg>) {
     if s.scene != .Ready || s.drag != .None { return }
     let root = ui.key("all").child("root")
     let (bar, top) = (root.child("bar"), root.child("top"))
-    let y = s.h - CUT_LINE - CUT_BAR - 28.0
+    let y = s.h - s.line_h() - CUT_BAR - 28.0
     let mid = s.w / 2.0
-    if v.is_hovered(bar.child("play").child("start").child("hit")) { tip(mut v, mid - 64.0, y, false, "Go to the start", "Home") }
-    else if v.is_hovered(bar.child("play").child("play").child("hit")) { tip(mut v, mid - 22.0, y, false, if s.playing { "Pause" } else { "Play" }, "Space") }
-    else if v.is_hovered(bar.child("play").child("end").child("hit")) { tip(mut v, mid + 28.0, y, false, "Go to the end", "End") }
-    else if v.is_hovered(bar.child("trim").child("from").child("hit")) { tip(mut v, s.w - 108.0, y, true, "Remove what is before this frame", "I") }
-    else if v.is_hovered(bar.child("trim").child("to").child("hit")) { tip(mut v, s.w - 16.0, y, true, "Remove what is after this frame", "O") }
-    else if v.is_hovered(top.child("export").child("hit")) { tip(mut v, s.w - 12.0, CUT_TOP - 2.0, true, "Write a new file", "Ctrl+S") }
+    let play = if s.playing { "Pause" } else { "Play" }
+    for (part, key, x, name, short) in [
+        ("play", "start", mid - 64.0, "Go to the start", "Home"), ("play", "play", mid - 22.0, play, "Space"), ("play", "end", mid + 28.0, "Go to the end", "End")
+        ("time", "undo", 12.0, "Undo", "Ctrl+Z"), ("time", "redo", 48.0, "Redo", "Ctrl+Shift+Z")
+    ] {
+        if v.is_hovered(bar.child(part).child(key).child("hit")) { tip(mut v, x, y, false, name, short) }
+    }
+    for (key, right, name, short) in [
+        ("from", 268.0f32, "Remove what is before this frame", "I"), ("to", 188.0, "Remove what is after this frame", "O")
+        ("split", 156.0, "Split the piece here", "S"), ("delete", 120.0, delete_name(s), "Del"), ("more", 84.0, "More", "")
+        ("less", 48.0, "Smaller timeline", "Ctrl+wheel"), ("large", 12.0, "Larger timeline", "Ctrl+wheel")
+    ] {
+        if v.is_hovered(bar.child("tools").child(key).child("hit")) { tip(mut v, s.w - right, y, true, name, short) }
+    }
+    if v.is_hovered(top.child("export").child("hit")) { tip(mut v, s.w - 12.0, CUT_TOP - 2.0, true, "Choose the format and save", "Ctrl+S") }
     else if v.is_hovered(top.child("open").child("hit")) { tip(mut v, s.w - 120.0, CUT_TOP - 2.0, true, "Open another video", "Ctrl+O") }
-    else if v.is_hovered(root.child("body").child("side").child("Crop").child("crop").child("crop").child("hit")) { tip(mut v, s.w - CUT_SIDE + 8.0, CUT_TOP + 392.0, false, if s.cropping { "Keep this crop" } else { "Drag the edges on the picture" }, "C") }
 }
 
 priv fn cut_keys(s: CutterState, mut v: ui.View<CutMsg>) {
@@ -328,7 +227,13 @@ priv fn cut_keys(s: CutterState, mut v: ui.View<CutMsg>) {
     v.key(.Char { ch: 'w' }, cmd, CutMsg.Close)
     v.key(.Char { ch: 'q' }, cmd, CutMsg.Close)
     v.key(.Char { ch: 'o' }, cmd, CutMsg.Open)
-    if s.progress.is_some() { return }
+    if s.progress.is_some() || s.panel || s.looks_open || s.card.is_some() { return }
+    // The letters go to the text field.
+    if s.typed.is_some() {
+        v.key(.Escape, none, CutMsg.TypeEnd { keep: false })
+        v.key(.Enter, none, CutMsg.TypeEnd { keep: true })
+        return
+    }
     let second = s.clip.second().to_i64()
     v.key(.Space, none, CutMsg.Play)
     v.key(.Left, none, CutMsg.Step { by: -1 })
@@ -337,11 +242,23 @@ priv fn cut_keys(s: CutterState, mut v: ui.View<CutMsg>) {
     v.key(.Right, shift, CutMsg.Step { by: second })
     v.key(.Home, none, CutMsg.ToStart)
     v.key(.End, none, CutMsg.ToEnd)
-    v.key(.Char { ch: 'i' }, none, CutMsg.TrimStart)
-    v.key(.Char { ch: 'o' }, none, CutMsg.TrimEnd)
     v.key(.Char { ch: 'c' }, none, CutMsg.Crop)
-    v.key(.Char { ch: 'm' }, none, CutMsg.Mute { on: !s.cut.mute })
-    v.key(.Char { ch: 's' }, cmd, CutMsg.Export)
+    v.key(.Char { ch: 'z' }, none, CutMsg.Span { tool: .AddZoom })
+    v.key(.Char { ch: 'z' }, cmd, CutMsg.Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, CutMsg.Redo)
+    v.key(.Char { ch: 'y' }, cmd, CutMsg.Redo)
+    v.key(.Char { ch: 's' }, cmd, CutMsg.Panel { open: true })
+    v.key(.Char { ch: '+' }, none, CutMsg.Zoom { factor: 1.5 })
+    v.key(.Char { ch: '-' }, none, CutMsg.Zoom { factor: 1.0 / 1.5 })
     v.key(.Escape, none, CutMsg.Escape)
-    if s.cropping { v.key(.Enter, none, CutMsg.Crop) }
+    if s.cropping { v.key(.Enter, none, CutMsg.Crop) } else if s.aiming { v.key(.Enter, none, CutMsg.Span { tool: .Aim }) }
+    let tools: Vec<(u32, ui.Mods, Tool)> = [
+        ('i', none, .StartHere), ('o', none, .EndHere), ('s', none, .Split), ('m', none, .Mute)
+        ('d', cmd, .Duplicate), ('c', cmd, .Copy), ('x', cmd, .Cut), ('v', cmd, .Paste)
+    ]
+    for (ch, mods, tool) in tools {
+        v.key(.Char { ch }, mods, CutMsg.Tool { tool })
+    }
+    v.key(.Delete, none, CutMsg.Tool { tool: .Delete })
+    v.key(.Backspace, none, CutMsg.Tool { tool: .Delete })
 }

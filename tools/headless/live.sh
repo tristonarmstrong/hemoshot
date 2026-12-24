@@ -11,5 +11,6 @@ for d in /dev/snd /dev/v4l "$HOME/.config/pipewire" "$HOME/.config/wireplumber" 
     /usr/share/pipewire/pipewire.conf.d /usr/share/wireplumber/wireplumber.conf.d; do
     [ -d "$d" ] && hide="$hide --tmpfs $d"
 done
+# With its own process list, the sandbox stops all its programs when it ends. Pids inside it are not the pids outside.
 # shellcheck disable=SC2086
-exec bwrap --dev-bind / / $hide --setenv MOCK_SANDBOX 1 "$@"
+exec bwrap --unshare-pid --die-with-parent --dev-bind / / --proc /proc $hide --setenv MOCK_SANDBOX 1 "$@"

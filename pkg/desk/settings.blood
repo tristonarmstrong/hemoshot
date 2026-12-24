@@ -31,10 +31,26 @@ pub fn VideoFormat.extension(f: VideoFormat) -> str {
     pub after_copy: bool = true
     pub after_save: bool = true
     pub after_edit: bool = true
-    pub record_fps: u32 = 30
     pub record_format: VideoFormat = .Mp4
     pub record_mic: bool = false
     pub record_system_audio: bool = false
+    /// The node name of the microphone. Empty means the default one.
+    pub record_mic_device: str = ""
+    /// Record only the sound of this program. Empty means all sound of the system.
+    pub record_app: str = ""
+    pub record_mono: bool = false
+    pub record_quality: VideoQuality = .High
+    /// The largest shorter side of the video in pixels. 0 keeps the size.
+    pub record_max_size: u32 = 0
+    /// Turn off the notification banners while a recording runs.
+    pub record_quiet: bool = true
+    /// Keep the pointer apart from the picture, for the video editor.
+    pub record_pointer_apart: bool = false
+    /// Show the menu in the top bar all the time. Our GNOME extension reads this name.
+    pub top_bar_menu: bool = false
+    /// Without a value, `after_edit` decides. See `opens_editor`.
+    pub record_edit: Option<bool> = .None
+    pub record_copy: bool = false
     pub ocr_language: str = "eng"
     pub upload_url: str = ""
     pub upload_token: str = ""
@@ -42,11 +58,19 @@ pub fn VideoFormat.extension(f: VideoFormat) -> str {
     pub hotkey_area: str = "<Control><Shift>4"
     pub hotkey_screen: str = "<Control><Shift>3"
     pub hotkey_record: str = "<Control><Shift>5"
+    pub hotkey_pause: str = "<Control><Shift><Alt>p"
+    pub hotkey_restart: str = "<Control><Shift><Alt>r"
 }
+
+/// Whether the video editor opens after a recording. An old file has one setting for both.
+pub fn Settings.opens_editor(s: Settings) -> bool { s.record_edit ?? s.after_edit }
 
 /// The shortcuts that the settings ask for.
 pub fn Settings.hotkeys(s: Settings) -> Hotkeys {
-    Hotkeys { area: s.hotkey_area.clone(), screen: s.hotkey_screen.clone(), record: s.hotkey_record.clone() }
+    Hotkeys {
+        area: s.hotkey_area.clone(), screen: s.hotkey_screen.clone(), record: s.hotkey_record.clone()
+        pause: s.hotkey_pause.clone(), restart: s.hotkey_restart.clone()
+    }
 }
 
 pub struct Loaded {
@@ -61,7 +85,6 @@ pub fn settings_path() -> str needs { std.sys.Env } {
 
 priv fn clamp_values(mut s: Settings) {
     s.jpeg_quality = std.num.clamp(s.jpeg_quality, 1, 100)
-    s.record_fps = std.num.clamp(s.record_fps, 1, 120)
     s.delay_seconds = std.num.min(s.delay_seconds, 60)
 }
 

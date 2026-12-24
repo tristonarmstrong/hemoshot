@@ -5,7 +5,11 @@ namespace reel
 /// Test pictures at the size that the mock portal tells.
 fn test_rig(size: str) -> Rig {
     let caps = if size == "" { "video/x-raw,width=640,height=360,framerate=30/1" } else { "video/x-raw,width=${size.replace("x", ",height=")},framerate=30/1" }
-    Rig { video: ["videotestsrc", "is-live=true", "!", caps], tones: true }
+    let devices = desk.SoundDevices {
+        mics: [desk.Mic { name: "usb", label: "Yeti Stereo Microphone" }, desk.Mic { name: "built-in", label: "MacBook Pro Microphone" }]
+        apps: [desk.SoundApp { name: "Firefox", streams: [1] }, desk.SoundApp { name: "Spotify", streams: [2] }]
+    }
+    Rig { video: ["videotestsrc", "is-live=true", "!", caps], tones: true, fake: .Some(Fake { devices, mic_level: 0.45, system_level: 0.8 }) }
 }
 
 fn news_line(n: News) -> str {
@@ -56,7 +60,7 @@ fn play_engine(move p: Plan, rig: Rig, script: str) needs { bus.Sys, std.sys.Fs,
 }
 
 /// Steps for a window without a display, separated by `;`:
-/// `key CODE [MODS]`, `type CHAR`, `click X Y`, `move X Y`, `down`, `up`, `wait MS`, `until WORD`, `shot NAME`.
+/// `key CODE [MODS]`, `type CHAR`, `wheel DY [MODS]`, `click X Y`, `move X Y`, `down`, `menu` (the right button), `up`, `wait MS`, `until WORD`, `shot NAME`.
 struct Script {
     pub steps: Vec<str> = []
     pub at: u64 = 0
@@ -100,8 +104,10 @@ fn Script.turn<W: std.Copy + std.Eq, M>(mut s: Script, mut r: ui.app.Runner<W, M
             }
         }
         "down" => poke(mut r, id, ui.engine.EV_DOWN, 0, s.x, s.y)
+        "menu" => poke(mut r, id, ui.engine.EV_DOWN, 1u32 << ui.engine.BUTTON_SHIFT, s.x, s.y)
         "up" => poke(mut r, id, ui.engine.EV_UP, 0, s.x, s.y)
         "key" => poke(mut r, id, ui.engine.EV_KEY, if n.len() > 2 { n[2].to_u32() } else { 0 }, n[1].to_i32(), 0)
+        "wheel" => poke(mut r, id, ui.engine.EV_SCROLL, if n.len() > 2 { n[2].to_u32() } else { 0 }, 0, (0 - n[1] * 16).to_i32())
         "type" => poke(mut r, id, ui.engine.EV_TEXT, 0, 0, parts[1].byte(0).to_i32())
         "quit" => poke(mut r, id, ui.engine.EV_QUIT, 0, 0, 0)
         "shot" => {
@@ -131,34 +137,61 @@ fn play_recorder(o: RecordOptions, rig: Rig, move script: Script) needs { bus.Sy
         let _ = script.turn(mut r, if r.is_open(.Bar) { Win.Bar } else { Win.Setup }, "${s.phase}".replace("Phase.", ""))
     }
     say(match got {
-        .Ok(end) => "Result path=${end.path} token=${end.restore_token} warning=${end.warning} mic=${end.choices.mic} fps=${end.choices.fps}"
+        .Ok(end) => "Result path=${end.path} token=${end.restore_token} warning=${end.warning} mic=${end.choices.mic}"
         .Err(e) => "Error ${e.message()}"
     })
 }
 
+/// The pieces as source frames, for example `0-60,120-300*2`. `h` is a hidden piece, `m` a muted one, `+` a freeze and
+/// `_` a gap in milliseconds.
+fn pieces_text(s: CutterState) -> str {
+    let out: Vec<str> = []
+    for a in s.project.pieces {
+        let t = "${film.frame_at(a.start * 1000, s.clip.fps)}-${film.frame_at(a.end * 1000, s.clip.fps)}"
+        if a.speed != 1.0 { t = "$t*${decimals(a.speed, 2)}" }
+        if a.hidden { t = "${t}h" }
+        if a.mute { t = "${t}m" }
+        if a.hold_ms > 0 { t = "$t+${a.hold_ms}" }
+        if a.gap_before_ms > 0 { t = "${t}_${a.gap_before_ms}" }
+        out.push(t)
+    }
+    std.text.join(out, ",")
+}
+
 /// Runs the video editor without a display.
-fn play_cutter(o: EditOptions, move script: Script, w: f32, h: f32) needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+fn play_cutter(o: EditOptions, move script: Script, w: f32, h: f32) needs { bus.Sys, film.Loops, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
     let r = ui.app.Runner.open_headless<ui.app.Main, CutMsg>()
     defer r.close()
     let last = ""
     let frames: u64 = 0
     let shown: u64 = 0
+    // Each picture of the playback, with its time in milliseconds.
+    let times: Vec<str> = []
     let got = try drive_cutter(mut r, o, true, ui.app.Size { w, h }) { mut r, s =>
-        if s.playing && s.at != shown { frames += 1 }
+        if s.playing && s.at != shown {
+            frames += 1
+            times.push("${s.at}:${std.sys.Clock.now() / 1_000_000}")
+        }
         shown = s.at
         let ready = s.scene == .Ready && s.shot.raw != 0
-        let word = if s.progress.is_some() { "Exporting" } else if s.playing { "Playing" } else if s.scene == .Ready && !ready { "Loading" } else { "${s.scene}".replace("Scene.", "") }
-        let line = "$word at=${s.at} span=${s.cut.span.start}-${s.cut.span.end}"
-        if s.cut.crop is .Some(b) { line = "$line crop=${b.x},${b.y},${b.w},${b.h}" }
+        let word = if s.progress.is_some() { "Exporting" } else if s.card.is_some() { "Done" } else if s.playing { "Playing" } else if s.scene == .Ready && !ready { "Loading" } else { "${s.scene}".replace("Scene.", "") }
+        let line = "$word at=${s.at} frames=${s.frames()} pieces=${pieces_text(s)}"
+        if s.selected != 0 { line = "$line selected=${s.selected}" }
+        if s.picked != .None { line = "$line picked=${s.picked}" }
+        if s.project.crop is .Some(b) { line = "$line crop=${b.x},${b.y},${b.w},${b.h}" }
         if s.notice is .Some(n) { line = "$line note=${n.text}" }
+        if s.panel { line = "$line panel tried=${s.tried} expect=${s.plan().w}x${s.plan().h}" }
+        if s.progress.is_some() { line = "$line try=${s.attempt}" }
+        if s.card is .Some(c) { line = "$line file=${c.size} said=${c.said}" }
         if s.why != "" { line = "$line why=${s.why}" }
         if word != "Playing" && line != last {
-            if last.starts_with("Playing") { say("Shown $frames") }
+            if last.starts_with("Playing") { say("Shown $frames ${std.text.join(times, ",")}") }
             say(line)
             last = line.clone()
         }
         if word == "Playing" && !last.starts_with("Playing") {
             frames = 0
+            times.clear()
             say(line)
             last = line.clone()
         }
@@ -169,6 +202,114 @@ fn play_cutter(o: EditOptions, move script: Script, w: f32, h: f32) needs { bus.
         .Ok(paths) => "Result ${std.text.join(paths, ",")}"
         .Err(e) => "Error ${e.message()}"
     })
+}
+
+/// One real export without a window. `stop` is the progress at which it stops, or 0.
+fn play_export(mut spec: desk.ExportSpec, stop: u32) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found = try play_export_on(mut spec, stop)
+    say_export(found)
+}
+
+priv fn say_export(found: Result<Option<desk.ExportDone>, desk.Error>) needs { std.sys.Stdio } {
+    say(match found {
+        .Ok(.Some(d)) => "Saved ${d.path} size=${d.size} picture=${d.w}x${d.h} note=${d.note}"
+        .Ok(.None) => "Stopped"
+        .Err(e) => "Failed ${e.message()}"
+    })
+}
+
+priv fn play_export_on(mut spec: desk.ExportSpec, stop: u32) -> Option<desk.ExportDone> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { desk.Error } {
+    let info = desk.probe_video(spec.input)?
+    spec.width = info.width
+    spec.height = info.height
+    if info.fps >= 1.0 { spec.fps = info.fps }
+    spec.duration_ms = info.duration_ms
+    spec.has_audio = info.has_audio()
+    let encoders = desk.detect_encoders()?
+    say("Encoders h264=${encoders.h264} hevc=${encoders.hevc} hw_h264=${encoders.hw_h264} hw_hevc=${encoders.hw_hevc}")
+    let last: u32 = 0
+    desk.export_video(spec, encoders) { permille, attempt =>
+        if permille < last { say("Back $permille after $last") }
+        last = permille
+        if attempt > 1 && permille == 800 { say("Try $attempt") }
+        stop == 0 || permille < stop
+    }?
+}
+
+/// One real export of a project file, and optionally a file with the pointer.
+fn play_project(names: desk.ExportSpec, project: str, track: str, stop: u32) needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let got = try play_project_on(names, project, track, stop)
+    say_export(got)
+}
+
+priv fn play_project_on(names: desk.ExportSpec, project: str, track: str, stop: u32) -> Option<desk.ExportDone> needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { desk.Error } {
+    let clip = Clip.of(names.input, desk.probe_video(names.input)?)
+    let job = Movie { clip: clip.clone(), project: read_project(project, clip)? }
+    if track != "" {
+        job.track = film.PointerTrack.from_json(text_of(track)?) catch { _ => fail .Invalid { message: "The pointer file is bad." } }
+    }
+    if job.project.sound.music != "" { job.music_ms = desk.sound_length_ms(job.project.sound.music)? }
+    let spec = desk.ExportSpec { choices: names.choices.clone(), folder: names.folder.clone(), stem: names.stem.clone(), dest: names.dest.clone(), ..job.spec() }
+    let encoders = desk.detect_encoders()?
+    say("Direct ${job.project.is_simple()} frames ${job.project.timeline().frames(clip.fps)}")
+    let begin = std.sys.Clock.now()
+    let last: u32 = 0
+    let got = export_project(spec, job, encoders) { permille, attempt =>
+        if permille < last { say("Back $permille after $last") }
+        last = permille
+        if attempt > 1 { say("Try $attempt") }
+        stop == 0 || permille < stop
+    }?
+    say("Took ${(std.sys.Clock.now() - begin) / 1_000_000} ms")
+    got
+}
+
+/// The files for `play_stills`, the numbers of the output frames, and the size of the pictures.
+struct StillJob { pub video: str, pub project: str, pub track: str, pub frames: str, pub out: str, pub w: u32, pub h: u32 }
+
+/// The preview of some output frames through the code of the worker for single pictures, as raw RGBA in one file.
+/// It tells the time for each picture of a frame that it already has.
+fn play_stills(j: StillJob) needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let got = try play_stills_on(j)
+    if got is .Err(e) { say("Failed ${e.message()}") }
+}
+
+priv fn play_stills_on(j: StillJob) needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { desk.Error } {
+    let clip = Clip.of(j.video, desk.probe_video(j.video)?)
+    let job = Movie { clip: clip.clone(), project: read_project(j.project, clip)? }
+    if j.track != "" { job.track = film.PointerTrack.from_json(text_of(j.track)?) catch { _ => fail .Invalid { message: "The pointer file is bad." } } }
+    let painter = Painter.new()
+    let kept = Kept { pixels: std.bytes.Bytes.new() }
+    let all: Vec<u8> = []
+    let (count, spent) = (0u64, 0u64)
+    for word in j.frames.split(",") {
+        let at = std.num.parse_u64(word) ?? 0
+        let p = make_still(mut painter, mut kept, job, at, j.w, j.h)?
+        let from = all.len()
+        all.resize_u8(from + p.pixels.len(), 0)
+        all.copy_from_slice(from, p.pixels, 0, p.pixels.len())
+        let begin = std.sys.Clock.now()
+        let old = job.project.clone()
+        job.project.frame.shadow = 0.9 - job.project.frame.shadow
+        job.project.frame.padding += 0.03
+        let _ = make_still(mut painter, mut kept, job, at, j.w, j.h)?
+        job.project = move old
+        spent += std.sys.Clock.now() - begin
+        count += 1
+    }
+    std.sys.Fs.write(j.out, all) catch { std.sys.IoError { kind, .. } => fail .File { path: j.out.clone(), message: kind.message() } }
+    say("Stills $count again_us=${spent / count / 1000}")
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { desk.Error } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), message: kind.message() }, _ => fail .Invalid { message: "The file is not text." } }
+}
+
+/// The project in a file. The file does not need the source, because the video tells it.
+priv fn read_project(path: str, c: Clip) -> film.Project needs { std.sys.Fs } fails { desk.Error } {
+    let p = film.Project.from_json(text_of(path)?) catch { _ => fail .Invalid { message: "The project file is bad." } }
+    if p.source.w != c.w || p.source.h != c.h { fail .Invalid { message: "The project file is for a different video." } }
+    p
 }
 
 fn say(text: str) needs { std.sys.Stdio } {
@@ -184,6 +325,8 @@ fn flag(args: Vec<str>, name: str, other: str) -> str {
     other.clone()
 }
 
+fn number(args: Vec<str>, name: str) -> u64 { std.num.parse_u64(flag(args, name, "0")) ?? 0 }
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -194,15 +337,51 @@ pub fn main() -> u8 {
             reel.say(match got { .Ok(_) => "done", .Err(e) => e.message() })
             return if got.is_ok() { 0 } else { 1 }
         }
+        if args[0] == "export" {
+            let format: desk.ExportFormat = match flag(args, "format", "mp4") {
+                "hevc" => .Hevc
+                "webm" => .Webm
+                "gif" => .Gif
+                _ => .Mp4
+            }
+            let quality: desk.Quality = match flag(args, "quality", "high") {
+                "maximum" => .Maximum
+                "balanced" => .Balanced
+                "compact" => .Compact
+                _ => .High
+            }
+            let gif = number(args, "gif").to_u32()
+            let choices = desk.ExportChoices {
+                format, quality, side: number(args, "side").to_u32(), fps: number(args, "fps").to_u32(), gif_fps: if gif == 0 { 15 } else { gif }
+                limit: number(args, "limit"), hardware: number(args, "hw") == 1
+            }
+            let edit = desk.Edit { start_ms: number(args, "start"), end_ms: number(args, "end"), mute: number(args, "mute") == 1 }
+            let dest = flag(args, "dest", "")
+            let spec = desk.ExportSpec { input: flag(args, "path", ""), edit, choices, folder: args[1].clone(), stem: flag(args, "stem", "out"), dest }
+            if flag(args, "stills", "") != "" {
+                let (w, h) = (number(args, "w").to_u32(), number(args, "h").to_u32())
+                provide { film.Loops } { reel.play_stills(reel.StillJob { video: flag(args, "path", ""), project: flag(args, "project", ""), track: flag(args, "track", ""), frames: flag(args, "stills", ""), out: flag(args, "dest", ""), w, h }) }
+                return 0
+            }
+            if flag(args, "project", "") != "" {
+                provide { film.Loops } { reel.play_project(spec, flag(args, "project", ""), flag(args, "track", ""), number(args, "stop").to_u32()) }
+                return 0
+            }
+            reel.play_export(mut spec, number(args, "stop").to_u32())
+            return 0
+        }
         if std.sys.Env.var("BLOODSHOT_MOCK") is .None {
             reel.say("run this command through tools/mock-portal/run.py")
             return 2
         }
-        let c = reel.Choices { format: if flag(args, "format", "mp4") == "webm" { .Webm } else { .Mp4 }, mic: flag(args, "mic", "0") == "1", system_audio: flag(args, "sound", "0") == "1" }
+        if args[0] == "pointer" { return if (try reel.pointer_probe.run(args.slice(1, args.len()))).is_ok() { 0 } else { 1 } }
+        let c = reel.Choices { quiet: flag(args, "quiet", "0") == "1", format: if flag(args, "format", "mp4") == "webm" { .Webm } else { .Mp4 }, mic: flag(args, "mic", "0") == "1", system_audio: flag(args, "sound", "0") == "1" }
         let area: Option<reel.ScreenArea> = if flag(args, "area", "0") == "1" { .Some(reel.ScreenArea { x: 300, y: 150, w: 600, h: 300, image_w: 1920, image_h: 1080 }) } else { .None }
         let rig = reel.test_rig(flag(args, "size", ""))
         if flag(args, "broken", "0") == "1" { rig.video = ["no-such-element"] }
-        let p = reel.Plan { choices: c, area, token: "old", folder: args[1].clone(), stem: flag(args, "stem", "take"), control: reel.control_dir() ?? "" }
+        let p = reel.Plan { choices: c, area, token: "old", folder: args[1].clone(), stem: flag(args, "stem", "take"), control: reel.control_dir() ?? ""
+            software: (std.sys.Env.var("BLOODSHOT_ENCODER") ?? "") == "software", free_file: std.sys.Env.var("BLOODSHOT_FREE_FILE") ?? ""
+        }
         if args[0] == "engine" { 
             let got = try reel.play_engine(move p, rig, flag(args, "script", "go,1000,stop"))
             if got is .Err(e) { reel.say("$e") }
@@ -211,14 +390,15 @@ pub fn main() -> u8 {
             c.countdown = (std.num.parse_u64(flag(args, "countdown", "0")) ?? 0).to_u32()
             let hide = flag(args, "hide", "")
             if hide != "" { c.hide = .Some(hide == "1") }
-            let o = reel.RecordOptions { choices: c, area, restore_token: flag(args, "token", ""), folder: args[1].clone(), stem: flag(args, "stem", "take"), start_now: flag(args, "now", "0") == "1" }
+            let sound = reel.SoundChoice { mic: flag(args, "device", ""), app: flag(args, "app", "") }
+            let o = reel.RecordOptions { choices: c, sound, area, restore_token: flag(args, "token", ""), folder: args[1].clone(), stem: flag(args, "stem", "take"), start_now: flag(args, "now", "0") == "1" }
             provide { ui.WindowHost } { reel.play_recorder(o, rig, reel.Script.read(flag(args, "steps", ""), flag(args, "shots", args[1]))) }
         }
         if args[0] == "edit" {
-            let o = reel.EditOptions { path: flag(args, "path", ""), folder: args[1].clone() }
+            let o = reel.EditOptions { path: flag(args, "path", ""), folder: args[1].clone(), track: flag(args, "track", ""), apart: number(args, "apart") == 1 }
             let w = std.num.parse_f64(flag(args, "w", "1120")) ?? 1120.0
             let h = std.num.parse_f64(flag(args, "h", "736")) ?? 736.0
-            provide { ui.WindowHost } { reel.play_cutter(o, reel.Script.read(flag(args, "steps", ""), flag(args, "shots", args[1])), w.to_f32(), h.to_f32()) }
+            provide { ui.WindowHost, film.Loops } { reel.play_cutter(o, reel.Script.read(flag(args, "steps", ""), flag(args, "shots", args[1])), w.to_f32(), h.to_f32()) }
         }
         0
     }

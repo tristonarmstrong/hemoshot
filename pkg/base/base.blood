@@ -43,12 +43,17 @@ priv fn has_terminal() -> bool needs { std.sys.Fs } {
     out.starts_with("/dev/pts/") || out.starts_with("/dev/tty")
 }
 
+/// Shows a notification.
+pub fn notify(title: str, body: str) needs { std.sys.Host } {
+    let sent = try bus.notify(bus.Note { title: title.clone(), body: body.clone() })
+    if sent.is_err() { let _ = complain("cannot show a notification") }
+}
+
 /// Tells a problem: on the error output, and in a notification when there is no terminal.
 pub fn warn(text: str) needs { std.sys.Host } {
     let _ = complain(text)
     if has_terminal() { return }
-    let sent = try bus.notify(bus.Note { title: "bloodshot", body: text.clone() })
-    if sent.is_err() { let _ = complain("cannot show a notification") }
+    notify("bloodshot", text)
 }
 
 /// The full path of a file that the user named.

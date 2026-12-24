@@ -21,23 +21,7 @@ pub fn reveal_argv(path: str) -> Vec<str> {
 }
 
 /// A `file://` address with the special bytes escaped.
-pub fn file_uri(path: str) -> str {
-    let hex = "0123456789ABCDEF"
-    let out = std.bytes.Bytes.new()
-    out.push_str("file://")
-    for i in 0..path.len() {
-        let c = path.byte(i)
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
-        if plain {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte((c >> 4).to_u64()))
-            out.push_byte(hex.byte((c & 15).to_u64()))
-        }
-    }
-    out.to_str() ?? "file://"
-}
+pub fn file_uri(path: str) -> str { desk.file_uri(path) }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
@@ -59,7 +43,7 @@ pub fn picture_path(path: str, kind: desk.EntryKind) -> str needs { std.sys.Fs }
 
 priv fn copy_file(p: Pick) -> str needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
     if p.kind == .Video {
-        desk.copy_with(desk.clip_argvs("text/uri-list"), std.bytes.of_str("${file_uri(p.path)}\r\n").view_of())?
+        desk.copy_file_ref(p.path)?
         return "Copied the file"
     }
     let img = desk.load_image(picture_path(p.path, p.kind))?
@@ -115,6 +99,8 @@ pub fn perform(p: Pick, s: desk.Settings, go_on: () -> bool) -> Report needs { s
     ReplaceBroken { settings: desk.Settings }
     InstallShortcuts { settings: desk.Settings }
     RemoveShortcuts
+    /// Runs the installer of the GNOME extension.
+    InstallExtension
 }
 
 priv fn do_change(c: Change, path: str, program: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { desk.Error } {
@@ -135,10 +121,11 @@ priv fn do_change(c: Change, path: str, program: str) -> Report needs { std.sys.
             desk.uninstall_hotkeys()?
             Report.done("Shortcuts removed")
         }
+        .InstallExtension => Report.done(desk.run_extension(program, "install")?)
     }
 }
 
-/// Saves the file at `path`, or installs the shortcuts for the binary `program`.
+/// Saves the file at `path`, or installs the shortcuts or the extension for the binary `program`.
 pub fn apply(c: Change, path: str, program: str) -> Report needs { std.sys.Fs, std.sys.Process } {
     try {
         do_change(c, path, program)?

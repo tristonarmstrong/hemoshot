@@ -7,6 +7,8 @@ namespace recorder
     pub token: str = ""
     pub window: bool = false
     pub countdown: u32 = 3
+    /// Whether the control bar hides. Without a value, the kind of source decides.
+    pub hide: Option<bool> = .None
 }
 
 /// A missing or damaged file gives the defaults. The only loss is one more dialog.
@@ -26,41 +28,75 @@ priv fn remember(done: reel.Recorded, s: desk.Settings) needs { std.sys.Host } f
     memory.token = done.restore_token.clone()
     memory.window = c.window
     memory.countdown = c.countdown
+    memory.hide = c.hide
     desk.save_private(path, std.json.encode(memory))?
-    let same = s.record_fps == c.fps && s.record_format == c.format && s.record_mic == c.mic && s.record_system_audio == c.system_audio
+    let same = s.record_format == c.format && s.record_mic == c.mic && s.record_system_audio == c.system_audio
+        && s.record_mic_device == done.sound.mic && s.record_app == done.sound.app
     if same { return }
     // Do not write over a settings file that we cannot read.
     let now = desk.load_settings(desk.settings_path())
     if now.error is .Some(_) { return }
     let next = now.settings
-    next.record_fps = c.fps
     next.record_format = c.format
     next.record_mic = c.mic
     next.record_system_audio = c.system_audio
+    next.record_mic_device = done.sound.mic.clone()
+    next.record_app = done.sound.app.clone()
     desk.save_settings(desk.settings_path(), next)?
 }
 
 /// Opens the recorder. With an area, it records only that part of the screen.
-priv fn record(area: Option<reel.ScreenArea>) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
+priv fn record(area: Option<reel.ScreenArea>) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
     let s = base.load()
     let old = load_memory()
     let stem = desk.expand_template(s.name_template, desk.local_stamp() catch { e => fail base.Stop.Why(e.message()) })
+    // Data of videos that are gone does not stay for ever.
+    let places: [str; 2] = [desk.record_folder(s), desk.trash_dir()]
+    desk.prune_pointers(desk.pointer_dir(), places, std.sys.Clock.wall().ns)
     let choices = reel.Choices {
-        window: old.window, countdown: old.countdown, fps: s.record_fps, format: s.record_format
-        mic: s.record_mic, system_audio: s.record_system_audio
+        window: old.window, countdown: old.countdown, hide: old.hide, format: s.record_format
+        mic: s.record_mic, system_audio: s.record_system_audio, mono: s.record_mono
+        quality: s.record_quality, max_size: s.record_max_size, quiet: s.record_quiet, apart: s.record_pointer_apart
     }
-    let options = reel.RecordOptions { choices, area, restore_token: old.token, folder: desk.record_folder(s), stem }
+    let options = reel.RecordOptions {
+        choices, area, restore_token: old.token, folder: desk.record_folder(s), stem
+        sound: reel.SoundChoice { mic: s.record_mic_device.clone(), app: s.record_app.clone() }
+        state_dir: state_dir()
+    }
     let done = reel.record(options) catch { e => fail base.Stop.Why(e.message()) }
     let kept = try remember(done, s)
     if kept is .Err(e) { let _ = base.complain(e.message()) }
-    if done.warning != "" { let _ = base.complain(done.warning) }
+    if done.warning != "" {
+        let _ = base.complain(done.warning)
+        base.notify("bloodshot", done.warning)
+    }
     if done.path == "" { return }
     base.say(done.path)
-    if s.after_edit { video(done.path)? }
+    if s.record_copy {
+        let copied = try desk.copy_file_ref(done.path)
+        if copied is .Err(e) { base.warn("cannot copy the recording: ${e.message()}") }
+    }
+    let shown: Result<(), base.Stop> = if s.opens_editor() { try video(done.path) } else { .Err(.Cancelled) }
+    if shown is .Err(why) {
+        base.notify("Recording saved", saved_words(done.path))
+        if why != .Cancelled { fail why.clone() }
+    }
+}
+
+/// The text of the notification. An editable pointer is not in the picture, so the user must know.
+priv fn saved_words(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if reel.load_pointer_file(desk.pointer_dir(), path) is .Some((.Editable, _)) { "$path\nThe pointer shows after you export the video." } else { path.clone() }
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } { std.path.parent(base.state_path("recorder.json")) ?? "" }
+
+/// A recorder that crashed can leave the notification banners off.
+priv fn restore_banners() needs { std.sys.Host } {
+    if !reel.is_recording() { desk.restore_banners(std.path.join(state_dir(), reel.BANNER_NOTE)) }
 }
 
 /// A `record` without an area stops the recording that runs, so that one shortcut starts and stops.
-priv fn answer(r: part.Request) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
+priv fn answer(r: part.Request) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
     match r {
         .Record { area: .Some(a) } => record(.Some(reel.ScreenArea {
             x: a.x, y: a.y, w: a.w, h: a.h, image_w: a.image_w, image_h: a.image_h
@@ -68,7 +104,7 @@ priv fn answer(r: part.Request) needs { std.sys.Host, std.tasks.Tasks, ui.Window
         }))?
         .Record { area: .None } => if reel.is_recording() { order(.Stop)? } else { record(.None)? }
         .Control { word } => {
-            let .Some(c) = reel.parse_control(word) else { fail base.Stop.Why("record accepts stop, pause or discard") }
+            let .Some(c) = reel.parse_control(word) else { fail base.Stop.Why("record accepts stop, pause, restart or discard") }
             order(c)?
         }
         .Video { file } => video(file)?
@@ -80,7 +116,7 @@ priv fn order(c: reel.Control) needs { std.sys.Host } fails { base.Stop } {
 }
 
 /// Opens the video editor.
-priv fn video(file: str) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
+priv fn video(file: str) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
     let folder = desk.record_folder(base.load())
     let path = if file == "" { "" } else { base.full_path(file) }
     let made = reel.edit(reel.EditOptions { path, folder: folder.clone(), browse: folder }) catch { e => fail base.Stop.Why(e.message()) }
@@ -88,10 +124,13 @@ priv fn video(file: str) needs { std.sys.Host, std.tasks.Tasks, ui.WindowHost } 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { film.Loops, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let got = try part.parse_request(std.os.args())
         match got {
-            .Ok(r) => base.finish(try answer(r))
+            .Ok(r) => {
+                restore_banners()
+                base.finish(try answer(r))
+            }
             .Err(.Contract) => part.WRONG_CONTRACT
             .Err(.Words) => { let _ = base.complain("the recorder got a wrong request"); 2 }
         }

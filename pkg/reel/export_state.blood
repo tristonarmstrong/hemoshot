@@ -1,0 +1,102 @@
+/// The export in the state of the editor: the panel with the choices, and the card of the new file.
+namespace reel
+
+/// The recording and the project, for a worker.
+fn CutterState.movie(s: CutterState) -> Movie {
+    let project = s.project.clone()
+    // Without pointer data there are no clicks, and the output can stay simple.
+    if s.track.clicks.is_empty() {
+        project.click.effect = .Off
+        project.sound.click = .Off
+    }
+    Movie { project, track: s.track.clone(), clip: s.clip.clone(), music_ms: s.music_ms }
+}
+
+/// The export that the present settings ask for.
+fn CutterState.spec(s: CutterState) -> desk.ExportSpec {
+    desk.ExportSpec { choices: copy_choices(s.choices), ..s.movie().spec() }
+}
+
+/// The picture and the bitrate that the export will have.
+fn CutterState.plan(s: CutterState) -> desk.Plan { desk.plan_export(s.movie().source(s.choices), s.choices) }
+
+/// The length of the result in milliseconds.
+fn CutterState.out_ms(s: CutterState) -> u64 { s.line.length_us / 1000 }
+
+fn copy_choices(c: desk.ExportChoices) -> desk.ExportChoices {
+    desk.ExportChoices {
+        format: c.format, quality: c.quality, side: c.side, fps: c.fps, gif_fps: c.gif_fps
+        limit: c.limit, custom: c.custom, custom_mb: c.custom_mb.clone(), hardware: c.hardware
+    }
+}
+
+/// Why there can be no export now, or an empty text.
+fn CutterState.blocked(s: CutterState) -> str {
+    if s.scene != .Ready { return "No video is open." }
+    if s.choices.bad_limit() { return "Type a number of MB for the limit." }
+    if s.line.length_us == 0 { return "All pieces are hidden, so there is no video." }
+    let p = s.plan()
+    if !p.fits { return desk.too_large_text(s.choices.limit_bytes()) }
+    if s.choices.format == .Hevc && s.encoders.no_hevc() != "" { return "${s.encoders.no_hevc()}." }
+    ""
+}
+
+/// The messages of the export panel and of the card of the new file.
+fn CutterState.export_update(mut s: CutterState, m: CutMsg) {
+    match m {
+        .Format { format } => {
+            if format == .Hevc && s.encoders.no_hevc() != "" { return }
+            s.choices.format = format
+        }
+        .Quality { quality } => s.choices.quality = quality
+        .Side { side } => s.choices.side = side
+        .Fps { fps } => s.choices.fps = fps
+        .GifFps { fps } => s.choices.gif_fps = fps
+        .Limit { bytes } => {
+            s.choices.limit = bytes
+            s.choices.custom = false
+        }
+        .Custom => {
+            if s.choices.custom_mb == "" { s.choices.custom_mb = "8" }
+            s.choices.custom = true
+        }
+        .CustomText { text } => if text.len() <= 12 { s.choices.custom_mb = text.clone() }
+        .Hardware { on } => s.choices.hardware = on
+        .Save { to } => {
+            if !s.panel || s.ask != .None || s.blocked() != "" { return }
+            s.pause()
+            s.target_file = to
+            if to == .Choose { s.ask = .Dest } else { s.start_export("") }
+        }
+        .CardClose => {
+            s.work.push(.StopShare)
+            s.card = .None
+        }
+        .Share { act } => if s.card is .Some(c) && !c.busy {
+            s.work.push(.Share { act })
+            let next = copy_made(c)
+            next.busy = true
+            next.bad = false
+            next.said = if act == .Upload { "The file uploads" } else { "" }
+            s.card = .Some(move next)
+        }
+        _ => {}
+    }
+}
+
+fn copy_made(c: Made) -> Made {
+    Made { path: c.path.clone(), size: c.size, w: c.w, h: c.h, note: c.note.clone(), said: c.said.clone(), bad: c.bad, busy: c.busy }
+}
+
+/// Closes the panel and starts the export. `dest` is the path from the save dialog.
+fn CutterState.start_export(mut s: CutterState, dest: str) {
+    s.panel = false
+    s.dest = dest.clone()
+    s.progress = .Some(0)
+    s.attempt = 1
+    s.left_s = 0
+    s.timed = .None
+    s.card = .None
+    s.work.push(.Remember)
+    s.work.push(.Export)
+}

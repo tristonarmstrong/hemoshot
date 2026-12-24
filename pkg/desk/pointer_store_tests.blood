@@ -1,0 +1,50 @@
+namespace desk
+
+test "pointer data follows its video and not its path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pointer")?
+        defer tmp.close_quiet()
+        let (dir, store) = (tmp.path().clone(), "${tmp.path()}/data/pointer")
+        let long: Vec<u8> = Vec.filled(200_000, 7)
+        std.sys.Fs.write("$dir/a.mp4", long)?
+        save_pointer(store, "$dir/a.mp4", "one")?
+        assert std.sys.Fs.stat(pointer_path(store, "$dir/a.mp4")?)?.mode & 0o777 == 0o600
+        // A new name keeps the data.
+        std.sys.Fs.rename("$dir/a.mp4", "$dir/b.mp4")?
+        assert load_pointer(store, "$dir/b.mp4")? is .Some("one")
+        // Another video at the old path has none, also with the same size.
+        long[199_999] = 8
+        std.sys.Fs.write("$dir/a.mp4", long)?
+        assert load_pointer(store, "$dir/a.mp4")?.is_none()
+        forget_pointer(store, "$dir/b.mp4")?
+        assert load_pointer(store, "$dir/b.mp4")?.is_none()
+        let got = try load_pointer(store, "$dir/none.mp4")
+        assert got is .Err(.File { .. })
+    }
+}
+
+test "old data goes away only when its video is gone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prune")?
+        defer tmp.close_quiet()
+        let (dir, store) = (tmp.path().clone(), "${tmp.path()}/data/pointer")
+        std.sys.Fs.make_dir_all("$dir/videos")?
+        let names = ["stays", "renamed", "gone"]
+        for name in names {
+            std.sys.Fs.write("$dir/videos/$name.mp4", std.bytes.of_str(name))?
+            save_pointer(store, "$dir/videos/$name.mp4", "{\"version\":1,\"mode\":\"Video\",\"video\":\"$dir/videos/$name.mp4\",\"samples\":[]}")?
+        }
+        let gone = pointer_path(store, "$dir/videos/gone.mp4")?
+        std.sys.Fs.rename("$dir/videos/renamed.mp4", "$dir/videos/other.mp4")?
+        std.sys.Fs.remove("$dir/videos/gone.mp4")?
+        let now = std.sys.Clock.wall().ns
+        let places: [str; 1] = ["$dir/videos"]
+        // Young data stays.
+        prune_pointers(store, places, now)
+        assert std.sys.Fs.list(store)?.len() == 3
+        prune_pointers(store, places, now + 91 * 24 * 3600 * 1_000_000_000)
+        assert std.sys.Fs.list(store)?.len() == 2 && !std.sys.Fs.exists(gone)?
+        assert load_pointer(store, "$dir/videos/stays.mp4")?.is_some()
+        assert load_pointer(store, "$dir/videos/other.mp4")?.is_some()
+    }
+}

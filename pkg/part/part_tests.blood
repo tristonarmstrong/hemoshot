@@ -22,7 +22,7 @@ test "the program adapter gives each result" {
         let dir = tmp.path().clone()
         let ask = Request.Control { word: "stop" }
         for (name, script, want) in [
-            ("ok", "[ \"$1 $2 $3\" = '1 control stop' ]", "ok"), ("old", "exit 3", "OtherVersion"), ("bad", "exit 1", "Told")
+            ("ok", "[ \"$1 $2 $3\" = '2 control stop' ]", "ok"), ("old", "exit 3", "OtherVersion"), ("bad", "exit 1", "Told")
         ] {
             let path = std.path.join(dir, name)
             std.sys.write_text(path, "#!/bin/sh\n$script\n")?

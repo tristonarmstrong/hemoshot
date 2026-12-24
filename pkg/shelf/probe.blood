@@ -217,8 +217,20 @@ priv fn play_settings(dir: str, o: shelf.SettingsOptions, acts: Vec<Act>, names:
     } catch { shelf.NoWindow {} => std.sys.Stdio.eprintln("no window host") }
 }
 
+/// The recording page in each state of the GNOME extension.
+priv fn extension_shots(dir: str) needs { ui.WindowHost, std.sys.Stdio } {
+    let names: Vec<str> = ["extension-runs", "extension-stopped", "extension-missing"]
+    let states: [shelf.Extension; 3] = [.Runs, .Stopped, .Missing]
+    for i in 0..3u64 {
+        let o = settings_options(dir)
+        o.extension = states[i]
+        o.settings.record_pointer_apart = true
+        play_settings(dir, o, [.Key { code: 50, mods: 1 }, .Move { x: 500.0, y: 300.0 }, .Wheel { dy: 5000.0 }, .Shot { n: i }], names, false)
+    }
+}
+
 priv fn settings_shots(dir: str) needs { ui.WindowHost, std.sys.Stdio } {
-    let names: Vec<str> = ["capture", "recording", "text", "shortcuts", "recordkey", "keyset", "upload", "small-capture", "broken", "small-keys"]
+    let names: Vec<str> = ["capture", "recording", "text", "shortcuts", "recordkey", "keyset", "upload", "small-capture", "broken", "small-keys", "recording-full", "keys-full"]
     play_settings(dir, settings_options(dir), [
         .Shot { n: 0 },
         .Key { code: 50, mods: 1 },
@@ -237,6 +249,10 @@ priv fn settings_shots(dir: str) needs { ui.WindowHost, std.sys.Stdio } {
         .Shot { n: 7 },
         .Key { code: 52, mods: 1 },
         .Shot { n: 9 },
+        .Size { w: 800, h: 1180 }, .Key { code: 50, mods: 1 },
+        .Shot { n: 10 },
+        .Key { code: 52, mods: 1 },
+        .Shot { n: 11 },
     ], names, false)
     let bad = settings_options(dir)
     bad.load_error = .Some("/home/sam/.config/bloodshot/settings.json: not a valid settings file")
@@ -321,7 +337,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let dir = args[1].clone()
     provide { ui.WindowHost } {
         if what == "shots" || what == "history" { history_shots(dir) }
-        if what == "shots" || what == "settings" { settings_shots(dir) }
+        if what == "shots" || what == "settings" {
+            settings_shots(dir)
+            extension_shots(dir)
+        }
         if what == "perf" { perf(dir) }
         if what == "check" {
             if shelf.self_check(dir) {

@@ -1,0 +1,109 @@
+/// The level meters of the setup window. Each meter is a GStreamer process that runs only while its
+/// source is on and the setup window is open.
+namespace reel
+
+/// One meter. `key` says what it measures. An empty key means that it is off.
+linear struct Meter {
+    child: Option<std.sys.IoChild> = .None
+    key: str = ""
+    /// The start of a line that is not complete.
+    rest: str = ""
+}
+
+/// Puts `next` in the meter, and ends the program that was there.
+priv fn set_child(mut m: Meter, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut m.child, move next)
+    match move old {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+/// Ends the program of the meter.
+fn Meter.stop(mut m: Meter) needs { std.sys.Process } {
+    set_child(mut m, .None)
+    m.key = ""
+    m.rest = ""
+}
+
+fn Meter.close(move m: Meter) needs { std.sys.Process } {
+    let Meter { child, .. } = move m
+    match move child {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+priv fn spawn_meter(argv: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stderr = std.sys.Stream.Null
+    try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Makes the meter measure `key`. An empty key or no source turns it off.
+fn Meter.aim(mut m: Meter, key: str, sources: Vec<Vec<str>>) needs { std.sys.Process } {
+    let want = if sources.len() == 0 { "" } else { key.clone() }
+    if want == m.key { return }
+    m.stop()
+    if want == "" { return }
+    // The key stays also when the program does not start, so that it does not try again and again.
+    m.key = want
+    set_child(mut m, spawn_meter(desk.meter_argv(sources)))
+}
+
+/// Takes the bytes that the program wrote, without a long wait.
+priv fn read_waiting(mut c: std.sys.IoChild, mut bytes: std.bytes.Bytes) {
+    for _ in 0..8 {
+        let got: u64 = try {
+            c.read_stdout_within(mut bytes, 1_000_000)?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if got == 0 { break }
+    }
+}
+
+/// Reads what the program wrote. `.None` when there is no new level.
+fn Meter.read(mut m: Meter) -> Option<f32> needs { std.sys.Process } {
+    let level: Option<f32> = .None
+    let bytes = std.bytes.Bytes.new()
+    let old = std.mem.replace(mut m.child, .None)
+    match move old {
+        .Some(c) => {
+            read_waiting(mut c, mut bytes)
+            set_child(mut m, .Some(move c))
+        }
+        .None => {}
+    }
+    if bytes.is_empty() { return level }
+    let text = m.rest.clone()
+    text.push(std.bytes.to_str(bytes.view_of()) ?? "")
+    let lines = text.split("\n")
+    for i in 0..lines.len() - 1 {
+        if desk.parse_level(lines[i]) is .Some(l) { level = .Some(l) }
+    }
+    m.rest = if lines[lines.len() - 1].len() > 2000 { "" } else { lines[lines.len() - 1].clone() }
+    level
+}
+
+/// The sources of the microphone meter.
+fn mic_sources(s: RecorderState) -> Vec<Vec<str>> {
+    let device = if s.devices.mic_label(s.sound.mic).is_some() { s.sound.mic.clone() } else { "" }
+    let one: Vec<str> = if device == "" { ["pulsesrc"] } else { ["pulsesrc", "device=$device"] }
+    [move one]
+}
+
+/// The sources of the system sound meter. `monitor` is the source of all system sound.
+fn system_sources(s: RecorderState, monitor: str) -> Vec<Vec<str>> {
+    if s.sound.app == "" { return [["pulsesrc", "device=$monitor"]] }
+    let out: Vec<Vec<str>> = []
+    for serial in s.devices.streams(s.sound.app) { out.push(desk.app_source(serial)) }
+    out
+}

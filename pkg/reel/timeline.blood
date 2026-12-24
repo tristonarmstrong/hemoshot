@@ -1,4 +1,4 @@
-/// The arithmetic of the video editor: frames, time, pixels, trim and crop. It has no side effects.
+/// The arithmetic of the video editor: frames, time, pixels and crop. It has no side effects.
 namespace reel
 
 /// An open video. `fps` is always more than 0.
@@ -10,12 +10,20 @@ struct Clip {
     pub fps: f64 = 30.0
     pub sound: bool = false
     pub size: u64 = 0
+    /// The color matrix of the pictures, for ffmpeg.
+    pub matrix: str = "bt709"
 }
+
+/// The frames of this video at a size.
+fn Clip.reading(c: Clip, w: u32, h: u32) -> Reading { Reading { path: c.path.clone(), matrix: c.matrix.clone(), fps: c.fps, w, h } }
 
 fn Clip.of(path: str, i: desk.VideoInfo) -> Clip {
     let fps = if i.fps >= 1.0 && i.fps <= 1000.0 { i.fps } else { 30.0 }
-    Clip { path: path.clone(), duration_ms: i.duration_ms, w: i.width, h: i.height, fps, sound: i.has_audio(), size: i.size }
+    Clip { path: path.clone(), duration_ms: i.duration_ms, w: i.width, h: i.height, fps, sound: i.has_audio(), size: i.size, matrix: i.matrix.clone() }
 }
+
+/// The source for a project. Its length is the start of the frame after the last one.
+fn Clip.source(c: Clip) -> film.Source { film.Source { w: c.w, h: c.h, length_ms: film.frame_ms(c.frames(), c.fps), fps: c.fps } }
 
 /// The number of frames, at least 1.
 fn Clip.frames(c: Clip) -> u64 { std.num.max((c.duration_ms.to_f64() * c.fps / 1000.0 + 0.5).to_u64(), 1) }
@@ -28,44 +36,8 @@ fn Clip.seek_ms(c: Clip, frame: u64) -> u64 {
     if frame == 0 { 0 } else { ((frame.to_f64() - 0.5) * 1000.0 / c.fps).to_u64() }
 }
 
-/// The frame of a time.
-fn Clip.frame_at(c: Clip, ms: u64) -> u64 { std.num.min((ms.to_f64() * c.fps / 1000.0 + 0.001).to_u64(), c.frames() - 1) }
-
 /// The frames of one second.
 fn Clip.second(c: Clip) -> u64 { std.num.max((c.fps + 0.5).to_u64(), 1) }
-
-/// The part that stays: from `start` up to, but not with, `end`.
-@derive(Copy, Eq, Show) struct Span { pub start: u64 = 0, pub end: u64 = 0 }
-
-fn Span.len(s: Span) -> u64 { s.end - s.start }
-
-/// The shortest part that the user can keep: a tenth of a second.
-fn Clip.least(c: Clip) -> u64 { std.num.min(std.num.max((c.fps / 10.0 + 0.5).to_u64(), 1), c.frames()) }
-
-/// Moves the start. It stays before the end.
-fn Clip.set_start(c: Clip, s: Span, frame: u64) -> Span {
-    Span { start: std.num.min(frame, s.end - std.num.min(c.least(), s.end)), end: s.end }
-}
-
-/// Moves the end. `frame` is the first frame that goes away.
-fn Clip.set_end(c: Clip, s: Span, frame: u64) -> Span {
-    Span { start: s.start, end: std.num.min(std.num.max(frame, s.start + c.least()), c.frames()) }
-}
-
-/// The x of the start of a frame on a track of width `w`.
-fn Clip.x_of(c: Clip, frame: u64, w: f32) -> f32 { (frame.to_f64() / c.frames().to_f64()).to_f32() * w }
-
-/// The frame edge nearest to an x: 0 up to the number of frames.
-fn Clip.edge_at(c: Clip, x: f32, w: f32) -> u64 {
-    if w <= 0.0 || !(x > 0.0) { return 0 }
-    std.num.min((x.to_f64() / w.to_f64() * c.frames().to_f64() + 0.5).to_u64(), c.frames())
-}
-
-/// The frame under an x.
-fn Clip.at_x(c: Clip, x: f32, w: f32) -> u64 {
-    if w <= 0.0 || !(x > 0.0) { return 0 }
-    std.num.min((x.to_f64() / w.to_f64() * c.frames().to_f64()).to_u64(), c.frames() - 1)
-}
 
 /// `m:ss.cc`, with hundredths of a second.
 fn fine_time(ms: u64) -> str {
@@ -97,14 +69,14 @@ const LEAST_CROP: i64 = 32
 
 priv fn between(x: i64, low: i64, high: i64) -> i64 { std.num.max(low, std.num.min(x, high)) }
 
-/// The crop after a drag of `dx`, `dy` video pixels from `from`. It stays in the video and all values are even.
-fn drag_crop(from: desk.CropBox, g: Grip, dx: f32, dy: f32, w: u32, h: u32) -> desk.CropBox {
+/// The box after a drag of `dx`, `dy` video pixels from `from`. No side becomes smaller than `least`. It stays in the video and all values are even.
+fn drag_crop(from: desk.CropBox, g: Grip, dx: f32, dy: f32, w: u32, h: u32, least: i64) -> desk.CropBox {
     let (vw, vh) = (w.to_i64() / 2 * 2, h.to_i64() / 2 * 2)
     let (mx, my) = ((dx / 2.0).to_i64() * 2, (dy / 2.0).to_i64() * 2)
     let (x0, y0) = (from.x.to_i64(), from.y.to_i64())
     let (x1, y1) = (x0 + from.w.to_i64(), y0 + from.h.to_i64())
-    let least_w = std.num.min(LEAST_CROP, vw)
-    let least_h = std.num.min(LEAST_CROP, vh)
+    let least_w = std.num.min(least, vw)
+    let least_h = std.num.min(least, vh)
     if g == .Move {
         let x = between(x0 + mx, 0, vw - (x1 - x0))
         let y = between(y0 + my, 0, vh - (y1 - y0))
@@ -127,61 +99,4 @@ fn grip_at(r: Spot, x: f32, y: f32) -> Option<Grip> {
     let bottom = !top && y > r.y + r.h - near
     .Some(if top && left { .NW } else if top && right { .NE } else if bottom && left { .SW } else if bottom && right { .SE }
         else if top { .N } else if bottom { .S } else if left { .W } else if right { .E } else { .Move })
-}
-
-/// The output size. The number is the shorter side.
-@derive(Copy, Eq) enum Scale { Original, P1080, P720, P480 }
-
-fn Scale.side(s: Scale) -> u32 {
-    match s {
-        .Original => 0
-        .P1080 => 1080
-        .P720 => 720
-        .P480 => 480
-    }
-}
-
-/// Whether the preset makes the picture smaller. The editor never makes it larger.
-fn Scale.fits(s: Scale, w: u32, h: u32) -> bool { s == .Original || s.side() < std.num.min(w, h) }
-
-/// The values for ffmpeg: one side is 0, and ffmpeg keeps the shape. Both are 0 for the original size.
-fn Scale.sides(s: Scale, w: u32, h: u32) -> (u32, u32) {
-    if s == .Original || !s.fits(w, h) { return (0, 0) }
-    if w >= h { (0, s.side()) } else { (s.side(), 0) }
-}
-
-/// The size of the result.
-fn Scale.result(s: Scale, w: u32, h: u32) -> (u32, u32) {
-    let (a, b) = s.sides(w, h)
-    if a == 0 && b == 0 { return (w / 2 * 2, h / 2 * 2) }
-    if a == 0 { (even(w.to_f32() * b.to_f32() / h.to_f32()), b) } else { (a, even(h.to_f32() * a.to_f32() / w.to_f32())) }
-}
-
-/// The settings for the export.
-@derive(Copy) struct Montage {
-    pub span: Span = Span {}
-    pub speed: f64 = 1.0
-    pub crop: Option<desk.CropBox> = .None
-    pub scale: Scale = .Original
-    pub mute: bool = false
-    pub format: desk.ExportFormat = .Mp4
-}
-
-/// The size before the scale.
-fn Montage.shape(k: Montage, c: Clip) -> (u32, u32) { if k.crop is .Some(b) { (b.w, b.h) } else { (c.w, c.h) } }
-
-/// What the export does.
-fn Montage.edit(k: Montage, c: Clip) -> desk.Edit {
-    let (cw, ch) = k.shape(c)
-    let (width, height) = k.scale.sides(cw, ch)
-    desk.Edit {
-        start_ms: c.ms_of(k.span.start)
-        end_ms: if k.span.end >= c.frames() { 0 } else { c.ms_of(k.span.end) }
-        speed: k.speed
-        crop: k.crop
-        width
-        height
-        mute: k.mute
-        format: k.format
-    }
 }

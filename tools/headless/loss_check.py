@@ -4,6 +4,7 @@
 It runs `build/bloodshot` in the private headless desktop with the mock portal.
 """
 import json, os, shutil, stat, subprocess, sys, time
+from suite import no_gpu_memory
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 APP, WORK = os.path.join(ROOT, "build", "bloodshot"), os.path.join(ROOT, "build", "loss-check")
@@ -11,6 +12,20 @@ CHECKS = []
 
 
 def check(f): CHECKS.append(f); return f
+
+
+# Runs the app and waits for it. drive.py closes the desktop, with all temporary files, only after this program ends.
+# So the list has the files that are there when the app exits.
+WAIT = r'''"$@" & app=$!
+trap 'kill $app' TERM
+wait $app; status=$?
+wait $app 2>/dev/null
+ls "$XDG_RUNTIME_DIR" | grep bloodshot-upload > "$HOME/left"
+exit $status
+'''
+
+
+class NoGpuMemory(Exception): pass
 
 
 class Home:
@@ -25,6 +40,7 @@ class Home:
         tool = os.path.join(self.bin, "wl-copy")
         with open(tool, "w") as f: f.write('#!/bin/sh\ncat > "$HOME/clip.bin"\n' if clip else "#!/bin/sh\nexit 1\n")
         os.chmod(tool, 0o755)
+        self.tool("wait-for-app", WAIT)
         self.env = dict(os.environ, HOME=self.dir, XDG_CONFIG_HOME=self.dir + "/.config", XDG_STATE_HOME=self.dir + "/.local/state",
                         PATH=self.bin + ":" + os.environ["PATH"], LD_LIBRARY_PATH=os.path.join(ROOT, "build", "lib"))
 
@@ -39,10 +55,11 @@ class Home:
 
     def run(self, steps, *args, mode="ok", size="1200x800"):
         got = subprocess.run([sys.executable, os.path.join(ROOT, "tools/mock-portal/run.py"), mode, sys.executable,
-                              os.path.join(ROOT, "tools/headless/drive.py"), "--size", size, steps, "--", APP, *args],
+                              os.path.join(ROOT, "tools/headless/drive.py"), "--size", size, steps, "--", os.path.join(self.bin, "wait-for-app"), APP, *args],
                              env=self.env, capture_output=True, text=True, timeout=60)
         self.open = "still open" in got.stdout
         self.text = got.stdout + got.stderr
+        if no_gpu_memory(self.text): raise NoGpuMemory
         return got.returncode
 
     def files(self): return sorted(os.listdir(self.pictures))
@@ -118,19 +135,12 @@ def save_as_over_the_original():
     assert open(picture, "rb").read() == before, "the original changed"
 
 
-# A program that does not end in time. A watcher outside its process tree notes when it dies,
-# and whether the temporary upload file goes away while the desktop still runs.
+# A program that does not end in time. A watcher outside its process tree notes when it dies.
 STUCK = r'''echo $$ > "$HOME/pid"
-file=
-if [ "${0##*/}" = curl ]; then file=$(sed -n 's/^form = "upload=@\\"\(.*\)\\""$/\1/p'); echo "$file" > "$HOME/sent"; fi
+if [ "${0##*/}" = curl ]; then sed -n 's/^form = "upload=@\\"\(.*\)\\""$/\1/p' > "$HOME/sent"; fi
 setsid -f sh -c 'start=$(date +%s.%N)
     while kill -0 "$1" 2>/dev/null; do sleep 0.05; done
-    echo "$start $(date +%s.%N)" > "$HOME/died"
-    [ -n "$2" ] || exit 0
-    while [ -S "${2%/*}/shot-0" ]; do
-        if [ ! -e "$2" ]; then echo yes > "$HOME/removed"; exit 0; fi
-        sleep 0.05
-    done' watch $$ "$file" </dev/null >/dev/null 2>&1
+    echo "$start $(date +%s.%N)" > "$HOME/died"' watch $$ </dev/null >/dev/null 2>&1
 exec sleep 30
 '''
 REPLY = r'''cat > /dev/null
@@ -155,12 +165,13 @@ def jobs(name, program, script):
 
 
 def stopped(h, within):
-    time.sleep(0.5)
     assert h.read("pid"), "the program did not start"
+    limit = time.monotonic() + 5
+    while not h.read("died") and time.monotonic() < limit: time.sleep(0.05)
     assert not os.path.exists("/proc/" + h.read("pid")), "the program still runs"
     start, end = map(float, h.read("died").split())
     assert end - start < within, f"it ran for {end - start:.1f} s"
-    if "bloodshot-upload" in (h.read("sent") or ""): assert h.read("removed") == "yes", "the temporary upload file stayed"
+    if "bloodshot-upload" in (h.read("sent") or ""): assert h.read("left") == "", f"the temporary upload file stayed: {h.read('left')}"
     assert h.clip() is None, "something was copied"
 
 
@@ -226,5 +237,6 @@ if __name__ == "__main__":
     for f in CHECKS:
         if sys.argv[1:] and f.__name__ not in sys.argv[1:]: continue
         try: f(); print("ok  ", f.__name__, flush=True)
+        except NoGpuMemory: bad += 1; print("--  ", f.__name__, "not run: no GPU memory", flush=True)
         except Exception as e: bad += 1; print("FAIL", f.__name__, repr(e), flush=True)
     sys.exit(1 if bad else 0)

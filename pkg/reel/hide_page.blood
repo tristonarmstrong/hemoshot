@@ -1,0 +1,65 @@
+/// The page for the hidden areas.
+namespace reel
+
+/// The most rows of the list.
+priv const MOST_AREAS: u64 = 40
+
+fn hide_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    if s.picked_region() is .Some(r) { one_area(s, r, mut v) } else {
+        lines(mut v, "help", "Drag on the picture to hide a part of it.", INK)
+        lines(mut v, "note", "On this page, the picture is the full recording, without its background and its zooms.", FAINT)
+    }
+    if !s.project.regions.is_empty() { area_list(s, mut v) }
+}
+
+priv fn area_to(r: film.Region) -> CutMsg { set(.Region { r }) }
+
+priv fn one_area(s: CutterState, r: film.Region, mut v: ui.View<CutMsg>) {
+    group(mut v, "Cover", "") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for (cover, name) in [(film.Cover.Solid, "Solid"), (.Blur, "Blur"), (.Pixelate, "Pixelate")] { items.push(pick(name, r.cover == cover, area_to(film.Region { cover, ..r }))) }
+        segments(mut v, "cover", (SIDE_W - 8.0) / 3.0, items)
+        if r.cover == .Solid { lines(mut v, "safe", "One color. Nothing of the content stays in the new video.", FAINT) }
+        else { lines(mut v, "warn", "Somebody can guess what is below it. For passwords and other secrets, use Solid.", 0xe8b04a) }
+    }
+    if r.cover == .Solid { color_tiles(s, r.color, mut v) } else {
+        dial(mut v, "Strength", percent(r.strength), r.strength, true) { x, first => CutMsg.Edit { change: .Region { r: film.Region { strength: round_part(x), ..r } }, first } }
+    }
+    let always = r.start == 0 && r.end >= s.project.source.length_ms
+    group(mut v, "Time", if always { "The whole recording" } else { "${fine_time(r.start)} to ${fine_time(r.end)}" }) { mut v =>
+        v.row("ends", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let half = Look { w: (SIDE_W - 8.0) / 2.0, h: 32.0, kind: .Soft }
+            word_button(mut v, "from", "Starts here", .None, half, CutMsg.Span { tool: .StartHere })
+            word_button(mut v, "to", "Ends here", .None, half, CutMsg.Span { tool: .EndHere })
+        }
+        if !always { wide_button(mut v, "always", "Hide in the whole recording", .None, true, CutMsg.Span { tool: .Always }) }
+    }
+}
+
+priv fn area_list(s: CutterState, mut v: ui.View<CutMsg>) {
+    let all = s.project.regions
+    group(mut v, "Hidden areas", "${all.len()}") { mut v =>
+        v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            for i in 0..std.num.min(all.len(), MOST_AREAS) { area_row(s, all[i], i, mut v) }
+            if all.len() > MOST_AREAS { write(mut v, "more", "and ${all.len() - MOST_AREAS} more on the timeline", words(FAINT, 12.0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+priv fn area_row(s: CutterState, r: film.Region, i: u64, mut v: ui.View<CutMsg>) {
+    let on = s.picked == .Region { id: r.id }
+    let name = "Area ${i + 1}"
+    v.row("area${r.id}", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.stack("pick", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let look = ui.Style { font: ui.Font.sized(0.0, 0), radius: 6.0, hover_bg: .Some(rgb(0xffffff, if on { 0.13 } else { 0.05 })), pressed_bg: .Some(rgb(0xffffff, 0.16)), ..paint_box(0xffffff, if on { 0.11 } else { 0.0 }) }
+            v.button_box("hit", name, .Fill, .Fill, v.style(look), CutMsg.Span { tool: .Pick { id: r.id } })
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.decorative()
+                write(mut v, "name", name, words(INK, 13.0, ui.FACE_REGULAR))
+                v.space()
+                write(mut v, "time", if r.start == 0 && r.end >= s.project.source.length_ms { "Always" } else { "${fine_time(r.start)} to ${fine_time(r.end)}" }, words(FAINT, 12.0, ui.FACE_REGULAR))
+            }
+        }
+        icon_button(mut v, "delete", "Delete $name", .Trash, Look { w: 28.0, h: 28.0 }, CutMsg.Span { tool: .RemoveArea { id: r.id } })
+    }
+}

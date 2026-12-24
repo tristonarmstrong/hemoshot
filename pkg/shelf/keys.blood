@@ -149,13 +149,13 @@ priv fn taken_by_desktop(text: str) -> Option<str> {
     .None
 }
 
-pub const SHORTCUT_NAMES: [str; 3] = ["Select an area", "Capture the screen", "Record the screen"]
+pub const SHORTCUT_NAMES: [str; 5] = ["Select an area", "Capture the screen", "Record the screen", "Pause the recording", "Restart the recording"]
 
 /// What is wrong with shortcut `i` of `all`, or an empty text.
-pub fn conflict(all: [str; 3], i: u64) -> str {
+pub fn conflict(all: [str; 5], i: u64) -> str {
     let text = all[i].clone()
     if text == "" { return "" }
-    for j in 0..3u64 {
+    for j in 0..5u64 {
         if j != i && all[j] != "" && same(text, all[j]) { return "Same as \"${SHORTCUT_NAMES[j]}\"." }
     }
     if taken_by_desktop(text) is .Some(what) { return "The desktop can use this to $what." }

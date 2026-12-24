@@ -1,0 +1,154 @@
+/// Change the size of a picture, or of a part of it.
+///
+/// When the picture becomes larger, the filter is bilinear. When it becomes smaller, each new pixel is the average of
+/// the exact area below it. The two are equal at scale 1, so a zoom has no visible change of the filter.
+namespace film
+
+/// The functions of `c/loops.c`. A root provides them with `provide { film.Loops } { ... }`.
+pub shareable extern service Loops {
+    fn mix_rows(src: [u8], stride: u64, weights: [u16], mut out: [u16]) -> i32 = "bloodshot_film_mix_rows"
+    fn mix_columns(row: [u16], first: [u32], weights: [u16], mut out: [u8]) -> i32 = "bloodshot_film_mix_columns"
+    fn add_row(row: [u8], mut sums: [u16]) -> i32 = "bloodshot_film_add_row"
+    fn end_row(sums: [u16], factor: u32, mut out: [u8]) -> i32 = "bloodshot_film_end_row"
+}
+
+/// A picture of RGBA pixels that this module only reads.
+@derive(Copy) priv struct Size { w: u64, h: u64 }
+
+/// A rectangle of a picture in pixels. It can start in the middle of a pixel.
+@derive(Copy, Eq) struct Window { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+/// The source pixels for each output pixel of one axis.
+struct Plan {
+    first: Vec<u32> = []
+    weights: Vec<u16> = []
+    taps: u64 = 1
+    /// True if each output pixel is exactly one source pixel, in sequence.
+    same: bool = false
+}
+
+/// `from` and `length` are the window on this axis. Only the pixels from `low` up to `high` are used, and
+/// the edge pixels repeat. The weights of one pixel add up to `unit`.
+fn Plan.fill(mut p: Plan, from: f64, length: f64, n: u64, low: u64, high: u64, unit: u32) {
+    p.first.clear()
+    p.weights.clear()
+    let step = length / n.to_f64()
+    let width = std.f64.max(step, 1.0)
+    p.taps = std.num.min(width.ceil().to_u64() + 1, high - low)
+    p.same = step == 1.0 && from == from.floor() && from >= low.to_f64() && from.to_u64() + n <= high
+    if p.same {
+        p.taps = 1
+        for i in 0..n {
+            p.first.push((from.to_u64() + i).to_u32())
+            p.weights.push(unit.to_u16())
+        }
+        return
+    }
+    let floor = low.to_i64()
+    let top = high.to_i64() - 1
+    let reach = width.ceil().to_i64() + 1
+    for i in 0..n {
+        let left = from + (i.to_f64() + 0.5) * step - width / 2.0
+        let start = left.floor().to_i64()
+        let base = std.num.clamp(start, floor, high.to_i64() - p.taps.to_i64())
+        let at = p.weights.len()
+        for _ in 0..p.taps { p.weights.push(0) }
+        // The end of each share is rounded, not the share. So the sum is always `unit`.
+        let done: u32 = 0
+        for k in 0..reach {
+            let j = start + k
+            let share = std.f64.clamp(((j + 1).to_f64() - left) / width, 0.0, 1.0)
+            let sum = if k + 1 == reach { unit } else { (share * unit.to_f64()).round().to_u32() }
+            let slot = at + (std.num.clamp(j, floor, top) - base).to_u64()
+            p.weights[slot] = (p.weights[slot].to_u32() + sum - done).to_u16()
+            done = sum
+        }
+        p.first.push(base.to_u32())
+    }
+}
+
+/// The buffers of a scaler. Keep it for the next frame.
+priv struct Scaler {
+    down: Plan = Plan {}
+    across: Plan = Plan {}
+    row: Vec<u16> = []
+    line: Vec<u8> = []
+    sums: Vec<u16> = []
+}
+
+priv const ROW_UNIT: u32 = 256
+priv const COLUMN_UNIT: u32 = 32768
+
+/// The pixels that a window touches, but not more than the bounds: from and to.
+priv fn touched(from: f64, length: f64, most: u64) -> (u64, u64) {
+    let a = std.num.min(from.floor().to_u64(), most - 1)
+    (a, std.num.clamp((from + length).ceil().to_u64(), a + 1, most))
+}
+
+/// Set the plans for one window. `bound` is the area whose pixels are allowed.
+priv fn Scaler.aim(mut s: Scaler, size: Size, window: Window, bound: Window, w: u64, h: u64) {
+    let (x0, x1) = touched(bound.x, bound.w, size.w)
+    let (y0, y1) = touched(bound.y, bound.h, size.h)
+    s.across.fill(window.x, window.w, w, x0, x1, COLUMN_UNIT)
+    s.down.fill(window.y, window.h, h, y0, y1, ROW_UNIT)
+}
+
+/// Make row `y` of the output.
+priv fn Scaler.make_row(mut s: Scaler, src: [u8], size: Size, y: u64, mut out: [u8]) needs { Loops } {
+    let n = out.len() / 4
+    let top = s.down.first[y].to_u64()
+    if s.down.same && s.across.same {
+        let at = (top * size.w + s.across.first[0].to_u64()) * 4
+        let _ = std.slice.copy_bytes(mut out, src[at..at + out.len()])
+        return
+    }
+    let taps = s.down.taps
+    // Only the columns that the window needs.
+    let x0 = s.across.first[0].to_u64()
+    let x1 = s.across.first[n - 1].to_u64() + s.across.taps
+    let len = (x1 - x0) * 4
+    if s.row.len() < size.w * 4 { s.row = Vec.filled<u16>(size.w * 4, 0) }
+    let stride = size.w * 4
+    let at = top * stride + x0 * 4
+    let weights = s.down.weights[y * taps..(y + 1) * taps]
+    let a = Loops.mix_rows(src[at..at + (taps - 1) * stride + len], stride, weights, mut s.row.slice_mut(x0 * 4, x1 * 4))
+    let b = Loops.mix_columns(s.row[0..x1 * 4], s.across.first, s.across.weights, mut out)
+    assert a == 1 && b == 1
+}
+
+/// Draw a window of `src` into the box `at` of `dst`. `bound` is the area whose pixels are allowed.
+priv fn stretch(mut s: Scaler, src: [u8], size: Size, window: Window, bound: Window, mut dst: [u8], dst_w: u64, at: Box4) needs { Loops } {
+    if at.w == 0 || at.h == 0 { return }
+    s.aim(size, window, bound, at.w, at.h)
+    for y in 0..at.h {
+        let to = ((at.y + y) * dst_w + at.x) * 4
+        s.make_row(src, size, y, mut dst[to..to + at.w * 4])
+    }
+}
+
+/// A box of full pixels.
+@derive(Copy, Eq) priv struct Box4 { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+/// Draw the average of several windows, for motion blur.
+priv fn stretch_many(mut all: Vec<Scaler>, src: [u8], size: Size, windows: Vec<Window>, bound: Window, mut dst: [u8], dst_w: u64, at: Box4) needs { Loops } {
+    let n = windows.len()
+    for _ in all.len()..std.num.max(n, all.len()) { all.push(Scaler {}) }
+    for i in 0..n { all[i].aim(size, windows[i], bound, at.w, at.h) }
+    let len = at.w * 4
+    let line = std.mem.take(mut all[0].line)
+    let sums = std.mem.take(mut all[0].sums)
+    line.resize_u8(len, 0)
+    if sums.len() != len { sums = Vec.filled<u16>(len, 0) }
+    let factor = 65536 / n.to_u32() + 1
+    for y in 0..at.h {
+        std.slice.fill(mut sums[0..len], 0)
+        for i in 0..n {
+            all[i].make_row(src, size, y, mut line)
+            let _ = Loops.add_row(line, mut sums)
+        }
+        let to = ((at.y + y) * dst_w + at.x) * 4
+        let _ = Loops.end_row(sums, factor, mut dst[to..to + len])
+    }
+    all[0].line = move line
+    all[0].sums = move sums
+}

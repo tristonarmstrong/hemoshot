@@ -1,0 +1,171 @@
+/// The sound of the output: which part of the recording plays at which sample, and the filters after that.
+/// The preview and the export use the same plan. It has no side effects.
+namespace reel
+
+const SAMPLE_RATE: u64 = 48_000
+
+/// The sound of one piece, in samples of the output. `at` is the first sample.
+@derive(Copy, Eq, Show) struct SoundRun {
+    pub at: u64 = 0
+    pub count: u64 = 0
+    pub start_us: u64 = 0
+    pub speed: f64 = 1.0
+}
+
+/// What the output needs from one moment to its end.
+@derive(Eq) struct SoundPlan {
+    pub path: str = ""
+    /// The runs with sound. The rest is silent.
+    pub runs: Vec<SoundRun> = []
+    pub total: u64 = 0
+    /// The samples at which a click starts.
+    pub clicks: Vec<u64> = []
+    pub click_volume: f32 = 0.0
+    /// The filters for all of it, as one ffmpeg graph with one input and one output.
+    pub graph: str = ""
+}
+
+fn samples_of(us: u64) -> u64 { (us.to_f64() * SAMPLE_RATE.to_f64() / 1_000_000.0 + 0.5).to_u64() }
+
+/// Left and right, and two more channels with the clicks, so that the voice filters do not change the clicks.
+fn SoundPlan.channels(p: SoundPlan) -> u64 { if p.clicks.is_empty() { 2 } else { 4 } }
+
+/// The plan from output time `from_us`.
+fn plan_sound(m: Movie, from_us: u64) -> SoundPlan {
+    let p = m.project
+    let length = p.timeline().length_us.saturating_sub(from_us)
+    let plan = SoundPlan { path: m.clip.path.clone(), total: samples_of(length), click_volume: p.sound.click_volume }
+    if m.clip.sound { plan.runs = sound_runs(p.sound_parts(), from_us) }
+    if p.sound.click_volume > 0.0 { for us in p.click_sounds(m.track) { if us >= from_us { plan.clicks.push(samples_of(us - from_us)) } } }
+    plan.graph = sound_graph(p.sound, !plan.clicks.is_empty(), if m.has_music() { m.music_ms } else { 0 }, from_us, length)
+    plan
+}
+
+priv fn sound_runs(parts: Vec<film.SoundPart>, from_us: u64) -> Vec<SoundRun> {
+    let out: Vec<SoundRun> = []
+    let last_end: u64 = 0
+    for s in parts {
+        let end = s.out_us + s.length_us
+        if s.mute || end <= from_us { continue }
+        let skip = from_us.saturating_sub(s.out_us)
+        let at = samples_of(s.out_us + skip - from_us)
+        let r = SoundRun { at, count: samples_of(end - from_us) - at, start_us: s.start_us + (skip.to_f64() * s.speed).to_u64(), speed: s.speed }
+        // A cut without a change needs no second decoder and has no seam.
+        let n = out.len()
+        if n > 0 && out[n - 1].at + out[n - 1].count == at && last_end == s.start_us && out[n - 1].speed == s.speed {
+            out[n - 1].count += r.count
+        } else {
+            out.push(r)
+        }
+        last_end = s.end_us
+    }
+    out
+}
+
+/// The filters for a speed, and how much too early they give a sound, in seconds. One `atempo` goes from 0.5 to 2
+/// without a loss of samples, so a larger change is a chain. The times are measured.
+priv fn tempo_chain(speed: f64) -> (Vec<str>, f64) {
+    let parts: Vec<str> = []
+    let early: f64 = 0.0
+    let left = speed
+    while left != 1.0 {
+        let one = std.f64.clamp(left, 0.5, 2.0)
+        parts.push("atempo=${decimals(one, 6)}")
+        early = early / one + (if one < 1.0 { 0.034 } else { 0.011 })
+        left = left / one
+        if (left - 1.0).abs() < 0.0001 { break }
+    }
+    (parts, early)
+}
+
+/// The command that gives the sound of one run as raw samples. It gives a little too much, and the reader cuts it.
+fn sound_run_argv(path: str, r: SoundRun) -> Vec<str> {
+    let (filters, early) = tempo_chain(r.speed)
+    // Start sooner in the recording, so that the filters give each sound at its time. Before the start, it is silent.
+    let start = r.start_us.to_f64() / 1_000_000.0
+    let sooner = std.f64.min(early * r.speed, start)
+    let silent = early * r.speed - sooner
+    // The sound can start later than the pictures, or have holes.
+    let all: Vec<str> = ["aresample=$SAMPLE_RATE:async=1:first_pts=0"]
+    if silent > 0.0005 { all.push("adelay=${decimals(silent * 1000.0, 0)}:all=1") }
+    all.append_move(move filters)
+    let seconds = r.count.to_f64() / SAMPLE_RATE.to_f64() * r.speed + sooner + 0.2
+    ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", decimals(start - sooner, 6), "-t", decimals(seconds, 6)
+        , "-i", "file:$path", "-map", "0:a:0", "-vn", "-sn", "-af", std.text.join(all, ","), "-ac", "2", "-ar", "$SAMPLE_RATE", "-f", "f32le", "pipe:1"]
+}
+
+// ---- The filters
+
+/// Less noise. The filter gives its samples 25 ms late, so the first ones go away and the end gets some more.
+priv fn denoise(strength: u32, floor: i32) -> str {
+    "apad=pad_dur=0.025,afftdn=nr=$strength:nf=$floor:tn=1,atrim=start=0.025,asetpts=PTS-STARTPTS"
+}
+
+/// The filters for a voice. They do not change the length.
+fn voice_filters(v: film.Voice) -> str {
+    match v {
+        .Off => ""
+        .Standard => "highpass=f=80,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=0.125:ratio=2.5:attack=10:release=200,loudnorm=I=-16:TP=-2:LRA=11"
+        .Loud => "highpass=f=80,acompressor=threshold=0.06:ratio=5:attack=5:release=120:makeup=2,loudnorm=I=-12:TP=-1.5:LRA=7"
+        .NoiseReduction => "highpass=f=90,${denoise(18, -40)},loudnorm=I=-18:TP=-2:LRA=11"
+        .Podcast => "highpass=f=75,${denoise(8, -45)},equalizer=f=250:t=q:w=1:g=-2,equalizer=f=4000:t=q:w=1:g=3,acompressor=threshold=0.09:ratio=4:attack=8:release=180:makeup=1.5,loudnorm=I=-16:TP=-1.5:LRA=8"
+        .Warm => "highpass=f=55,equalizer=f=160:t=q:w=0.9:g=4,equalizer=f=6500:t=q:w=0.8:g=-3,acompressor=threshold=0.125:ratio=2:attack=20:release=250,loudnorm=I=-18:TP=-2:LRA=12"
+    }
+}
+
+/// The time in which the music goes away at the end, in seconds.
+priv const FADE_S: f64 = 1.5
+
+/// A text for an option in a filter graph. The first step is for the option, and the second one is for the graph.
+fn graph_escape(text: str) -> str {
+    let out = text.clone()
+    for c in ["\\", "'", ":"] { out = out.replace(c, "\\$c") }
+    for c in ["\\", "'", "[", "]", ",", ";"] { out = out.replace(c, "\\$c") }
+    out
+}
+
+/// The music from output time `from_us`, or an empty text. Its label is `m`. The length 0 means no music.
+priv fn music_graph(s: film.Sound, music_ms: u64, from_us: u64, seconds: f64) -> str {
+    if music_ms == 0 { return "" }
+    let ms = from_us / 1000
+    if !s.music_loop && ms >= music_ms { return "" }
+    let from = if ms > 0 { ":seek_point=${decimals((ms % music_ms).to_f64() / 1000.0, 3)}" } else { "" }
+    let fade = std.f64.min(FADE_S, seconds)
+    let all = decimals(seconds, 6)
+    let times = if s.music_loop { "0" } else { "1" }
+    let steps: Vec<str> = [
+        "amovie=filename=${graph_escape("file:${s.music}")}:loop=$times$from"
+        "asetpts=N/SR/TB"
+        "aresample=$SAMPLE_RATE"
+        "aformat=sample_fmts=flt:channel_layouts=stereo"
+        "volume=${decimals(s.music_volume.to_f64(), 4)}"
+        "apad"
+        "atrim=end=$all"
+        "afade=t=out:st=${decimals(seconds - fade, 6)}:d=${decimals(fade, 6)}[m]"
+    ]
+    std.text.join(steps, ",")
+}
+
+/// The full graph. `music_ms` is the length of the music file, or 0 for no music. `clicks` says that the input has the channels for the clicks.
+fn sound_graph(s: film.Sound, clicks: bool, music_ms: u64, from_us: u64, length_us: u64) -> str {
+    let voice = voice_filters(s.voice)
+    if voice != "" { voice = "$voice,aresample=$SAMPLE_RATE" }
+    let music = music_graph(s, music_ms, from_us, length_us.to_f64() / 1_000_000.0)
+    // The sum of several sounds can be too loud, so a limiter is last. The encoders also need some space above it.
+    let end = if music != "" || clicks || voice != "" { "volume=${decimals(s.volume.to_f64(), 4)},alimiter=limit=0.9:level=0:latency=1" } else { "volume=${decimals(s.volume.to_f64(), 4)}" }
+    let main = if voice == "" { "anull" } else { voice }
+    let inputs: u32 = 1
+    let last = "[v]"
+    if clicks {
+        main = "asplit[x][y];[y]pan=stereo|c0=c2|c1=c3[k];[x]pan=stereo|c0=c0|c1=c1,$main"
+        last = "$last[k]"
+        inputs += 1
+    }
+    if music != "" {
+        last = "$last[m]"
+        inputs += 1
+    }
+    if inputs == 1 { return "$main,$end" }
+    let mix = "$last amix=inputs=$inputs:normalize=0:duration=first,$end"
+    if music == "" { "$main[v];$mix" } else { "$main[v];$music;$mix" }
+}

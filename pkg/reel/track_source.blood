@@ -1,0 +1,17 @@
+/// Where the pointer data of a recording comes from. The worker that opens a video calls `load_track` once.
+namespace reel
+
+/// The pointer data of a video, and true if the pointer is only in this data and not in the picture.
+/// `test_file` is a file with a `film.PointerTrack` as JSON. Only the tests give one.
+fn load_track(video: str, folder: str, test_file: str, apart: bool) -> Option<(film.PointerTrack, bool)> needs { std.sys.Fs } {
+    if test_file == "" {
+        let .Some((mode, track)) = load_pointer_file(folder, video) else { return .None }
+        return .Some((track.clone(), mode == .Editable))
+    }
+    let text = std.sys.Fs.read_text(test_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let got = try film.PointerTrack.from_json(text)
+    match got {
+        .Ok(track) => .Some((track.clone(), apart))
+        .Err(_) => .None
+    }
+}

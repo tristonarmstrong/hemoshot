@@ -1,0 +1,209 @@
+/// The picture in the middle: what it shows, and the pointer on it. During a crop, the choice of a place or work on the
+/// hidden areas, it shows the full recording without its frame and its zooms.
+namespace reel
+
+@derive(Copy, Eq) enum Shows { Output, Crop, Aim, Hide }
+
+/// The smallest side of a hidden area in pixels of the video.
+priv const LEAST_AREA: i64 = 8
+/// The distance that starts a new area.
+priv const DRAW_START: f32 = 6.0
+
+fn CutterState.stage_kind(s: CutterState) -> Shows {
+    if s.playing { return .Output }
+    if s.cropping { return .Crop }
+    if s.tab == .Hide { return .Hide }
+    if s.tab == .Zoom && s.aiming && s.picked_zoom() is .Some(z) && z.aim == .Fixed { return .Aim }
+    .Output
+}
+
+/// The size of the picture that shows.
+fn CutterState.shape(s: CutterState) -> (u32, u32) { if s.stage_kind() == .Output { s.project.output_size() } else { (s.clip.w, s.clip.h) } }
+
+/// The movie of the preview.
+fn CutterState.shown_movie(s: CutterState) -> Movie {
+    let m = s.movie()
+    if s.stage_kind() != .Output {
+        m.project.crop = .None
+        m.project.frame = film.Frame {}
+        m.project.zooms = []
+    }
+    m
+}
+
+/// The size of the area around the picture.
+fn CutterState.stage(s: CutterState) -> (f32, f32) {
+    (std.f32.max(s.w - CUT_SIDE, 0.0), std.f32.max(s.h - CUT_TOP - CUT_BAR - s.line_h(), 0.0))
+}
+
+/// The place of the picture in that area.
+fn CutterState.view(s: CutterState) -> Spot {
+    let (w, h) = s.stage()
+    let (vw, vh) = s.shape()
+    let (pw, ph) = fit_in(vw.to_f32(), vh.to_f32(), w - 48.0, h - 48.0, 2.0)
+    Spot { x: std.f32.floor((w - pw) / 2.0), y: std.f32.floor((h - ph) / 2.0), w: pw, h: ph }
+}
+
+/// The picture size to make: as large as on the screen, but not larger than the video or `most`.
+fn CutterState.pixels(s: CutterState, most: f32) -> (u32, u32) {
+    let r = s.view()
+    let (vw, vh) = s.shape()
+    let (w, h) = fit_in(vw.to_f32(), vh.to_f32(), std.f32.min(r.w * s.scale, most), std.f32.min(r.h * s.scale, most), 1.0)
+    (even(w), even(h))
+}
+
+fn CutterState.crop(s: CutterState) -> desk.CropBox {
+    if s.project.crop is .Some(c) { return desk.CropBox { x: c.x, y: c.y, w: c.w, h: c.h } }
+    whole(s.clip)
+}
+
+/// The crop box of the whole picture.
+fn whole(c: Clip) -> desk.CropBox { desk.CropBox { x: 0, y: 0, w: c.w / 2 * 2, h: c.h / 2 * 2 } }
+
+/// A box of the video in the coordinates of the area around the picture.
+priv fn CutterState.on_stage(s: CutterState, x: f32, y: f32, w: f32, h: f32) -> Spot {
+    let r = s.view()
+    Spot { x: r.x + x * r.w, y: r.y + y * r.h, w: w * r.w, h: h * r.h }
+}
+
+fn CutterState.crop_spot(s: CutterState) -> Spot { s.box_spot(s.crop()) }
+
+priv fn CutterState.box_spot(s: CutterState, b: desk.CropBox) -> Spot {
+    let (w, h) = (std.f32.max(s.clip.w.to_f32(), 1.0), std.f32.max(s.clip.h.to_f32(), 1.0))
+    s.on_stage(b.x.to_f32() / w, b.y.to_f32() / h, b.w.to_f32() / w, b.h.to_f32() / h)
+}
+
+// ---- The place of a zoom
+
+/// The part of the recording that a zoom to a fixed place shows, from 0 to 1. It is always in the crop, as in the output.
+fn CutterState.aim_box(s: CutterState, z: film.Zoom) -> Spot {
+    let c = s.project.shown()
+    let (sw, sh) = (s.clip.w.to_f32(), s.clip.h.to_f32())
+    let (cx, cy, cw, ch) = (c.x.to_f32() / sw, c.y.to_f32() / sh, c.w.to_f32() / sw, c.h.to_f32() / sh)
+    let (w, h) = (cw / z.style.level, ch / z.style.level)
+    Spot { x: std.f32.clamp(z.x - w / 2.0, cx, cx + cw - w), y: std.f32.clamp(z.y - h / 2.0, cy, cy + ch - h), w, h }
+}
+
+fn CutterState.aim_spot(s: CutterState, z: film.Zoom) -> Spot {
+    let b = s.aim_box(z)
+    s.on_stage(b.x, b.y, b.w, b.h)
+}
+
+/// Moves the middle of a zoom. The middle stays at a place that the view can reach, so the next drag starts at once.
+priv fn CutterState.aim_at(mut s: CutterState, z: film.Zoom, x: f32, y: f32) {
+    let b = s.aim_box(film.Zoom { x, y, ..z })
+    s.change(.Zoom { z: film.Zoom { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0, ..z } })
+}
+
+// ---- The hidden areas
+
+/// True if the area hides something in the frame that shows.
+fn CutterState.is_now(s: CutterState, r: film.Region) -> bool {
+    let .Some(p) = s.place() else { return false }
+    p.part != .Gap && r.start * 1000 <= p.source_us && p.source_us < std.num.max(r.end, r.start + 1) * 1000
+}
+
+fn CutterState.area_spot(s: CutterState, r: film.Region) -> Spot { s.on_stage(r.x, r.y, r.w, r.h) }
+
+priv fn CutterState.area_box(s: CutterState, r: film.Region) -> desk.CropBox {
+    let (w, h) = (s.clip.w.to_f32(), s.clip.h.to_f32())
+    desk.CropBox { x: (r.x * w + 0.5).to_u32(), y: (r.y * h + 0.5).to_u32(), w: (r.w * w + 0.5).to_u32(), h: (r.h * h + 0.5).to_u32() }
+}
+
+/// The same area with the place of a box.
+priv fn CutterState.with_box(s: CutterState, r: film.Region, b: desk.CropBox) -> film.Region {
+    let (w, h) = (s.clip.w.to_f32(), s.clip.h.to_f32())
+    film.Region { x: b.x.to_f32() / w, y: b.y.to_f32() / h, w: b.w.to_f32() / w, h: b.h.to_f32() / h, ..r }
+}
+
+/// The topmost hidden area at a point, but the selected one first.
+priv fn CutterState.area_at(s: CutterState, x: f32, y: f32) -> Option<film.Region> {
+    if s.picked_region() is .Some(r) && s.area_spot(r).holds(x, y) { return .Some(r) }
+    let found: Option<film.Region> = .None
+    for r in s.project.regions { if s.is_now(r) && s.area_spot(r).holds(x, y) { found = .Some(r) } }
+    found
+}
+
+/// The even video pixel for a point on one axis of the picture.
+priv fn pixel_at(v: f32, from: f32, size: f32, most: f32) -> u32 { (std.f32.clamp((v - from) / std.f32.max(size, 1.0), 0.0, 1.0) * most).to_u32() / 2 * 2 }
+
+/// The box between two points of the picture.
+priv fn CutterState.drawn_box(s: CutterState, x0: f32, y0: f32, x: f32, y: f32) -> desk.CropBox {
+    let r = s.view()
+    let (w, h) = (s.clip.w.to_f32(), s.clip.h.to_f32())
+    let (ax, bx) = (pixel_at(std.f32.min(x0, x), r.x, r.w, w), pixel_at(std.f32.max(x0, x), r.x, r.w, w))
+    let (ay, by) = (pixel_at(std.f32.min(y0, y), r.y, r.h, h), pixel_at(std.f32.max(y0, y), r.y, r.h, h))
+    desk.CropBox { x: ax, y: ay, w: std.num.max(bx - ax, 2), h: std.num.max(by - ay, 2) }
+}
+
+// ---- The pointer
+
+fn CutterState.view_down(mut s: CutterState, x: f32, y: f32) {
+    s.tag += 1
+    match s.stage_kind() {
+        .Output => if s.view().holds(x, y) { s.update(.Play) }
+        .Crop => if grip_at(s.crop_spot(), x, y) is .Some(grip) { s.drag = .Crop { grip, from: s.crop(), x, y } }
+        .Aim => {
+            let .Some(z) = s.picked_zoom() else { return }
+            if !s.view().holds(x, y) { return }
+            // A click outside the box brings it to the pointer.
+            if !s.aim_spot(z).holds(x, y) {
+                let r = s.view()
+                s.aim_at(z, (x - r.x) / r.w, (y - r.y) / r.h)
+            }
+            if s.picked_zoom() is .Some(now) {
+                let b = s.aim_box(now)
+                s.drag = .Aim { from: film.Zoom { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0, ..now }, x, y }
+            }
+        }
+        .Hide => {
+            if s.picked_region() is .Some(r) && grip_at(s.area_spot(r), x, y) is .Some(grip) {
+                s.drag = .Area { grip, from: r, x, y }
+                return
+            }
+            if s.area_at(x, y) is .Some(r) {
+                s.picked = .Region { id: r.id }
+                s.drag = .Area { grip: .Move, from: r, x, y }
+                return
+            }
+            s.picked = .None
+            if s.view().holds(x, y) { s.drag = .Draw { id: 0, x, y } }
+        }
+    }
+}
+
+fn CutterState.view_move(mut s: CutterState, x: f32, y: f32) {
+    let k = s.clip.w.to_f32() / std.f32.max(s.view().w, 1.0)
+    match s.drag {
+        .Crop { grip, from, x: x0, y: y0 } => s.change(.Crop { b: drag_crop(from, grip, (x - x0) * k, (y - y0) * k, s.clip.w, s.clip.h, LEAST_CROP) })
+        .Aim { from, x: x0, y: y0 } => {
+            let r = s.view()
+            s.aim_at(from, from.x + (x - x0) / r.w, from.y + (y - y0) / r.h)
+        }
+        .Area { grip, from, x: x0, y: y0 } => {
+            if (x - x0).abs() < 1.0 && (y - y0).abs() < 1.0 { return }
+            let now = s.project.region_of(from.id) ?? from
+            s.change(.Region { r: s.with_box(now, drag_crop(s.area_box(from), grip, (x - x0) * k, (y - y0) * k, s.clip.w, s.clip.h, LEAST_AREA)) })
+        }
+        .Draw { id, x: x0, y: y0 } => {
+            if id == 0 && ((x - x0).abs() < DRAW_START || (y - y0).abs() < DRAW_START) { return }
+            let b = s.drawn_box(x0, y0, x, y)
+            if id != 0 {
+                if s.project.region_of(id) is .Some(r) { s.change(.Region { r: s.with_box(r, b) }) }
+                return
+            }
+            let new = s.with_box(s.new_area(), b)
+            let made: u64 = 0
+            let _ = s.edit() { mut p =>
+                made = p.add_region(new)
+                true
+            }
+            s.picked = .Region { id: made }
+            s.drag = .Draw { id: made, x: x0, y: y0 }
+        }
+        _ => {}
+    }
+}
+
+/// A new area hides its place in the full recording with one color, because that is the safest start.
+fn CutterState.new_area(s: CutterState) -> film.Region { film.Region { start: 0, end: s.project.source.length_ms, cover: .Solid } }

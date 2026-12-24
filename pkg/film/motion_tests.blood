@@ -1,0 +1,264 @@
+namespace film
+
+priv fn check_inside(s: Sight) {
+    assert s.x >= 0.0 && s.y >= 0.0 && s.size > 0.19 && s.x + s.size <= 1.0 + 0.000000001 && s.y + s.size <= 1.0 + 0.000000001
+}
+
+/// The largest change of a view between two times.
+priv fn jump(a: Sight, b: Sight) -> f64 {
+    std.f64.max((a.size - b.size).abs(), std.f64.max((a.x - b.x).abs(), (a.y - b.y).abs()))
+}
+
+/// Check the full camera path in steps of 2 ms.
+priv fn check_path(m: Motion, most: f64) {
+    let last = m.sight(0)
+    let us: u64 = 0
+    while us < m.timeline.length_us {
+        let s = m.sight(us)
+        check_inside(s)
+        assert jump(last, s) <= most
+        last = s
+        us += 2000
+    }
+}
+
+priv fn zoomed() -> Project {
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    p.zooms = [
+        Zoom { start: 1000, end: 4000, aim: .Follow },
+        Zoom { start: 4000, end: 6000, aim: .Fixed, x: 0.0, y: 1.0, style: ZoomStyle { level: 5.0, smoothness: 1.0 } },
+        Zoom { start: 6000, end: 6300, aim: .Fixed, x: 1.0, y: 0.0, style: ZoomStyle { level: 1.2 } },
+        Zoom { start: 8000, end: 10_000, aim: .Follow, style: ZoomStyle { level: 3.0 } },
+    ]
+    p.clean()
+    p
+}
+
+test "the camera is always in the picture and never jumps" {
+    let track = track_for(1920, 1080)
+    let p = zoomed()
+    check_path(p.motion(track), 0.03)
+    // Cuts, other speeds, another order, a gap and a freeze.
+    let _ = p.split(5_000_000)
+    let _ = p.split(2_000_000)
+    let _ = p.split(9_000_000)
+    let _ = p.set_speed(p.pieces[1].id, 4.0)
+    let _ = p.set_speed(p.pieces[2].id, 0.3)
+    let _ = p.set_hold(p.pieces[0].id, 900)
+    let _ = p.set_gap(p.pieces[3].id, 700, .Black)
+    check_path(p.motion(track), 0.05)
+    let _ = p.move_to(p.pieces[3].id, 0)
+    p.crop = .Some(Crop { x: 400, y: 100, w: 700, h: 900 })
+    check_path(p.motion(track), 0.05)
+}
+
+test "the view is full out of a zoom and has its level in it" {
+    let m = zoomed().motion(track_for(1920, 1080))
+    for us in [0u64, 500_000, 1_000_000, 6_300_000, 7_000_000, 8_000_000] { assert m.sight(us) == Sight {} }
+    assert m.sight(3_000_000).size == 0.5 && m.sight(5_500_000).size == 0.2
+    // Fixed at the bottom left corner.
+    assert m.sight(5_500_000).x == 0.0 && m.sight(5_500_000).y == 0.8
+    // Zooms that touch have no full view between them.
+    for i in 0..100u64 { assert m.sight(3_900_000 + i * 2000).size <= 0.5000001 }
+}
+
+test "a move has the same length at each speed of the piece" {
+    for speed in [0.5f64, 1.0, 4.0] {
+        let p = project(1920, 1080)
+        p.zooms = [Zoom { id: 5, start: 2000, end: 10_000, aim: .Fixed }]
+        let _ = p.set_speed(1, speed)
+        let m = p.motion(PointerTrack {})
+        let from = (2_000_000.0 / speed).to_u64()
+        assert m.sight(from).size == 1.0
+        assert m.sight(from + 350_000).size < 0.95 && m.sight(from + 350_000).size > 0.55
+        assert m.sight(from + 700_000).size == 0.5
+    }
+}
+
+test "a zoom without a move" {
+    let p = project(1920, 1080)
+    p.zooms = [Zoom { id: 5, start: 2000, end: 5000, aim: .Fixed, style: ZoomStyle { smooth: false } }]
+    let m = p.motion(PointerTrack {})
+    assert m.sight(1_999_999).size == 1.0 && m.sight(2_000_000).size == 0.5
+    assert m.sight(4_999_999).size == 0.5 && m.sight(5_000_000).size == 1.0
+}
+
+test "the view rests while the pointer shakes" {
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    p.zooms = [Zoom { id: 5, start: 0, end: 10_000 }]
+    let t = PointerTrack {}
+    let seed: u64 = 1
+    for i in 0..600u64 { t.samples.push(Sample { at: i * 16, x: 900.0 + (next_random(mut seed) % 90).to_f32(), y: 500.0 + (next_random(mut seed) % 60).to_f32() }) }
+    let m = p.motion(t)
+    let rest = m.sight(1_000_000)
+    for i in 0..80u64 { assert jump(m.sight(1_000_000 + i * 100_000), rest) < 0.000001 }
+}
+
+test "the view follows the pointer" {
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    p.pointer.smoothing = 0.0
+    p.zooms = [Zoom { id: 5, start: 0, end: 10_000 }]
+    let m = p.motion(track_for(1920, 1080))
+    let us: u64 = 800_000
+    while us < 9_200_000 {
+        let .Some(at) = m.spot(us) else { assert false; return }
+        let s = m.sight(us)
+        let (x, y) = (at.x / 1920.0, at.y / 1080.0)
+        assert x > s.x && x < s.x + s.size && y > s.y && y < s.y + s.size
+        us += 50_000
+    }
+}
+
+test "the pointer is exactly at each click" {
+    let track = track_for(1920, 1080)
+    // A double click, and a click that is not on the path.
+    track.clicks.push(Click { at: 7120, x: 33.0, y: 44.0 })
+    track.clicks.push(Click { at: 7120, x: 33.0, y: 44.0 })
+    for smoothing in [0.0f32, 0.3, 1.0] {
+        for speed in [0.25f32, 1.0, 3.0] {
+            for shake in [false, true] {
+                let p = project(1920, 1080)
+                p.has_pointer = true
+                p.pointer = PointerStyle { smoothing, speed, remove_shake: shake }
+                let m = p.motion(track)
+                for c in track.clicks {
+                    let .Some(at) = m.spot(c.at * 1000) else { assert false; return }
+                    assert at.distance(Spot { x: c.x.to_f64(), y: c.y.to_f64() }) < 0.001
+                }
+                // No jump between the clicks.
+                let last = m.spot(0) ?? Spot {}
+                for i in 1..5000u64 {
+                    let now = m.spot(i * 2000) ?? Spot {}
+                    assert last.distance(now) < 60.0
+                    last = now
+                }
+            }
+        }
+    }
+}
+
+/// How much a path changes its direction.
+priv fn roughness(m: Motion) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..500u64 {
+        let a = m.spot(i * 16_000) ?? Spot {}
+        let b = m.spot(i * 16_000 + 16_000) ?? Spot {}
+        let c = m.spot(i * 16_000 + 32_000) ?? Spot {}
+        sum += (a.x + c.x - 2.0 * b.x).abs()
+    }
+    sum
+}
+
+test "more smoothing gives a smoother path" {
+    let track = track_for(1920, 1080)
+    track.clicks.clear()
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    p.pointer.smoothing = 0.0
+    let raw = roughness(p.motion(track))
+    p.pointer.remove_shake = true
+    let steady = roughness(p.motion(track))
+    p.pointer = PointerStyle { smoothing: 0.3 }
+    let soft = roughness(p.motion(track))
+    assert steady < raw * 0.7 && soft < raw / 10.0
+}
+
+/// 0 if the pointer does not show.
+priv fn alpha_at(m: Motion, p: Project, t: PointerTrack, us: u64) -> f64 { if m.look(p, t, us) is .Some(l) { l.alpha } else { 0.0 } }
+
+test "an idle pointer goes away and comes back" {
+    let p = project(1000, 1000)
+    p.has_pointer = true
+    p.pointer = PointerStyle { hide_idle: true, idle_ms: 1000 }
+    let t = PointerTrack { samples: [Sample { at: 0, x: 10.0, y: 10.0 }, Sample { at: 1000, x: 500.0, y: 500.0 }, Sample { at: 6000, x: 800.0, y: 100.0 }] }
+    let m = p.motion(t)
+    assert alpha_at(m, p, t, 1_900_000) == 1.0
+    let fading = alpha_at(m, p, t, 2_150_000)
+    assert fading > 0.2 && fading < 0.8
+    assert m.look(p, t, 3_000_000) == .None && m.look(p, t, 5_900_000) == .None
+    assert alpha_at(m, p, t, 6_200_000) == 1.0
+    p.pointer.hide_idle = false
+    assert alpha_at(m, p, t, 3_000_000) == 1.0
+}
+
+test "the pointer stops and goes back at the end" {
+    let track = track_for(1920, 1080)
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    p.pointer.stop_at_end = true
+    let m = p.motion(track)
+    assert m.spot(9_000_000) == m.spot(9_999_999) && m.spot(8_900_000) != m.spot(9_000_000)
+    p.pointer.loop_back = true
+    let back = p.motion(track)
+    let (a, b) = (back.spot(0) ?? Spot {}, back.spot(9_999_999) ?? Spot { x: 999.0 })
+    assert a.distance(b) < 0.1
+}
+
+test "a piece can hide the pointer, and a gap has none" {
+    let track = track_for(1920, 1080)
+    let p = project(1920, 1080)
+    p.has_pointer = true
+    let _ = p.split(5_000_000)
+    let _ = p.set_hide_pointer(p.pieces[1].id, true)
+    let _ = p.set_gap(1, 1000, .Black)
+    let m = p.motion(track)
+    assert m.look(p, track, 500_000) == .None && m.look(p, track, 3_000_000).is_some() && m.look(p, track, 7_000_000) == .None
+    p.click.effect = .Ripple
+    assert m.flashes(p, track, 4_100_000).len() == 1
+    assert m.flashes(p, track, 4_450_000).len() == 2
+    assert m.flashes(p, track, 8_050_000).is_empty()
+}
+
+test "automatic zooms from clicks" {
+    let p = project(1920, 1080)
+    let zooms = p.auto_zooms(track_for(1920, 1080))
+    assert zooms.len() == 2
+    assert zooms[0].start == 2200 && zooms[0].end == 4900 && zooms[0].style.level == 2.0
+    assert zooms[1].start == 6200 && zooms[1].end == 8500
+    p.set_zooms(zooms)
+    assert p.zooms.len() == 2 && p.zooms[0].id != p.pieces[0].id
+    let many = PointerTrack { clicks: [Click { at: i * 700, x: 5.0, y: 5.0 } for i in 0..300u64] }
+    let all = p.auto_zooms(many)
+    assert all.len() == 1 && all[0].start == 0 && all[0].end == 10_000
+}
+
+test "automatic zooms from rests" {
+    let p = project(1920, 1080)
+    let still = PointerTrack { samples: [Sample { at: i * 100, x: 500.0, y: 500.0 } for i in 0..90u64] }
+    assert p.auto_zooms(still).is_empty() && p.auto_zooms(PointerTrack {}).is_empty()
+    let t = PointerTrack {}
+    for i in 0..100u64 {
+        // A motion of two seconds, a rest of three seconds, and again.
+        let u = std.f32.min((i % 50).to_f32() / 20.0, 1.0)
+        t.samples.push(Sample { at: i * 100, x: if i < 50 { 100.0 + 700.0 * u } else { 800.0 + 900.0 * u }, y: 500.0 })
+    }
+    let zooms = p.auto_zooms(t)
+    assert zooms.len() == 2 && zooms[0].start < 2000 && zooms[0].end > 3000
+    assert zooms[1].start >= zooms[0].end && zooms[1].end <= 10_000
+}
+
+test "sizes for each shape" {
+    let p = project(1920, 1080)
+    assert p.output_size() == (1920, 1080)
+    p.frame.aspect = .R9x16
+    assert p.output_size() == (1080, 1920)
+    p.frame.aspect = .R1x1
+    assert p.output_size() == (1080, 1080)
+    p.frame.aspect = .R21x9
+    assert p.output_size() == (2520, 1080)
+    for a in ASPECTS {
+        p.frame.aspect = a
+        let (w, h) = p.output_size()
+        assert w % 2 == 0 && h % 2 == 0
+        if a.ratio() is .Some(r) { assert (w.to_f64() / h.to_f64() - r.0.to_f64() / r.1.to_f64()).abs() < 0.005 }
+        let l = p.layout(w, h)
+        assert l.x + l.pic_w <= w && l.y + l.pic_h <= h
+        assert (l.pic_w.to_f64() / l.pic_h.to_f64() - 16.0 / 9.0).abs() < 0.01
+        let (pw, ph) = p.preview_size(400, 300)
+        assert pw <= 400 && ph <= 300
+    }
+    for s in social_sizes() { assert s.w % 2 == 0 && s.h % 2 == 0 }
+}

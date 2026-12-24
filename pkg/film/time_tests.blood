@@ -1,0 +1,109 @@
+namespace film
+
+priv const RATES: [f64; 10] = [1.0, 23.976, 24.0, 25.0, 29.97, 30.0, 59.94, 60.0, 143.85, 1000.0]
+
+test "the start of a frame gives the same frame at each rate" {
+    for fps in RATES {
+        for n in 0..5000u64 {
+            assert frame_at(frame_us(n, fps), fps) == n
+            assert frame_at(frame_ms(n, fps) * 1000, fps) == n
+        }
+        assert frame_at(frame_us(9_000_000, fps), fps) == 9_000_000
+        if frame_us(1, fps) > 0 { assert frame_at(frame_us(5, fps) - 1, fps) == 4 }
+    }
+}
+
+/// Three pieces with different speeds, a gap, a freeze and a hidden piece.
+priv fn mixed(fps: f64) -> Project {
+    let p = Project.new(Source { w: 640, h: 360, length_ms: 20_000, fps })
+    p.pieces = [
+        Piece { id: 1, start: 0, end: 4001, speed: 3.0 },
+        Piece { id: 2, start: 9000, end: 12_000, speed: 0.25, gap_before_ms: 500, hold_ms: 700 },
+        Piece { id: 3, start: 1000, end: 2000, hidden: true },
+        Piece { id: 4, start: 4001, end: 4777, speed: 30.0 },
+        Piece { id: 5, start: 4001, end: 4777, speed: 1.7 },
+    ]
+    p
+}
+
+test "the timeline is exact at each edge" {
+    for fps in RATES {
+        let t = mixed(fps).timeline()
+        assert t.slots.len() == 4
+        let from: u64 = 0
+        for s in t.slots {
+            assert s.from_us == from
+            from = s.end_us
+            assert t.out_of(s.id, s.source_from_us) == .Some(s.play_us)
+            assert t.out_of(s.id, s.source_end_us) == .Some(s.hold_us)
+            let first = t.place(s.play_us)
+            assert first == .Some(Place { index: s.index, id: s.id, part: .Play, source_us: s.source_from_us })
+            let .Some(last) = t.place(s.end_us - 1) else { assert false; return }
+            assert last.id == s.id && last.source_us < s.source_end_us
+            assert last.source_us + 1100 + s.speed.to_u64() >= s.source_end_us
+        }
+        assert from == t.length_us
+        assert t.place(t.length_us) == t.place(t.length_us - 1)
+        assert t.place(std.u64.MAX) == t.place(t.length_us - 1)
+    }
+}
+
+test "a gap and a freeze show the correct part" {
+    let t = mixed(30.0).timeline()
+    let s = t.slots[1]
+    assert s.play_us - s.from_us == 500_000 && s.end_us - s.hold_us == 700_000
+    assert t.place(s.from_us) == .Some(Place { index: 1, id: 2, part: .Gap, source_us: 9_000_000 })
+    let .Some(hold) = t.place(s.hold_us + 300_000) else { assert false; return }
+    assert hold.part == .Hold
+    // The last frame of the piece, and not the first frame after it.
+    assert t.source_frame(hold) == 359
+}
+
+test "a round trip between the two times stays near" {
+    let t = mixed(30.0).timeline()
+    let us: u64 = 0
+    let plays: u64 = 0
+    while us < t.length_us {
+        let .Some(at) = t.place(us) else { break }
+        if at.part == .Play {
+            plays += 1
+            let .Some(back) = t.out_of(at.id, at.source_us) else { break }
+            // 4 output microseconds are one source microsecond at speed 0.25. The last millisecond is one moment.
+            let off = if back > us { back - us } else { us - back }
+            assert off <= 4_010
+            let .Some(again) = t.place(back) else { break }
+            assert again.source_us >= at.source_us || back == us
+            assert again.source_us <= at.source_us + 30
+        }
+        us += 997
+    }
+    assert plays > 13_000
+}
+
+test "the source time never goes back in a piece" {
+    let t = mixed(60.0).timeline()
+    let last = Place {}
+    for n in 0..t.frames(60.0) {
+        let .Some(at) = t.place(frame_us(n, 60.0)) else { assert false; return }
+        if at.id == last.id { assert at.source_us >= last.source_us } else { assert at.index > last.index || n == 0 }
+        last = at
+    }
+}
+
+test "the number of output frames" {
+    let p = project(640, 360)
+    assert p.timeline().frames(30.0) == 300
+    assert p.timeline().frames(60.0) == 600
+    let _ = p.set_speed(p.pieces[0].id, 3.0)
+    assert p.timeline().frames(30.0) == 100
+    let _ = p.set_hidden(p.pieces[0].id, true)
+    assert p.timeline().length_us == 0 && p.timeline().frames(30.0) == 0
+    assert p.timeline().place(0) == .None
+}
+
+test "a copy of a piece shows a source time two times" {
+    let p = project(640, 360)
+    let _ = p.duplicate(p.pieces[0].id)
+    assert p.timeline().outs_of(3_000_000) == [3_000_000, 13_000_000]
+    assert p.timeline().outs_of(10_000_000).is_empty()
+}

@@ -1,0 +1,129 @@
+/// Which H.264 encoder works on this computer. An element that exists is not enough: a short trial
+/// encodes test pictures, decodes them again, and compares. A hardware encoder can also be slower than the software one, so a
+/// second trial measures its speed. The answers stay in a file until GStreamer changes.
+namespace reel
+
+/// All trials together take this long, or less.
+priv const PROBE_NS: u64 = 2_000_000_000
+
+priv const TEST_PICTURES: str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1"
+
+/// The grey values of the pictures that a pipeline writes. `steps` follow the test source. Empty when it fails.
+priv fn grey_pictures(steps: Vec<str>, limit_ns: u64) -> Vec<u8> needs { std.sys.Process } {
+    let cmd = std.sys.command("gst-launch-1.0")
+    cmd.args = ["-q", "videotestsrc", "num-buffers=3", "pattern=smpte100", "!", TEST_PICTURES.clone()]
+    for w in steps { cmd.args.push(w.clone()) }
+    for w in ["!", "videoconvert", "!", "video/x-raw,format=GRAY8", "!", "fdsink", "fd=1"] { cmd.args.push(w.clone()) }
+    cmd.timeout_ns = limit_ns
+    try {
+        let got = std.sys.run_bytes(cmd, 0)?
+        let std.sys.BytesOutput { status, stdout, .. } = move got
+        if status is .Code { code: 0 } { stdout } else { [] }
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+/// Whether two sets of pictures look the same. An encoder that writes garbage does not pass.
+fn pictures_match(a: [u8], b: [u8]) -> bool {
+    if a.len() == 0 || a.len() != b.len() { return false }
+    let sum: u64 = 0
+    for i in 0..a.len() {
+        sum += (if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }).to_u64()
+    }
+    sum / a.len() < 8
+}
+
+/// False when the element is missing, fails, gives a wrong picture, or takes too long.
+priv fn encoder_works(encoder: str, expected: [u8], limit_ns: u64) -> bool needs { std.sys.Process } {
+    let steps: Vec<str> = ["!", "videoconvert", "!"]
+    for w in desk.h264_words(encoder, 2_000_000, 30) { steps.push(w.clone()) }
+    for w in ["!", "h264parse", "!", "avdec_h264"] { steps.push(w.clone()) }
+    pictures_match(grey_pictures(steps, limit_ns).view_of(), expected)
+}
+
+/// The time for `count` equal pictures of 1920x1080. `.None` when the encoder fails.
+priv fn encoding_time(encoder: str, count: u64) -> Option<u64> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("gst-launch-1.0")
+    cmd.args = ["-q", "videotestsrc", "num-buffers=1", "!", "video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1", "!", "imagefreeze", "num-buffers=$count", "!"]
+    for w in desk.h264_words(encoder, 8_000_000, 30) { cmd.args.push(w.clone()) }
+    for w in ["!", "fakesink"] { cmd.args.push(w.clone()) }
+    cmd.timeout_ns = PROBE_NS
+    let start = std.sys.Clock.now()
+    try {
+        let got = std.sys.run_bytes(cmd, 0)?
+        if got.status is .Code { code: 0 } { .Some(std.sys.Clock.now() - start) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// How many pixels the encoder takes each second. 0 when it is too slow for the trial.
+priv fn encoder_speed(encoder: str) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    // The first picture shows how long the start takes.
+    let first = encoding_time(encoder, 1) ?? return 0
+    let all = encoding_time(encoder, 41) ?? return 0
+    pixel_speed(first, all, 40)
+}
+
+/// The speed from the time for one picture and the time for `more` pictures after it.
+fn pixel_speed(first_ns: u64, all_ns: u64, more: u64) -> u64 {
+    let ns = if all_ns > first_ns + 1_000_000 { all_ns - first_ns } else { 1_000_000 }
+    1920 * 1080 * more * 1_000_000 / (ns / 1000)
+}
+
+/// Whether an encoder with this speed can follow a recording, with some reserve.
+fn is_fast_enough(speed: u64, w: u32, h: u32, fps: u32) -> bool {
+    speed >= w.to_u64() * h.to_u64() * fps.to_u64() * 3 / 2
+}
+
+priv fn gstreamer_version() -> str needs { std.sys.Process } {
+    let got = try desk.run(["gst-launch-1.0", "--version"], 3)
+    let .Ok(ran) = move got else { return "" }
+    let lines = (std.bytes.to_str(ran.out.view_of()) ?? "").lines()
+    if lines.len() == 0 { "" } else { lines[0].trim().clone() }
+}
+
+/// Tries the encoders, the best first.
+priv fn best_encoder() -> str needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + PROBE_NS
+    let expected = grey_pictures([], PROBE_NS)
+    for e in ["vah264enc", "v4l2h264enc", "nvh264enc", "x264enc"] {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        if encoder_works(e, expected.view_of(), end - now) { return e.clone() }
+    }
+    desk.SOFTWARE_H264.clone()
+}
+
+/// Writes the answers of the trials. A failure only means that the trials run again.
+priv fn keep_encoder(cache: str, version: str, encoder: str, speed: u64) needs { std.sys.Fs } {
+    if cache == "" || version == "" { return }
+    let kept = try desk.save_private(cache, "$version\n$encoder\n$speed\n")
+    let _ = kept.is_ok()
+}
+
+/// The H.264 encoder to use for a video of this size.
+fn h264_encoder(cache: str, w: u32, h: u32, fps: u32) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let version = gstreamer_version()
+    // A missing file gives no lines, and then the trials run.
+    let text = (try std.sys.Fs.read_text(cache)).ok() ?? ""
+    let lines = text.lines()
+    if version != "" && lines.len() >= 3 && lines[0] == version {
+        return encoder_for(lines[1], std.num.parse_u64(lines[2]) ?? 0, w, h, fps)
+    }
+    let found = best_encoder()
+    let speed: u64 = if desk.is_hardware(found) { encoder_speed(found) } else { 0 }
+    keep_encoder(cache, version, found, speed)
+    encoder_for(found, speed, w, h, fps)
+}
+
+/// `found`, or the software encoder when `found` is hardware that is too slow for this video.
+fn encoder_for(found: str, speed: u64, w: u32, h: u32, fps: u32) -> str {
+    if desk.is_hardware(found) && !is_fast_enough(speed, w, h, fps) { desk.SOFTWARE_H264.clone() } else { found.clone() }
+}
+
+/// A hardware encoder failed in a real recording. Use software until GStreamer changes.
+fn forget_hardware(cache: str) needs { std.sys.Fs, std.sys.Process } {
+    keep_encoder(cache, gstreamer_version(), desk.SOFTWARE_H264, 0)
+}

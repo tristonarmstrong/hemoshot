@@ -14,6 +14,17 @@ pub struct SettingsOptions {
     /// The folders that an empty folder setting means.
     pub default_save_dir: str = ""
     pub default_record_dir: str = ""
+    /// The caller asks GNOME. Without the recorder, it has no use.
+    pub extension: Extension = .Missing
+}
+
+/// Our GNOME extension, when the window opened. The pointer and the top bar need it.
+@derive(Copy, Eq) pub enum Extension {
+    Runs
+    /// GNOME starts it at the next login.
+    Stopped
+    /// The user has not installed it.
+    Missing
 }
 
 /// Reads the settings file, the languages and the time. Nothing here fails.
@@ -43,7 +54,7 @@ fn Section.label(s: Section) -> str {
     }
 }
 
-@derive(Copy, Eq) pub enum Flag { Copy, Save, Edit, Mic, SystemSound }
+@derive(Copy, Eq) pub enum Flag { Copy, Save, Edit, Mic, SystemSound, Mono, Quiet, Apart, TopMenu, VideoEdit, VideoCopy }
 
 @derive(Copy, Eq) pub enum Field { SaveDir, Template, RecordDir, Url }
 
@@ -53,7 +64,8 @@ pub enum PrefsMsg {
     Edit { field: Field, text: str }
     Format { format: desk.ImageFormat }
     VideoType { format: desk.VideoFormat }
-    Fps { fps: u32 }
+    Sharpness { level: desk.VideoQuality }
+    MaxSize { size: u32 }
     Quality { step: i64 }
     Delay { step: i64 }
     Language { code: str }
@@ -65,6 +77,7 @@ pub enum PrefsMsg {
     Paste
     Install
     Remove
+    InstallExtension
     Replace
     Flush
     Expire { seq: u64 }
@@ -74,6 +87,7 @@ pub enum PrefsMsg {
 /// What the settings window shows.
 pub struct Prefs {
     pub recorder: bool = true
+    pub extension: Extension = .Missing
     pub values: desk.Settings = desk.Settings {}
     pub section: Section = .Capture
     /// Why the file cannot be saved. Empty when it can.
@@ -100,6 +114,7 @@ pub struct Prefs {
 pub fn new_prefs(o: SettingsOptions) -> Prefs {
     Prefs {
         recorder: o.recorder
+        extension: o.extension
         values: o.settings.clone()
         broken: o.load_error.clone() ?? ""
         languages: o.languages.clone()
@@ -135,11 +150,13 @@ priv fn step(value: u32, by: i64, low: u32, high: u32) -> u32 {
 priv fn set_shortcut(mut s: Prefs, i: u64, accel: str) {
     if i == 0 { s.values.hotkey_area = accel.clone() }
     else if i == 1 { s.values.hotkey_screen = accel.clone() }
-    else { s.values.hotkey_record = accel.clone() }
+    else if i == 2 { s.values.hotkey_record = accel.clone() }
+    else if i == 3 { s.values.hotkey_pause = accel.clone() }
+    else { s.values.hotkey_restart = accel.clone() }
 }
 
-priv fn shortcuts(v: desk.Settings) -> [str; 3] {
-    [v.hotkey_area.clone(), v.hotkey_screen.clone(), v.hotkey_record.clone()]
+priv fn shortcuts(v: desk.Settings) -> [str; 5] {
+    [v.hotkey_area.clone(), v.hotkey_screen.clone(), v.hotkey_record.clone(), v.hotkey_pause.clone(), v.hotkey_restart.clone()]
 }
 
 priv fn page_key(s: Section) -> str {
@@ -164,9 +181,19 @@ pub fn update_prefs(mut s: Prefs, move msg: PrefsMsg, mut c: ui.Cmds<PrefsMsg>) 
             match flag {
                 .Copy => s.values.after_copy = !s.values.after_copy
                 .Save => s.values.after_save = !s.values.after_save
-                .Edit => s.values.after_edit = !s.values.after_edit
+                .Edit => {
+                    // The editor after a recording keeps its choice.
+                    s.values.record_edit = .Some(s.values.opens_editor())
+                    s.values.after_edit = !s.values.after_edit
+                }
                 .Mic => s.values.record_mic = !s.values.record_mic
                 .SystemSound => s.values.record_system_audio = !s.values.record_system_audio
+                .Mono => s.values.record_mono = !s.values.record_mono
+                .Quiet => s.values.record_quiet = !s.values.record_quiet
+                .Apart => s.values.record_pointer_apart = !s.values.record_pointer_apart
+                .TopMenu => s.values.top_bar_menu = !s.values.top_bar_menu
+                .VideoEdit => s.values.record_edit = .Some(!s.values.opens_editor())
+                .VideoCopy => s.values.record_copy = !s.values.record_copy
             }
             save_now(mut s)
         }
@@ -181,7 +208,8 @@ pub fn update_prefs(mut s: Prefs, move msg: PrefsMsg, mut c: ui.Cmds<PrefsMsg>) 
         }
         .Format { format } => { s.values.format = format; save_now(mut s) }
         .VideoType { format } => { s.values.record_format = format; save_now(mut s) }
-        .Fps { fps } => { s.values.record_fps = fps; save_now(mut s) }
+        .Sharpness { level } => { s.values.record_quality = level; save_now(mut s) }
+        .MaxSize { size } => { s.values.record_max_size = size; save_now(mut s) }
         .Quality { step: by } => { s.values.jpeg_quality = step(s.values.jpeg_quality, by, 1, 100); save_now(mut s) }
         .Delay { step: by } => { s.values.delay_seconds = step(s.values.delay_seconds, by, 0, 60); save_now(mut s) }
         .Language { code } => {
@@ -209,6 +237,7 @@ pub fn update_prefs(mut s: Prefs, move msg: PrefsMsg, mut c: ui.Cmds<PrefsMsg>) 
         .Paste => s.paste = true
         .Install => s.pending = .Some(.InstallShortcuts { settings: s.values.clone() })
         .Remove => s.pending = .Some(.RemoveShortcuts)
+        .InstallExtension => s.pending = .Some(.InstallExtension)
         .Replace => s.pending = .Some(.ReplaceBroken { settings: s.values.clone() })
         .Flush => {
             if s.unsaved { save_now(mut s) }
@@ -247,6 +276,34 @@ priv fn pair(mut v: ui.View<PrefsMsg>, key: str, title: str, detail: str, contro
 
 priv fn switch_row(mut v: ui.View<PrefsMsg>, key: str, title: str, detail: str, on: bool, flag: Flag) {
     pair(mut v, key, title, detail) { mut v => switch_control(mut v, title, on, flag) }
+}
+
+/// A switch that the user cannot use.
+priv fn dead_row(mut v: ui.View<PrefsMsg>, key: str, title: str, detail: str) {
+    pair(mut v, key, title, detail) { mut v =>
+        v.col("switch", ui.Box { w: .Fixed(40.0), h: .Fixed(24.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0 }), pad: ui.Insets { left: 3.0, top: 3.0 } }) { mut v =>
+            let knob = v.style(ui.Style { bg: .Some(rgb(EDGE)), radius: 9.0 })
+            v.rect("knob", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: knob })
+        }
+    }
+}
+
+/// The two settings that need our GNOME extension.
+priv fn extension_rows(mut v: ui.View<PrefsMsg>, s: Prefs) {
+    let apart = "Change the pointer in the video editor. The pointer shows only in the exported video."
+    let menu = "Always show it. It also shows while you record."
+    if s.extension == .Missing {
+        dead_row(mut v, "apart", "Editable pointer", apart)
+        dead_row(mut v, "top-menu", "Menu in the top bar", menu)
+        help(mut v, "extension-help", "These two need the bloodshot extension of GNOME.")
+        v.row("extension-buttons", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+            button(mut v, "install-extension", "Install the extension", 168.0, .Primary, .InstallExtension)
+        }
+        return
+    }
+    switch_row(mut v, "apart", "Editable pointer", apart, s.values.record_pointer_apart, .Apart)
+    switch_row(mut v, "top-menu", "Menu in the top bar", menu, s.values.top_bar_menu, .TopMenu)
+    if s.extension == .Stopped { label(mut v, "extension-help", "Log out and log in again to start it.", words(WARN, 12.0, ui.FACE_REGULAR)) }
 }
 
 priv fn switch_control(mut v: ui.View<PrefsMsg>, title: str, on: bool, flag: Flag) {
@@ -328,11 +385,23 @@ priv fn video_formats(mut v: ui.View<PrefsMsg>, now: desk.VideoFormat) {
     }
 }
 
-priv fn frame_rates(mut v: ui.View<PrefsMsg>, now: u32) {
-    v.row("rates", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
-        choice(mut v, "15", "15", 56.0, now == 15, .Fps { fps: 15 })
-        choice(mut v, "30", "30", 56.0, now == 30, .Fps { fps: 30 })
-        choice(mut v, "60", "60", 56.0, now == 60, .Fps { fps: 60 })
+priv fn qualities(mut v: ui.View<PrefsMsg>, now: desk.VideoQuality) {
+    v.row("qualities", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        choice(mut v, "balanced", "Balanced", 80.0, now == .Balanced, .Sharpness { level: .Balanced })
+        choice(mut v, "high", "High", 64.0, now == .High, .Sharpness { level: .High })
+        choice(mut v, "ultra", "Ultra", 64.0, now == .Ultra, .Sharpness { level: .Ultra })
+    }
+}
+
+priv fn sizes(mut v: ui.View<PrefsMsg>, now: u32) {
+    v.row("sizes", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        choice(mut v, "0", "Original", 76.0, now == 0, .MaxSize { size: 0 })
+        choice(mut v, "2160", "2160p", 56.0, now == 2160, .MaxSize { size: 2160 })
+        choice(mut v, "1440", "1440p", 56.0, now == 1440, .MaxSize { size: 1440 })
+        choice(mut v, "1080", "1080p", 56.0, now == 1080, .MaxSize { size: 1080 })
+        choice(mut v, "900", "900p", 56.0, now == 900, .MaxSize { size: 900 })
+        choice(mut v, "720", "720p", 56.0, now == 720, .MaxSize { size: 720 })
+        choice(mut v, "480", "480p", 56.0, now == 480, .MaxSize { size: 480 })
     }
 }
 
@@ -367,11 +436,25 @@ priv fn recording_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
     input(mut v, "folder", "Folder for recordings", s.values.record_dir, .RecordDir)
     help(mut v, "folder-help", folder_help(s.values.record_dir, s.default_record_dir))
     break_line(mut v, "b1")
-    pair(mut v, "fps", "Frames per second", "") { mut v => frame_rates(mut v, s.values.record_fps) }
+    name_of(mut v, "picture", "Picture")
     pair(mut v, "format", "Video format", "") { mut v => video_formats(mut v, s.values.record_format) }
+    pair(mut v, "quality", "Quality", "Higher gives larger files.") { mut v => qualities(mut v, s.values.record_quality) }
+    name_of(mut v, "size", "Largest size")
+    help(mut v, "size-help", "A larger picture becomes smaller.")
+    sizes(mut v, s.values.record_max_size)
     break_line(mut v, "b2")
+    name_of(mut v, "sound", "Sound")
     switch_row(mut v, "mic", "Microphone", "Record your voice.", s.values.record_mic, .Mic)
     switch_row(mut v, "system", "System sound", "Record what the computer plays.", s.values.record_system_audio, .SystemSound)
+    switch_row(mut v, "mono", "Mono", "One sound channel.", s.values.record_mono, .Mono)
+    break_line(mut v, "b3")
+    name_of(mut v, "while", "While recording")
+    switch_row(mut v, "quiet", "Do not disturb", "Hide notification banners.", s.values.record_quiet, .Quiet)
+    extension_rows(mut v, s)
+    break_line(mut v, "b4")
+    name_of(mut v, "after", "After a recording")
+    switch_row(mut v, "video-edit", "Open the video editor", "", s.values.opens_editor(), .VideoEdit)
+    switch_row(mut v, "video-copy", "Copy the file", "", s.values.record_copy, .VideoCopy)
 }
 
 priv fn text_page(mut v: ui.View<PrefsMsg>, s: Prefs, width: f32) {
@@ -414,7 +497,9 @@ priv fn capture_key(e: ui.InputEvent, recording: bool, index: u64, key: ui.KeyIn
 priv fn shortcut_row(mut v: ui.View<PrefsMsg>, s: Prefs, i: u64) {
     let all = shortcuts(s.values)
     // A shortcut that the window hides is no conflict.
-    if !s.recorder { all[2] = "" }
+    if !s.recorder {
+        for j in 2..5u64 { all[j] = "" }
+    }
     let recording = s.recording == .Some(i)
     let problem = if recording { s.note.clone() } else { conflict(all, i) }
     v.col_at("shortcut", i, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
@@ -457,7 +542,9 @@ priv fn shortcuts_page(mut v: ui.View<PrefsMsg>, s: Prefs) {
     gap(mut v, "g1", 2.0)
     shortcut_row(mut v, s, 0)
     shortcut_row(mut v, s, 1)
-    if s.recorder { shortcut_row(mut v, s, 2) }
+    if s.recorder {
+        for i in 2..5u64 { shortcut_row(mut v, s, i) }
+    }
     break_line(mut v, "b1")
     help(mut v, "gnome", "Install adds these keys to the GNOME settings. A change needs a new install.")
     v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>

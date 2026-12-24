@@ -1,0 +1,43 @@
+namespace desk
+
+test "edits come back for the same video only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("edits")?
+        defer tmp.close_quiet()
+        let dir = "${tmp.path()}/a/edits"
+        let video = "/home/me/a \"clip\".mp4"
+        let path = edit_path(dir, video)
+        assert path != edit_path(dir, "/home/me/b.mp4") && path == edit_path(dir, video)
+        assert open_edit(path, video, 10, 2000) == .None
+        save_edit(path, video, 10, 2000, "{\"x\":1}")?
+        assert open_edit(path, video, 10, 2000) == .Project("{\"x\":1}")
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // Another recording took the name of the old one.
+        assert open_edit(path, video, 11, 2000) == .Other && open_edit(path, video, 10, 2001) == .Other
+        save_edit(path, video, 11, 2000, "new")?
+        assert open_edit(path, video, 11, 2000) == .Project("new")
+        assert open_edit("$path.bak", video, 10, 2000) == .Project("{\"x\":1}")
+        let all = list_edits(dir)
+        assert all.len() == 1 && all[0].video == video && all[0].path == path
+        delete_edit(path)?
+        delete_edit(path)?
+        assert open_edit(path, video, 11, 2000) == .None && list_edits(dir).is_empty()
+        assert (try delete_edit("$path.bak")).is_err()
+    }
+}
+
+test "a damaged file goes away under another name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("edits")?
+        defer tmp.close_quiet()
+        let path = edit_path(tmp.path(), "/v.mp4")
+        for text in ["", "{", "{\"video\":\"\"}", "[]"] {
+            std.sys.write_text(path, text)?
+            assert open_edit(path, "/v.mp4", 1, 1) == .Damaged
+            assert list_edits(tmp.path()).is_empty()
+            let bak = put_edit_away(path)?
+            assert bak.starts_with("$path.bak") && open_edit(path, "/v.mp4", 1, 1) == .None
+            assert std.sys.Fs.read_text(bak)? == text
+        }
+    }
+}

@@ -34,15 +34,6 @@ pub fn copy_with(argvs: Vec<Vec<str>>, bytes: [u8]) needs { std.sys.Process } fa
     fail .Missing { program: missing }
 }
 
-priv fn Error.again(e: Error) -> Error {
-    match e {
-        .Missing { program } => .Missing { program: program.clone() }
-        .Failed { program, message } => .Failed { program: program.clone(), message: message.clone() }
-        .File { path, message } => .File { path: path.clone(), message: message.clone() }
-        .Invalid { message } => .Invalid { message: message.clone() }
-    }
-}
-
 pub fn copy_png(png: [u8]) needs { std.sys.Process } fails { Error } {
     copy_with(clip_argvs("image/png"), png)?
 }

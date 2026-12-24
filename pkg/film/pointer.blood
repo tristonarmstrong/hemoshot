@@ -1,0 +1,161 @@
+/// The smooth path of the pointer. It goes exactly through each click.
+namespace film
+
+/// The normal distance between two points of the path.
+priv const STEP_US: u64 = 8000
+/// A long video gets a longer step, so the path stays small.
+priv const MOST_STEPS: u64 = 1_000_000
+
+/// A click, and the distance from the smooth path to it.
+@derive(Copy) priv struct Anchor { us: u64, spot: Spot, off: Spot }
+
+/// A time with motion.
+@derive(Copy) priv struct Burst { from: u64, to: u64 }
+
+/// All times are source times.
+struct Path {
+    step: u64 = STEP_US
+    points: Vec<Spot> = []
+    anchors: Vec<Anchor> = []
+    /// How far a click bends the path, in time.
+    bend: f64 = 0.0
+    bursts: Vec<Burst> = []
+}
+
+/// 1 for a source of 1080 lines. Lengths in pixels grow with the source.
+fn Source.unit(s: Source) -> f64 { std.f64.clamp(std.num.min(s.w, s.h).to_f64() / 1080.0, 0.75, 4.0) }
+
+/// `None` if the track has no positions.
+fn Path.of(track: PointerTrack, source: Source, style: PointerStyle) -> Option<Path> {
+    if track.samples.is_empty() { return .None }
+    let length = source.length_ms * 1000
+    let path = Path { step: std.num.max(STEP_US, length / MOST_STEPS) }
+    path.points = raw_points(track, path.step, length)
+    if style.remove_shake { pull(mut path.points, 5.0 * source.unit()) }
+    let width_us = style.smoothing.to_f64() * 250_000.0 / style.speed.to_f64()
+    smooth(mut path.points, (width_us / path.step.to_f64()).round().to_u64())
+    path.bend = std.f64.max(width_us * 2.5, 250_000.0)
+    for c in track.clicks {
+        let us = c.at * 1000
+        // Two clicks at the same time give no path between them.
+        if !path.anchors.is_empty() && path.anchors[path.anchors.len() - 1].us == us { continue }
+        let spot = Spot { x: c.x.to_f64(), y: c.y.to_f64() }
+        let base = path.base(us)
+        path.anchors.push(Anchor { us, spot, off: Spot { x: spot.x - base.x, y: spot.y - base.y } })
+    }
+    path.bursts = bursts(track, source, style.idle_ms * 1000)
+    .Some(path)
+}
+
+/// The recorded positions at equal distances in time.
+priv fn raw_points(track: PointerTrack, step: u64, length: u64) -> Vec<Spot> {
+    let s: view Vec<Sample> = track.samples
+    let n = length / step + 2
+    let out = Vec.with_capacity<Spot>(n)
+    let i: u64 = 0
+    for k in 0..n {
+        let us = k * step
+        while i + 1 < s.len() && s[i + 1].at * 1000 <= us { i += 1 }
+        let here = Spot { x: s[i].x.to_f64(), y: s[i].y.to_f64() }
+        if i + 1 == s.len() || us <= s[i].at * 1000 || !s[i].visible || !s[i + 1].visible {
+            out.push(here)
+            continue
+        }
+        // After a long time without data, the pointer stays, and then moves in the last moment.
+        let to = s[i + 1].at * 1000
+        let from = if to - s[i].at * 1000 > 100_000 { to - 50_000 } else { s[i].at * 1000 }
+        let next = Spot { x: s[i + 1].x.to_f64(), y: s[i + 1].y.to_f64() }
+        let k = if us <= from { 0.0 } else { (us - from).to_f64() / (to - from).to_f64() }
+        out.push(here.toward(next, k))
+    }
+    out
+}
+
+/// The smooth path without the correction at the clicks.
+priv fn Path.base(p: Path, us: u64) -> Spot {
+    let last = p.points.len() - 1
+    let i = us / p.step
+    if i >= last { return p.points[last] }
+    p.points[i].toward(p.points[i + 1], (us % p.step).to_f64() / p.step.to_f64())
+}
+
+fn Path.at(p: Path, us: u64) -> Spot {
+    let base = p.base(us)
+    let next = p.anchor_after(us)
+    let before = if next == 0 { 0.0 } else { p.pull_of(next - 1, us) }
+    let after = if next == p.anchors.len() { 0.0 } else { p.pull_of(next, us) }
+    let x = base.x
+    let y = base.y
+    if before > 0.0 {
+        x += p.anchors[next - 1].off.x * before
+        y += p.anchors[next - 1].off.y * before
+    }
+    if after > 0.0 {
+        x += p.anchors[next].off.x * after
+        y += p.anchors[next].off.y * after
+    }
+    Spot { x, y }
+}
+
+/// The first anchor after a time.
+priv fn Path.anchor_after(p: Path, us: u64) -> u64 {
+    let (lo, hi) = (0u64, p.anchors.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.anchors[mid].us <= us { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// How much an anchor bends the path: 1 at its time, and 0 at the next anchor. So each click is exact.
+priv fn Path.pull_of(p: Path, i: u64, us: u64) -> f64 {
+    let own = p.anchors[i].us
+    let reach = p.bend
+    if us >= own {
+        if i + 1 < p.anchors.len() { reach = std.f64.min(reach, (p.anchors[i + 1].us - own).to_f64()) }
+        return ease(1.0 - (us - own).to_f64() / reach, 0.0)
+    }
+    if i > 0 { reach = std.f64.min(reach, (own - p.anchors[i - 1].us).to_f64()) }
+    ease(1.0 - (own - us).to_f64() / reach, 0.0)
+}
+
+/// The times with motion or clicks. A rest of `idle` or longer ends a burst.
+priv fn bursts(track: PointerTrack, source: Source, idle: u64) -> Vec<Burst> {
+    let times = [c.at * 1000 for c in track.clicks]
+    let rest = Spot { x: track.samples[0].x.to_f64(), y: track.samples[0].y.to_f64() }
+    for s in track.samples {
+        let p = Spot { x: s.x.to_f64(), y: s.y.to_f64() }
+        if rest.distance(p) > 2.0 * source.unit() {
+            times.push(s.at * 1000)
+            rest = p
+        }
+    }
+    times.sort()
+    let out = [Burst { from: 0, to: 0 }]
+    for t in times {
+        let last = out.len() - 1
+        if t < out[last].to + idle { out[last].to = t } else { out.push(Burst { from: t, to: t }) }
+    }
+    out
+}
+
+priv const FADE_OUT_US: f64 = 300_000.0
+priv const FADE_IN_US: f64 = 150_000.0
+
+/// How visible an idle pointer is: 1 with motion, and 0 after a rest.
+fn Path.awake(p: Path, us: u64, idle: u64) -> f64 {
+    let (lo, hi) = (0u64, p.bursts.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if p.bursts[mid].from <= us { lo = mid } else { hi = mid - 1 }
+    }
+    let b = p.bursts[lo]
+    if us > b.to + idle { return tail(us, b, idle) }
+    if lo == 0 { return 1.0 }
+    std.f64.min(tail(b.from, p.bursts[lo - 1], idle) + (us - b.from).to_f64() / FADE_IN_US, 1.0)
+}
+
+/// The visibility after the end of a burst.
+priv fn tail(us: u64, b: Burst, idle: u64) -> f64 {
+    std.f64.clamp(1.0 - (us - std.num.min(b.to + idle, us)).to_f64() / FADE_OUT_US, 0.0, 1.0)
+}

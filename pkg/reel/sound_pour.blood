@@ -1,0 +1,147 @@
+/// Sends the sound of the output to a program, as raw samples. One `ffmpeg` reads each run in sequence, so the memory
+/// stays the same for each length, and each piece starts at its exact sample.
+namespace reel
+
+/// Raw samples: 32 bit floats.
+priv const SAMPLE_BYTES: u64 = 4
+/// Samples of one block.
+priv const BLOCK: u64 = 4096
+/// The samples that become softer at each end of a run, against a crack in the sound.
+priv const SEAM: u64 = 96
+
+/// The input options for a program that takes the samples of a plan.
+fn raw_sound_argv(channels: u64) -> Vec<str> {
+    ["-f", "f32le", "-ar", "$SAMPLE_RATE", "-ch_layout", if channels == 4 { "4.0" } else { "stereo" }]
+}
+
+/// A short soft click.
+priv fn click_shape(volume: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..1200u64 {
+        let t = i.to_f64() / SAMPLE_RATE.to_f64()
+        let rise = std.f64.min(i.to_f64() / 24.0, 1.0)
+        let tone = (t * 6.283185307 * 1700.0).sin() * (-t * 260.0).exp() + 0.5 * (t * 6.283185307 * 420.0).sin() * (-t * 150.0).exp()
+        out.push((tone * rise * 0.5).to_f32() * volume)
+    }
+    out
+}
+
+/// The sound of one run while it comes in.
+priv linear struct Spring { child: std.sys.IoChild, over: bool = false }
+
+priv fn open_spring(path: str, r: SoundRun) -> Spring needs { std.sys.Process } fails { desk.Error } {
+    let child = start_child(sound_run_argv(path, r), .Null, std.sys.Stream.Capture, std.sys.Stream.Null)?
+    Spring { child: move child }
+}
+
+priv fn Spring.close(move s: Spring) needs { std.sys.Process } {
+    let Spring { child, .. } = move s
+    child.abort()
+}
+
+/// The bytes of the block, in stereo. After the end of the sound, the rest is silent.
+priv fn Spring.read(mut s: Spring, mut into: std.bytes.Bytes, bytes: u64) fails { desk.Error } {
+    while into.len() < bytes && !s.over {
+        let n = s.child.read_stdout_some(mut into) catch { std.sys.IoError { .. } => fail desk.Error.Failed { program: "ffmpeg", message: "it stopped while it read the sound" } }
+        if n == 0 { s.over = true }
+    }
+}
+
+/// Sends all samples of the plan to `sink`. `go_on` gets the sink and the number of samples that are done. If it gives false, or if
+/// the sink closes its input, the work stops and the result is false. A cancelled task also stops it.
+fn pour_sound(p: SoundPlan, mut sink: std.sys.IoChild, go_on: |mut std.sys.IoChild, u64| -> bool) -> bool needs { std.sys.Process } fails { desk.Error } {
+    let springs: Vec<Spring> = Vec.new_linear<Spring>()
+    let got = try pour_runs(p, mut springs, mut sink, go_on)
+    std.Vec.drain_with(move springs) { move s => s.close() }
+    got?
+}
+
+priv fn pour_runs(p: SoundPlan, mut springs: Vec<Spring>, mut sink: std.sys.IoChild, go_on: |mut std.sys.IoChild, u64| -> bool) -> bool needs { std.sys.Process } fails { desk.Error } {
+    let click = click_shape(p.click_volume)
+    let at: u64 = 0
+    // The run that comes next, and the next one without a decoder.
+    let (now, coming) = (0u64, 0u64)
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    while at < p.total {
+        while coming < p.runs.len() && coming < now + 2 {
+            springs.push_linear(open_spring(p.path, p.runs[coming])?)
+            coming += 1
+        }
+        let count = std.num.min(BLOCK, p.total - at)
+        if now < p.runs.len() {
+            let r = p.runs[now]
+            if at < r.at {
+                count = std.num.min(count, r.at - at)
+            } else {
+                count = std.num.min(count, r.at + r.count - at)
+                let bytes = count * 2 * SAMPLE_BYTES
+                springs[0].read(mut input, bytes)?
+                take_block(mut output, mut input, bytes)
+                soften(mut output, at - r.at, r.count)
+                if at + count == r.at + r.count {
+                    now += 1
+                    input.clear()
+                    match move springs.try_remove(0) {
+                        .Some(s) => s.close()
+                        .None => {}
+                    }
+                }
+            }
+        }
+        output.resize(count * 2 * SAMPLE_BYTES, 0)
+        let went = if p.clicks.is_empty() { try sink.write_all(output.view_of()) } else { try sink.write_all(with_clicks(output, p.clicks, click, at).view_of()) }
+        if went.is_err() { return false }
+        output.clear()
+        at += count
+        if !go_on(mut sink, at) { return false }
+    }
+    true
+}
+
+/// Moves `bytes` bytes from the front of `input` to `output`. Missing bytes are silent.
+priv fn take_block(mut output: std.bytes.Bytes, mut input: std.bytes.Bytes, bytes: u64) {
+    let n = std.num.min(bytes, input.len())
+    output.push_bytes(input.view_of()[0..n])
+    output.resize(bytes, 0)
+    input.consume(n)
+}
+
+priv fn sample_at(b: std.bytes.Bytes, i: u64) -> f32 {
+    let k = i * SAMPLE_BYTES
+    std.f32.from_bits(b.byte(k).to_u32() | (b.byte(k + 1).to_u32() << 8) | (b.byte(k + 2).to_u32() << 16) | (b.byte(k + 3).to_u32() << 24))
+}
+
+/// Makes the first and the last samples of a run softer. `from` is the position of the block in the run.
+priv fn soften(mut b: std.bytes.Bytes, from: u64, all: u64) {
+    let n = b.len() / (2 * SAMPLE_BYTES)
+    if from >= SEAM && from + n + SEAM <= all { return }
+    for i in 0..n {
+        let edge = std.num.min(from + i, all - 1 - (from + i))
+        if edge >= SEAM { continue }
+        let k = edge.to_f32() / SEAM.to_f32()
+        for c in 0..2u64 {
+            let x = sample_at(b, i * 2 + c) * k
+            b.put_u32_le((i * 2 + c) * SAMPLE_BYTES, std.f32.to_bits(x))
+        }
+    }
+}
+
+/// Four channels: the sound, and the clicks that sound in this block.
+priv fn with_clicks(sound: std.bytes.Bytes, clicks: Vec<u64>, shape: Vec<f32>, at: u64) -> std.bytes.Bytes {
+    let n = sound.len() / (2 * SAMPLE_BYTES)
+    let sums = Vec.filled<f32>(n, 0.0)
+    for c in clicks {
+        if c >= at + n { break }
+        if c + shape.len() <= at { continue }
+        for i in std.num.max(c, at)..std.num.min(c + shape.len(), at + n) { sums[i - at] += shape[i - c] }
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 4 * SAMPLE_BYTES)
+    for i in 0..n {
+        out.push_bytes(sound.view_of()[i * 8..i * 8 + 8])
+        let bits = std.f32.to_bits(sums[i])
+        out.push_u32_le(bits)
+        out.push_u32_le(bits)
+    }
+    out
+}

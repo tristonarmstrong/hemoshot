@@ -1,0 +1,169 @@
+/// The side panel of the video editor. To add a page: a name in `tabs`, and a function here.
+namespace reel
+
+fn side(s: CutterState, mut v: ui.View<CutMsg>) {
+    v.col("side", ui.Box { w: .Fixed(CUT_SIDE), h: .Fill, gap: 16.0, pad: ui.Insets.all(16.0), style: v.style(paint_box(CHROME, 1.0)) }) { mut v =>
+        tab_rows(s, mut v)
+        // Each page has its own scroll place.
+        v.scroll("page-${s.tab}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("groups", ui.Box { w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+                match s.tab {
+                    .Edit => edit_page(s, mut v)
+                    .Sound => sound_page(s, mut v)
+                    .Frame => frame_page(s, mut v)
+                    .Zoom => zoom_page(s, mut v)
+                    .Hide => hide_page(s, mut v)
+                    .Pointer => pointer_page(s, mut v)
+                }
+            }
+        }
+        result(s, mut v)
+    }
+}
+
+/// The names of the pages, at most three in a row.
+priv fn tab_rows(s: CutterState, mut v: ui.View<CutMsg>) {
+    let all = tabs()
+    v.col("tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        let from: u64 = 0
+        while from < all.len() {
+            let n = std.num.min(all.len() - from, 3)
+            let items: Vec<Pick<CutMsg>> = []
+            for i in from..from + n {
+                let (tab, name) = all[i]
+                items.push(Pick<CutMsg> { name: name.clone(), on: s.tab == tab, msg: CutMsg.Tab { tab } })
+            }
+            segments(mut v, "row$from", (SIDE_W - 4.0 - 2.0 * (n - 1).to_f32()) / n.to_f32(), items)
+            from += n
+        }
+    }
+}
+
+/// Two choices that fill the panel. Without a value in `on`, the user cannot change it.
+fn choice(mut v: ui.View<CutMsg>, key: str, yes: str, no: str, on: Option<bool>, move turn_on: Change, move turn_off: Change) {
+    let a = pick(yes, on == .Some(true), set(turn_on))
+    let b = pick(no, on == .Some(false), set(turn_off))
+    a.off = on is .None
+    b.off = on is .None
+    segments(mut v, key, (SIDE_W - 6.0) / 2.0, [a, b])
+}
+
+// ---- The page for the pieces
+
+priv fn edit_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    if s.target() is .Some(a) { piece_groups(s, a, mut v) } else {
+        v.col("none", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            write(mut v, "head", "${s.project.pieces.len()} pieces", words(INK, 13.0, ui.FACE_MEDIUM))
+            write(mut v, "line", "Click a piece on the timeline", words(FAINT, 12.0, ui.FACE_REGULAR))
+            write(mut v, "more", "to change its speed or its sound.", words(FAINT, 12.0, ui.FACE_REGULAR))
+        }
+    }
+    let crop = s.project.crop
+    group(mut v, "Crop", if crop is .Some(b) { "${b.w} x ${b.h}" } else { "" }) { mut v =>
+        v.row("crop", ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0 }) { mut v =>
+            let reset = crop.is_some()
+            let name = if s.cropping { "Done" } else if reset { "Change" } else { "Crop the picture" }
+            word_button(mut v, "crop", name, .Some(if s.cropping { .Check } else { .Crop }), Look { w: if reset { 168.0 } else { SIDE_W }, h: 32.0, kind: if s.cropping { .On } else { .Soft } }, CutMsg.Crop)
+            if reset { word_button(mut v, "reset", "Reset", .None, Look { w: 80.0, h: 32.0, kind: .Soft }, set(.Crop { b: whole(s.clip) })) }
+        }
+    }
+}
+
+/// The settings of one piece.
+priv fn piece_groups(s: CutterState, a: film.Piece, mut v: ui.View<CutMsg>) {
+    if a.hidden {
+        group(mut v, "This piece is hidden", "") { mut v =>
+            word_button(mut v, "show", "Show the piece", .Some(.Eye), Look { w: SIDE_W, h: 32.0, kind: .Soft }, set(.Hide { on: false }))
+        }
+    }
+    group(mut v, "Speed", speed_text(a.speed)) { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for (name, speed) in [("0.25", 0.25f64), ("0.5", 0.5), ("0.75", 0.75), ("1x", 1.0), ("1.5", 1.5), ("2x", 2.0), ("4x", 4.0)] {
+            items.push(pick(name, a.speed == speed, set(.Speed { speed })))
+        }
+        segments(mut v, "speed", 34.2, items)
+        slider(mut v, "more", "Speed", speed_place(a.speed), SIDE_W, true) { x, first => CutMsg.Edit { change: .Speed { speed: speed_at(x) }, first } }
+    }
+    group(mut v, "Sound", if s.clip.sound { "" } else { "This video has none" }) { mut v =>
+        choice(mut v, "sound", "Keep", "Mute", if s.clip.sound { .Some(!a.mute) } else { .None }, .Mute { on: false }, .Mute { on: true })
+    }
+    if s.project.has_pointer {
+        group(mut v, "Pointer", "") { mut v => choice(mut v, "pointer", "Show", "Hide", .Some(!a.hide_pointer), .HidePointer { on: false }, .HidePointer { on: true }) }
+    }
+    if a.hold_ms > 0 {
+        still_group(mut v, "Freeze at the end", a.hold_ms, .Hold { ms: 0 }) { ms, first => CutMsg.Edit { change: .Hold { ms }, first } }
+    }
+    if a.gap_before_ms > 0 {
+        still_group(mut v, "Black before the piece", a.gap_before_ms, .Gap { ms: 0 }) { ms, first => CutMsg.Edit { change: .Gap { ms }, first } }
+    }
+}
+
+/// The longest time that the slider for a freeze or a gap gives. A drag on the timeline can give more.
+priv const MOST_SLIDE_MS: f32 = 10_000.0
+
+/// The length of a freeze or a gap, and a button that removes it.
+priv fn still_group(mut v: ui.View<CutMsg>, name: str, ms: u64, move none: Change, send: (u64, bool) -> CutMsg) {
+    group(mut v, name, "${decimals(ms.to_f64() / 1000.0, 1)} s") { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+            slider(mut v, "length", name, ms.to_f32() / MOST_SLIDE_MS, SIDE_W - 40.0, true) { x, first =>
+                send(std.num.max((x * MOST_SLIDE_MS / 100.0 + 0.5).to_u64() * 100, 100), first)
+            }
+            icon_button(mut v, "remove", "Remove", .Close, Look { w: 32.0, h: 32.0 }, set(none))
+        }
+    }
+}
+
+// ---- The page for the sound
+
+priv fn sound_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    let k = s.project.sound
+    if s.choices.format == .Gif { write(mut v, "gif", "A GIF has no sound. Choose another format to export it.", words(FAINT, 12.0, ui.FACE_REGULAR)) }
+    group(mut v, "Volume", percent(k.volume)) { mut v =>
+        slider(mut v, "volume", "Volume", k.volume, SIDE_W, true) { x, first => CutMsg.Edit { change: .Volume { x: round_part(x) }, first } }
+    }
+    if s.clip.sound { voice_group(k.voice, mut v) }
+    music_group(s, mut v)
+}
+
+/// Full percents.
+fn round_part(x: f32) -> f32 { (x * 100.0).round() / 100.0 }
+
+/// The presets for a voice, three in a row.
+priv fn voice_group(now: film.Voice, mut v: ui.View<CutMsg>) {
+    group(mut v, "Voice", "") { mut v =>
+        for (key, row) in [("first", [film.Voice.Off, .Standard, .Loud]), ("second", [film.Voice.NoiseReduction, .Podcast, .Warm])] {
+            let items: Vec<Pick<CutMsg>> = []
+            for p in row { items.push(pick(if p == .NoiseReduction { "Less noise" } else { p.label() }, now == p, set(.Voice { voice: p }))) }
+            segments(mut v, key, (SIDE_W - 8.0) / 3.0, items)
+        }
+    }
+}
+
+priv fn music_group(s: CutterState, mut v: ui.View<CutMsg>) {
+    let k = s.project.sound
+    group(mut v, "Background music", if k.music == "" { "" } else { percent(k.music_volume) }) { mut v =>
+        if k.music == "" {
+            word_button(mut v, "choose", "Choose file…", .Some(.Note), Look { w: SIDE_W, h: 32.0, kind: .Soft }, CutMsg.ChooseMusic)
+            return
+        }
+        v.row("file", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "note", .Note, rgb(SOFT, 1.0))
+            v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v => write(mut v, "text", ui.tokens.fit(base_name(k.music), 24, .Middle), words(INK, 13.0, ui.FACE_REGULAR)) }
+            icon_button(mut v, "remove", "Remove the music", .Close, Look { w: 32.0, h: 32.0 }, set(.Music { path: "" }))
+        }
+        slider(mut v, "volume", "Volume of the music", k.music_volume, SIDE_W, !k.music_mute) { x, first => CutMsg.Edit { change: .MusicVolume { x: round_part(x) }, first } }
+        choice(mut v, "mute", "Play", "Mute", .Some(!k.music_mute), .MusicMute { on: false }, .MusicMute { on: true })
+        choice(mut v, "loop", "Repeat", "Play once", .Some(k.music_loop), .MusicLoop { on: true }, .MusicLoop { on: false })
+    }
+}
+
+// ---- The result
+
+priv fn result(s: CutterState, mut v: ui.View<CutMsg>) {
+    let p = s.plan()
+    v.col("result", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        write(mut v, "head", "Result", words(SOFT, 12.0, ui.FACE_MEDIUM))
+        write(mut v, "facts", "${p.w} x ${p.h}, ${fine_time(s.out_ms())}", words(INK, 14.0, ui.FACE_MEDIUM))
+        write(mut v, "how", choice_summary(s.choices), words(FAINT, 12.0, ui.FACE_REGULAR))
+    }
+}

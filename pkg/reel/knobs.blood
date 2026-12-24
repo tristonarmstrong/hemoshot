@@ -1,0 +1,67 @@
+/// Controls for the side panel. They send a message, and `first` in it tells the start of a drag.
+namespace reel
+
+priv const KNOB: f32 = 14.0
+
+/// A horizontal slider. `at` and the value for `send` are from 0 to 1.
+fn slider(mut v: ui.View<CutMsg>, key: str, name: str, at: f32, w: f32, enabled: bool, send: (f32, bool) -> CutMsg) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+        if enabled {
+            v.button_box("hit", name, .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), ..paint_box(0xffffff, 0.0) }), send(at, true))
+            v.on_drag() { e =>
+                if e.kind is .Cancel { .None } else {
+                    let r = std.f32.clamp((e.x - e.rect.x - KNOB / 2.0) / std.f32.max(e.rect.w - KNOB, 1.0), 0.0, 1.0)
+                    .Some(send(r, e.kind is .Start))
+                }
+            }
+        }
+        v.stack("show", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.32 } }) }) { mut v =>
+            v.decorative()
+            let x = (w - KNOB) * std.f32.clamp(at, 0.0, 1.0)
+            put(mut v, "all", Spot { x: 0.0, y: 10.5, w, h: 3.0 }, ui.Style { radius: 1.5, ..paint_box(0x45454b, 1.0) })
+            put(mut v, "part", Spot { x: 0.0, y: 10.5, w: x + KNOB / 2.0, h: 3.0 }, ui.Style { radius: 1.5, ..paint_box(ACCENT, 1.0) })
+            put(mut v, "knob", Spot { x, y: 5.0, w: KNOB, h: KNOB }, ui.Style { corners: .Circle, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.4, ..paint_box(0xf4f4f6, 1.0) })
+        }
+    }
+}
+
+/// A part of the side panel: a name, a value at the right, and the controls.
+@inline
+fn group(mut v: ui.View<CutMsg>, name: str, note: str, body: |mut ui.View<CutMsg>| -> ()) {
+    v.col(name, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            write(mut v, "name", name, words(SOFT, 12.0, ui.FACE_MEDIUM))
+            v.space()
+            write(mut v, "note", note, words(FAINT, 12.0, ui.FACE_REGULAR))
+        }
+        body(mut v)
+    }
+}
+
+/// `40%`.
+fn percent(x: f32) -> str { "${(x * 100.0 + 0.5).to_u32()}%" }
+
+// ---- Speed
+
+priv const SLOW: f64 = 0.25
+priv const FAST: f64 = 30.0
+
+/// The speeds are on a logarithmic line, so that each doubling has the same distance.
+fn speed_place(speed: f64) -> f32 { ((speed / SLOW).ln() / (FAST / SLOW).ln()).to_f32() }
+
+/// The speed for a place. It stops at the common speeds, and other values are round.
+fn speed_at(x: f32) -> f64 {
+    let raw = SLOW * ((FAST / SLOW).ln() * x.to_f64()).exp()
+    for near in [0.25f64, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0] {
+        if (speed_place(near) - x).abs() < 0.012 { return near }
+    }
+    if raw < 4.0 { (raw * 20.0).round() / 20.0 } else { (raw * 2.0).round() / 2.0 }
+}
+
+/// `1.5x`.
+fn speed_text(speed: f64) -> str {
+    let n = (speed * 100.0 + 0.5).to_u64()
+    if n % 100 == 0 { return "${n / 100}x" }
+    if n % 10 == 0 { return "${n / 100}.${n / 10 % 10}x" }
+    "${decimals(speed, 2)}x"
+}

@@ -1,0 +1,223 @@
+/// The drawn pointer and the click effects. All shapes are our own, and each one is a distance function.
+/// So they are sharp at each size and angle.
+namespace film
+
+/// The height of a pointer of size 1, for a source of 1080 lines.
+priv const POINTER_PX: f64 = 26.0
+
+/// A place in the output where shapes go. Nothing shows outside `clip`.
+struct Brush {
+    x: f64
+    y: f64
+    /// Output pixels for one unit of the shape.
+    scale: f64
+    sin: f64 = 0.0
+    cos: f64 = 1.0
+    alpha: f64 = 1.0
+    clip: Box4
+    /// The width of the output.
+    w: u64
+}
+
+fn Brush.turn(mut b: Brush, angle: f64) {
+    b.sin = angle.sin()
+    b.cos = angle.cos()
+}
+
+/// The pixels at `reach` units or less from the brush.
+priv fn Brush.area(b: Brush, reach: f64) -> Box4 {
+    let r = reach * b.scale + 1.0
+    let c = b.clip
+    let x0 = std.num.clamp((b.x - r).floor().to_u64(), c.x, c.x + c.w)
+    let y0 = std.num.clamp((b.y - r).floor().to_u64(), c.y, c.y + c.h)
+    let x1 = std.num.clamp((b.x + r).ceil().to_u64(), x0, c.x + c.w)
+    let y1 = std.num.clamp((b.y + r).ceil().to_u64(), y0, c.y + c.h)
+    Box4 { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// The middle of an output pixel in units of the shape.
+@inline
+priv fn Brush.unit(b: Brush, x: u64, y: u64) -> (f32, f32) {
+    let dx = (x.to_f64() + 0.5 - b.x) / b.scale
+    let dy = (y.to_f64() + 0.5 - b.y) / b.scale
+    ((dx * b.cos + dy * b.sin).to_f32(), (dy * b.cos - dx * b.sin).to_f32())
+}
+
+@derive(Copy) priv struct P2 { x: f32, y: f32 }
+
+/// The points of an arrow. The tip is at zero, and the height is about 1.
+priv fn arrow_points(theme: Theme) -> Vec<P2> {
+    if theme == .Adwaita {
+        // A wide arrow without a tail.
+        return [P2 { x: 0.03, y: 0.03 }, P2 { x: 0.03, y: 0.90 }, P2 { x: 0.255, y: 0.655 }, P2 { x: 0.62, y: 0.62 }]
+    }
+    [
+        P2 { x: 0.02, y: 0.02 }, P2 { x: 0.02, y: 0.80 }, P2 { x: 0.20, y: 0.64 }, P2 { x: 0.325, y: 0.94 },
+        P2 { x: 0.46, y: 0.885 }, P2 { x: 0.335, y: 0.595 }, P2 { x: 0.58, y: 0.58 },
+    ]
+}
+
+/// The distance to a polygon. It is negative inside.
+priv fn polygon_distance(pts: [P2], x: f32, y: f32) -> f32 {
+    let best: f32 = 1000.0
+    let inside = false
+    let b = pts[pts.len() - 1]
+    for a in pts {
+        let (ex, ey) = (b.x - a.x, b.y - a.y)
+        let (wx, wy) = (x - a.x, y - a.y)
+        let k = std.f32.clamp((wx * ex + wy * ey) / (ex * ex + ey * ey), 0.0, 1.0)
+        let (dx, dy) = (wx - ex * k, wy - ey * k)
+        best = std.f32.min(best, dx * dx + dy * dy)
+        if (a.y > y) != (b.y > y) && x < ex * (y - a.y) / ey + a.x { inside = !inside }
+        b = a
+    }
+    if inside { -best.sqrt() } else { best.sqrt() }
+}
+
+/// The colors and the edge of a theme. `edge` is outside the shape, in units.
+@derive(Copy) priv struct Paint { fill: u32, line: u32, edge: f32, round: f32 }
+
+priv fn Theme.paint(t: Theme) -> Paint {
+    let (white, black) = (0xffff_ffffu32, 0xff18_1818u32)
+    match t {
+        .White => Paint { fill: white, line: black, edge: 0.045, round: 0.01 }
+        .Black => Paint { fill: black, line: white, edge: 0.035, round: 0.01 }
+        .Dot => Paint { fill: white, line: 0xff40_4040, edge: 0.03, round: 0.0 }
+        .Minimal => Paint { fill: white, line: 0xff30_3030, edge: 0.02, round: 0.0 }
+        .Adwaita | .Recorded => Paint { fill: black, line: white, edge: 0.06, round: 0.035 }
+    }
+}
+
+/// The distance to the shape of a theme.
+@inline
+priv fn Theme.distance(t: Theme, pts: [P2], x: f32, y: f32) -> f32 {
+    match t {
+        .Dot => (x * x + y * y).sqrt() - 0.32
+        .Minimal => ((x * x + y * y).sqrt() - 0.27).abs() - 0.045
+        _ => polygon_distance(pts, x, y)
+    }
+}
+
+/// Draw the pointer of a theme with its shadow.
+priv fn draw_theme(mut px: [u8], b: Brush, theme: Theme, shadow: f32) {
+    let pts = arrow_points(theme)
+    let c = theme.paint()
+    let k = b.scale.to_f32()
+    let soft: f32 = 0.16
+    let area = b.area(1.35)
+    let alpha = b.alpha.to_f32()
+    for y in area.y..area.y + area.h {
+        for x in area.x..area.x + area.w {
+            let at = (y * b.w + x) * 4
+            let p = b.unit(x, y)
+            if shadow > 0.0 {
+                let d = theme.distance(pts, p.0 - 0.03, p.1 - 0.09) - c.edge
+                let t = std.f32.clamp((soft - d) / (soft * 2.0), 0.0, 1.0)
+                mix_part(mut px, at, 0xff00_0000, t * t * (3.0 - 2.0 * t) * shadow * 0.75 * alpha)
+            }
+            let d = theme.distance(pts, p.0, p.1) - c.round
+            let line = std.f32.clamp(0.5 - (d - c.edge) * k, 0.0, 1.0)
+            if line <= 0.0 { continue }
+            mix_part(mut px, at, c.line, line * alpha)
+            mix_part(mut px, at, c.fill, std.f32.clamp(0.5 - d * k, 0.0, 1.0) * alpha)
+        }
+    }
+}
+
+/// A small picture of a theme for a choice in the window, on a ground of one color. `Recorded` shows the first picture
+/// of the track.
+pub fn theme_picture(theme: Theme, track: PointerTrack, side: u32, ground: Color) -> image.Image {
+    let n = side.to_u64()
+    let out = image.Image { w: side, h: side, pixels: [] }
+    out.pixels.resize_u8(n * n * 4, 255)
+    fill_run(mut out.pixels, ground.word())
+    let size = side.to_f64()
+    let center = theme == .Dot || theme == .Minimal
+    let b = Brush { x: size * (if center { 0.5 } else { 0.34 }), y: size * (if center { 0.5 } else { 0.24 }), scale: size * 0.56, clip: Box4 { w: n, h: n }, w: n }
+    if theme != .Recorded {
+        draw_theme(mut out.pixels, b, theme, 0.3)
+        return out
+    }
+    for s in track.shapes {
+        if s.w == 0 || s.h == 0 || s.pixels.len() != s.w.to_u64() * s.h.to_u64() * 4 { continue }
+        b.scale = size * 0.6 / std.num.max(s.w, s.h).to_f64()
+        b.x = size * 0.2 + s.hot_x.to_f64() * b.scale
+        b.y = size * 0.2 + s.hot_y.to_f64() * b.scale
+        draw_recorded(mut out.pixels, b, s, 0.3)
+        return out
+    }
+    out
+}
+
+/// Draw the pointer picture of the recording. One unit is one pixel of the picture.
+priv fn draw_recorded(mut px: [u8], b: Brush, s: view CursorShape, shadow: f32) {
+    let (w, h) = (s.w.to_f32(), s.h.to_f32())
+    let area = b.area(std.f64.hypot(w.to_f64(), h.to_f64()) * 1.2 + 4.0)
+    let alpha = b.alpha.to_f32()
+    let drop = h * 0.06
+    for y in area.y..area.y + area.h {
+        for x in area.x..area.x + area.w {
+            let at = (y * b.w + x) * 4
+            let p = b.unit(x, y)
+            let (u, v) = (p.0 + s.hot_x, p.1 + s.hot_y)
+            if u < -drop * 2.0 || v < -drop * 2.0 || u > w + drop * 2.0 || v > h + drop * 3.0 { continue }
+            if shadow > 0.0 {
+                let sum: f32 = 0.0
+                for dy in 0..3u32 {
+                    for dx in 0..3u32 { sum += texel(s, u - drop * 0.3 + (dx.to_f32() - 1.0) * drop, v - drop + (dy.to_f32() - 1.0) * drop).3 }
+                }
+                mix_part(mut px, at, 0xff00_0000, sum / 9.0 * shadow * 0.75 * alpha)
+            }
+            let c = texel(s, u, v)
+            if c.3 <= 0.0 { continue }
+            let color = part_of(c.0, c.3) | (part_of(c.1, c.3) << 8) | (part_of(c.2, c.3) << 16) | 0xff00_0000
+            mix_part(mut px, at, color, c.3 * alpha)
+        }
+    }
+}
+
+priv fn part_of(v: f32, a: f32) -> u32 { std.num.min((v / a + 0.5).to_u32(), 255) }
+
+/// The color at a point between pixels: red, green and blue times alpha, and then alpha from 0 to 1.
+priv fn texel(s: view CursorShape, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let (x, y) = (u - 0.5, v - 0.5)
+    let (x0, y0) = (x.floor(), y.floor())
+    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in 0..2i64 {
+        for i in 0..2i64 {
+            let (px, py) = (x0.to_i64() + i, y0.to_i64() + j)
+            if px < 0 || py < 0 || px >= s.w.to_i64() || py >= s.h.to_i64() { continue }
+            let kx = if i == 0 { 1.0 - (x - x0) } else { x - x0 }
+            let ky = if j == 0 { 1.0 - (y - y0) } else { y - y0 }
+            let c = std.bytes.load_u32_le(s.pixels, (py.to_u64() * s.w.to_u64() + px.to_u64()) * 4)
+            let a = (c >> 24).to_f32() / 255.0 * kx * ky
+            sums[0] += (c & 255).to_f32() * a
+            sums[1] += ((c >> 8) & 255).to_f32() * a
+            sums[2] += ((c >> 16) & 255).to_f32() * a
+            sums[3] += a
+        }
+    }
+    (sums[0], sums[1], sums[2], sums[3])
+}
+
+/// Draw the effect of one click.
+priv fn draw_flash(mut px: [u8], b: Brush, effect: ClickEffect, color: Color, age: f32) {
+    let area = b.area(1.9)
+    let k = b.scale.to_f32()
+    let ink = color.word()
+    let fade = 1.0 - age
+    let most = color.a.to_f32() / 255.0 * fade * b.alpha.to_f32()
+    // Fast at the start, and slow at the end.
+    let grown = 1.0 - fade * fade * fade
+    let size = if effect == .Ripple { 0.25 + 1.45 * grown } else { 0.85 * std.f32.min(0.5 + age * 4.0, 1.0) }
+    let width = 0.05 + 0.11 * fade
+    for y in area.y..area.y + area.h {
+        for x in area.x..area.x + area.w {
+            let p = b.unit(x, y)
+            let d = (p.0 * p.0 + p.1 * p.1).sqrt() - size
+            let full = std.f32.clamp(0.5 - d * k, 0.0, 1.0)
+            let share = if effect == .Ripple { std.f32.max(std.f32.clamp(0.5 - (d.abs() - width) * k, 0.0, 1.0), full * 0.18) } else { full * 0.75 }
+            mix_part(mut px, (y * b.w + x) * 4, ink, share * most)
+        }
+    }
+}

@@ -34,12 +34,20 @@ enum News {
     Failed { why: str, token: str }
 }
 
+struct Fake {
+    pub devices: desk.SoundDevices = desk.SoundDevices {}
+    pub mic_level: f32 = 0.0
+    pub system_level: f32 = 0.0
+}
+
 /// Replacements for the hardware, for tests. The app uses the default.
 struct Rig {
     /// GStreamer elements that take the place of the screen. Empty means the real screen.
     pub video: Vec<str> = []
     /// Test tones take the place of the sound devices.
     pub tones: bool = false
+    /// Sound devices and levels for a picture of the window. Without it, the real ones.
+    pub fake: Option<Fake> = .None
 }
 
 struct Plan {
@@ -50,6 +58,19 @@ struct Plan {
     stem: str
     /// The folder from `control_dir`, or "".
     control: str
+    sound: SoundChoice = SoundChoice {}
+    /// The folder for the answer of the encoder trials and the note about the banners, or "".
+    state_dir: str = ""
+    /// Use the software encoder.
+    software: bool = false
+    /// For tests: a file that takes the place of the free disk space.
+    free_file: str = ""
+    pointer: PointerPlan = PointerPlan {}
+}
+
+/// The files that the recorder keeps in the state folder.
+fn state_file(state_dir: str, name: str) -> str {
+    if state_dir == "" { "" } else { std.path.join(state_dir, name) }
 }
 
 priv const TICK_NS: u64 = 100_000_000
@@ -71,6 +92,7 @@ priv fn next_order(orders: std.sync.Channel<Order>, c: Claim) -> Option<Order> n
         return match word {
             .Stop => .Some(.Stop)
             .Pause => .Some(.Pause)
+            .Restart => .Some(.Restart)
             .Discard => .Some(.Discard)
         }
     }
@@ -85,7 +107,7 @@ priv fn next_order(orders: std.sync.Channel<Order>, c: Claim) -> Option<Order> n
 linear struct Job { conn: bus.Conn, plan: Plan }
 
 /// The worker: it makes one recording for each job, until the window closes the channel.
-fn serve(jobs: std.sync.Channel<Job>, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+fn serve(jobs: std.sync.Channel<Job>, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     loop {
         let got = try jobs.recv()
         match move got {
@@ -117,7 +139,7 @@ fn drop_jobs(move jobs: std.sync.Channel<Job>) needs { bus.Wire } {
 }
 
 /// Makes one recording and tells the window how it goes.
-priv fn run_take(move conn: bus.Conn, p: Plan, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+priv fn run_take(move conn: bus.Conn, p: Plan, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let got = try claim(p.control)
     let c = match move got {
         .Ok(c) => c
@@ -144,17 +166,32 @@ fn portal_words(e: bus.Error) -> str {
     }
 }
 
-priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> News needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+/// Why a recording cannot start. It is checked before the desktop shows its dialog.
+priv fn refusal(p: Plan) -> str needs { std.sys.Fs, std.sys.Process } {
+    let made = try std.sys.Fs.make_dir_all(p.folder)
+    if made is .Err(e) { return "${p.folder}: ${e.kind.message()}" }
+    if disk_full(p.folder, p.free_file) { return "$DISK_FULL Free some space, then record again." }
+    if app_is_silent(p.choices, p.sound) { return silent_app(p.sound.app) }
+    ""
+}
+
+priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> News needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     tell(news, .Asking, 0)
+    let why = refusal(p)
+    if why != "" {
+        bus.close(move conn)
+        return .Failed { why, token: p.token.clone() }
+    }
     let window = p.choices.window && !(p.area.is_some() && p.choices.use_area)
-    let asked = try bus.cast_start_on(move conn, bus.CastOptions { monitors: !window, windows: window, restore_token: p.token.clone(), timeout_ms: DIALOG_MS })
+    let tap = PointerTap.open(mut conn, p.pointer)
+    let asked = try bus.cast_start_on(move conn, bus.CastOptions { monitors: !window, windows: window, cursor: !tap.hidden, restore_token: p.token.clone(), timeout_ms: DIALOG_MS })
     let cast = match move asked {
         .Ok(k) => k
         .Err(e) => return .Failed { why: portal_words(e), token: p.token.clone() }
     }
     // The old token does not work any more.
     let token = cast.restore_token.clone()
-    let end = try session(mut cast, p, rig, c, orders, news)
+    let end = try session(mut cast, mut tap, p, rig, c, orders, news)
     bus.cast_stop(move cast)
     match move end {
         .Ok(.Some(f)) => .Saved { path: f.path.clone(), warning: f.warning.clone(), token }
@@ -170,55 +207,160 @@ priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.
 struct Finished { path: str, warning: str = "" }
 
 /// Why a segment ended.
-@derive(Copy, Eq) priv enum Cut { Pause, Stop, Restart, Discard, CastEnded, Died }
+@derive(Copy, Eq) priv enum Cut { Pause, Stop, Restart, Discard, CastEnded, Died, Full }
 
-/// `.None` means that the user threw the recording away.
-priv fn session(mut cast: bus.Cast, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process } fails { Error } {
-    let area: Option<desk.Area> = if p.choices.use_area && p.area is .Some(a) { .Some(find_area(cast.stream, a, rig)?) }
-        else if p.choices.window { find_window(cast.stream.node, rig) }
-        else { .None }
+/// More failures than this end the recording.
+priv const REPAIRS: u64 = 6
+
+/// After a segment died: changes `spec` so that a new segment can work. False when nothing helps.
+priv fn repair(mut spec: desk.Recording, p: Plan, segment_ms: u64, mut notes: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    // A hardware encoder can fail on the real picture. The software encoder takes over.
+    if spec.format == .Mp4 && desk.is_hardware(spec.encoder) {
+        // A failure at once means that it cannot do this work. Do not try it again.
+        if segment_ms < 5000 { forget_hardware(state_file(p.state_dir, "encoder")) }
+        spec.encoder = desk.SOFTWARE_H264.clone()
+        notes.push("The hardware video encoder failed. The software encoder took over.")
+        return true
+    }
+    false
+}
+
+/// The size of the picture that the video shows, in pixels. 1920x1080 when nothing tells it.
+priv fn picture_size(s: bus.Stream, area: Option<desk.Area>, rig: Rig) -> (u32, u32) needs { std.sys.Process } {
+    if area is .Some(a) { return (a.w, a.h) }
+    if frame_size(s.node, rig) is .Some(size) { return size }
+    let (w, h) = s.size ?? (0, 0)
+    if w > 0 && h > 0 { (w.to_u32(), h.to_u32()) } else { (1920, 1080) }
+}
+
+/// The part of the stream that shows the area or the window. `.None` records the full stream.
+priv fn part_of_stream(cast: bus.Cast, p: Plan, rig: Rig) -> Option<desk.Area> needs { std.sys.Process } fails { Error } {
+    if p.choices.use_area && p.area is .Some(a) { .Some(find_area(cast.stream, a, rig)?) }
+    else if p.choices.window { find_window(cast.stream.node, rig) }
+    else { .None }
+}
+
+/// Everything that the GStreamer command needs, without the output file.
+priv fn plan_video(cast: bus.Cast, area: Option<desk.Area>, size: (u32, u32), p: Plan, rig: Rig, mut notes: Vec<str>) -> desk.Recording needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let spec = desk.Recording {
-        node: cast.stream.node, area, fps: p.choices.fps, format: p.choices.format,
-        mic: p.choices.mic, system_audio: p.choices.system_audio
+        node: cast.stream.node, area, format: p.choices.format,
+        mic: p.choices.mic, system_audio: p.choices.system_audio, mono: p.choices.mono
     }
     if spec.system_audio && !rig.tones { spec.monitor = desk.default_monitor() }
-    std.sys.Fs.make_dir_all(p.folder) catch { e => fail cannot(p.folder, e) }
+    if !rig.tones { choose_sound(mut spec, p.sound, mut notes)? }
+    let (w, h) = size
+    let (vw, vh) = desk.video_size(w, h, p.choices.max_size)
+    if p.choices.max_size > 0 && std.num.min(w, h) > p.choices.max_size {
+        spec.width = vw
+        spec.height = vh
+    }
+    spec.bitrate = desk.video_bitrate(p.choices.quality, vw, vh, spec.fps)
+    if spec.format == .Mp4 && !p.software { spec.encoder = h264_encoder(state_file(p.state_dir, "encoder"), vw, vh, spec.fps) }
+    spec
+}
+
+/// `.None` means that the user threw the recording away.
+priv fn session(mut cast: bus.Cast, mut tap: PointerTap, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let notes: Vec<str> = []
+    let area = part_of_stream(cast, p, rig)?
+    let size = picture_size(cast.stream, area, rig)
+    tap.begin(mut cast, area, p.choices.window && !(p.choices.use_area && p.area.is_some()), size)
+    // The countdown runs while the rest is prepared. `Go` waits in the channel.
     tell(news, .Ready, 0)
-    if !wait_for_go(mut cast, c, orders)? { return .None }
+    let spec = plan_video(cast, area, size, p, rig, mut notes)?
+    let opened = try desk.AppSound.open(p.sound.app, spec.hub)
+    let app = match move opened {
+        .Ok(a) => a
+        .Err(e) => fail .Failed("Cannot record the sound of ${p.sound.app}: ${desk_words(e)}")
+    }
+    let end = try guarded(mut cast, mut tap, mut app, p, move spec, rig, c, orders, news, move notes)
+    app.close()
+    match move end {
+        .Ok(f) => move f
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// The part of a session that needs the sound of the program. The banners are off while it records.
+priv fn guarded(mut cast: bus.Cast, mut tap: PointerTap, mut app: desk.AppSound, p: Plan, move spec: desk.Recording, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, move notes: Vec<str>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    if !wait_for_go(mut cast, mut app, c, orders)? { return .None }
+    let note = state_file(p.state_dir, BANNER_NOTE)
+    if p.choices.quiet && note != "" { desk.hush_banners(note) }
+    // Each end of the takes comes back here, so the banners come back too.
+    let got = try takes(mut cast, mut tap, mut app, p, move spec, rig, c, orders, news, mut notes)
+    if note != "" { desk.restore_banners(note) }
+    match move got {
+        .Ok(.Some(f)) => {
+            let warning = f.warning.clone()
+            for n in notes {
+                if warning != "" { warning.push(" ") }
+                warning.push(n)
+            }
+            .Some(Finished { path: f.path.clone(), warning })
+        }
+        .Ok(.None) => .None
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// The name of the file in the state folder that says that the banners are off.
+pub const BANNER_NOTE: str = "banners-off"
+
+/// Records, and starts again after each Restart, with a new countdown.
+priv fn takes(mut cast: bus.Cast, mut tap: PointerTap, mut app: desk.AppSound, p: Plan, move spec: desk.Recording, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, mut notes: Vec<str>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     loop {
         let files = Files.plan(p.folder, p.stem, p.choices.format.extension())
-        let (cut, why) = record_parts(mut cast, spec, rig, mut files, c, orders, news)
+        let (cut, why) = record_parts(mut cast, mut tap, mut app, mut spec, p, rig, mut files, c, orders, news, mut notes)
         match cut {
-            .Restart => files.drop_all()
+            .Restart => {
+                files.drop_all()
+                tap.drop_parts()
+                tap.state(mut cast, "waiting", 0)
+                tell(news, .Ready, 0)
+                if !wait_for_go(mut cast, mut app, c, orders)? { return .None }
+            }
             .Discard => {
                 files.drop_all()
                 return .None
             }
             _ => {
                 tell(news, .Saving, files.done_ms)
-                return .Some(files.finish(why)?)
+                let said = app.note()
+                if said != "" { notes.push(said) }
+                let pointer = tap.collect(mut cast, files.done_ms)
+                let done = files.finish(why)?
+                tap.save(move pointer, mut done)
+                return .Some(done)
             }
         }
     }
 }
 
 /// False when the user stops before the start.
-priv fn wait_for_go(mut cast: bus.Cast, c: Claim, orders: std.sync.Channel<Order>) -> bool needs { bus.Wire, std.sys.Fs } fails { Error } {
+priv fn wait_for_go(mut cast: bus.Cast, mut app: desk.AppSound, c: Claim, orders: std.sync.Channel<Order>) -> bool needs { bus.Wire, std.sys.Fs, std.sys.Process } fails { Error } {
     loop {
         match next_order(orders, c) {
             .Some(.Go) => return true
             .Some(.Stop) | .Some(.Discard) => return false
             _ => {}
         }
+        app.tick()
         if cast.has_ended() { fail .Failed("The desktop ended the screen cast.") }
     }
 }
 
 /// Records until something other than a pause ends it. The text says why it ended early.
-priv fn record_parts(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+priv fn record_parts(mut cast: bus.Cast, mut tap: PointerTap, mut app: desk.AppSound, mut spec: desk.Recording, p: Plan, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, mut notes: Vec<str>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let repairs: u64 = 0
     loop {
-        let (cut, why) = record_part(mut cast, spec, rig, mut files, c, orders, news)
+        let before = files.done_ms
+        let (cut, why) = record_part(mut cast, mut tap, mut app, spec, p, rig, mut files, c, orders, news)
         if cut == .CastEnded { return (cut, "") }
+        if cut == .Full { return (cut, DISK_FULL.clone()) }
+        if cut == .Died && repairs < REPAIRS && repair(mut spec, p, files.done_ms - before, mut notes) {
+            repairs += 1
+            continue
+        }
         if cut != .Pause || why != "" { return (cut, why) }
         tell(news, .Paused, files.done_ms)
         let next: Option<Cut> = loop {
@@ -229,6 +371,7 @@ priv fn record_parts(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut fil
                 .Some(.Discard) => break .Some(.Discard)
                 .None => {}
             }
+            app.tick()
             if cast.has_ended() { break .Some(.CastEnded) }
         }
         if next is .Some(cut) { return (cut, "") }
@@ -236,23 +379,28 @@ priv fn record_parts(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut fil
 }
 
 /// Runs one GStreamer process from start to end.
-priv fn record_part(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process } {
+priv fn record_part(mut cast: bus.Cast, mut tap: PointerTap, mut app: desk.AppSound, spec: desk.Recording, p: Plan, rig: Rig, mut files: Files, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> (Cut, str) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let path = files.next_part()
     let started = try {
         let argv = record_command(desk.Recording { output: path.clone(), ..spec.clone() }, rig)?
-        desk.start_recording(argv, path)?
+        desk.start_recording(tap.start_part(mut cast, path, argv, files.done_ms), path)?
     }
     let rec = match move started {
         .Ok(r) => r
         .Err(e) => return (.Died, e.message())
     }
     let t0 = std.sys.Clock.now()
+    app.start_part()
     tell(news, .Recording, files.done_ms)
     let turn: u64 = 0
     let cut: Cut = loop {
         if !rec.running() { break .Died }
         turn += 1
+        tap.tick(mut cast)
+        app.tick()
         if turn % 4 == 0 && cast.has_ended() { break .CastEnded }
+        // About every two seconds.
+        if turn % 20 == 0 && disk_full(p.folder, p.free_file) { break .Full }
         match next_order(orders, c) {
             .Some(.Pause) => break .Pause
             .Some(.Stop) => break .Stop
@@ -266,10 +414,17 @@ priv fn record_part(mut cast: bus.Cast, spec: desk.Recording, rig: Rig, mut file
         desk.cancel_recording(move rec)
         return (cut, "")
     }
+    // The end of a segment can take some seconds. Without a word before it, the user presses Pause again, and that continues.
+    if cut == .Pause { tell(news, .Paused, files.done_ms) } else { tell(news, .Saving, files.done_ms) }
+    tap.state(mut cast, if cut == .Pause { "paused" } else { "saving" }, files.done_ms)
     let stopped = try desk.stop_recording(move rec)
+    tap.end_part(mut cast)
     match move stopped {
         .Ok(_) => (cut, if cut == .Died { "The recorder ended by itself." } else { "" })
-        .Err(e) => (cut, desk_words(e))
+        .Err(e) => {
+            // A full disk has no room for the message of the program.
+            if desk.free_mb(p.folder) is .Some(mb) && mb == 0 { (cut, "No space left on the disk.") } else { (cut, desk_words(e)) }
+        }
     }
 }
 
@@ -279,7 +434,7 @@ priv fn record_command(r: desk.Recording, rig: Rig) -> Vec<str> fails { desk.Err
     let argv = if rig.video.len() > 0 { desk.pipeline_argv(r, rig.video, false)? } else { desk.record_argv(r)? }
     let out: Vec<str> = []
     for a in argv {
-        if rig.tones && a.starts_with("device=") { continue }
+        if rig.tones && (a.starts_with("device=") || a.starts_with("slave-method=") || a == "provide-clock=false") { continue }
         if rig.tones && a == "pulsesrc" {
             out.push("audiotestsrc")
             out.push("is-live=true")

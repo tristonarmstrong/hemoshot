@@ -1,0 +1,273 @@
+/// The export panel, and the card that shows the new file.
+namespace reel
+
+const PANEL_W: f32 = 560.0
+/// The width of the names at the left of the rows.
+priv const NAME_W: f32 = 96.0
+
+fn format_name(f: desk.ExportFormat) -> str {
+    match f {
+        .Mp4 => "MP4 (H.264)"
+        .Hevc => "MP4 (HEVC)"
+        .Webm => "WebM"
+        .Gif => "GIF"
+    }
+}
+
+fn quality_name(q: desk.Quality) -> str {
+    match q {
+        .Maximum => "Maximum"
+        .High => "High"
+        .Balanced => "Balanced"
+        .Compact => "Compact"
+    }
+}
+
+/// One line about the choices, for the side of the editor.
+fn choice_summary(c: desk.ExportChoices) -> str {
+    let text = format_name(c.format)
+    if c.format != .Gif { text = "$text, ${quality_name(c.quality)}" }
+    if c.limit_bytes() != 0 { text = "$text, at most ${desk.limit_text(c.limit_bytes())}" }
+    text
+}
+
+/// `About 6 MB`.
+fn about_text(bytes: u64) -> str {
+    if bytes < 950_000 { return "About ${std.num.max((bytes + 50_000) / 100_000 * 100, 100)} KB" }
+    if bytes < 9_950_000 {
+        let tenths = (bytes + 50_000) / 100_000
+        return "About ${tenths / 10}.${tenths % 10} MB"
+    }
+    "About ${(bytes + 500_000) / 1_000_000} MB"
+}
+
+/// The line about the expected size.
+fn size_line(c: desk.ExportChoices, p: desk.Plan, seconds: f64) -> str {
+    if c.format == .Gif { return "The size of a GIF is not known before the export." }
+    let bytes = desk.estimate_bytes(p, seconds)
+    let limit = c.limit_bytes()
+    if limit == 0 { return "${about_text(bytes)}. A still screen can give a smaller file." }
+    "${about_text(std.num.min(bytes, limit))}. It will not be larger than ${desk.limit_text(limit)}."
+}
+
+/// What the limit changes, or an empty text.
+fn limit_warning(p: desk.Plan, c: desk.ExportChoices) -> str {
+    let limit = c.limit_bytes()
+    if limit == 0 { return "" }
+    if p.poor { return "The picture will look poor. Use a larger limit or a shorter part." }
+    if p.shrunk { return "The picture becomes ${p.w} x ${p.h} to fit ${desk.limit_text(limit)}." }
+    if p.slowed { return "The frame rate becomes ${p.fps.to_u64()} fps to fit ${desk.limit_text(limit)}." }
+    ""
+}
+
+fn progress_status(attempt: u32, left_s: u64) -> str {
+    let time = if left_s == 0 { "" } else if left_s < 60 { "About $left_s s left" } else { "About ${(left_s + 30) / 60} min left" }
+    if attempt <= 1 { return if time == "" { "The file is made" } else { time } }
+    let again = "The file was too large. Try $attempt of 3."
+    if time == "" { again } else { "$again $time." }
+}
+
+/// A row with a name at the left.
+@inline
+priv fn line_of(mut v: ui.View<CutMsg>, key: str, name: str, body: |mut ui.View<CutMsg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(NAME_W), h: .Hug }) { mut v => write(mut v, "text", name, words(SOFT, 12.0, ui.FACE_MEDIUM)) }
+        body(mut v)
+    }
+}
+
+fn pick(name: str, on: bool, move msg: CutMsg) -> Pick<CutMsg> { Pick<CutMsg> { name: name.clone(), on, msg } }
+
+priv fn hint(mut v: ui.View<CutMsg>, key: str, text: str, color: u32) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: NAME_W + 8.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        write(mut v, "text", text, words(color, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn format_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let c = s.choices.format
+    line_of(mut v, "format", "Format") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for f in [desk.ExportFormat.Mp4, .Hevc, .Webm, .Gif] {
+            let item = pick(format_name(f), c == f, CutMsg.Format { format: f })
+            item.off = f == .Hevc && (!s.tried || s.encoders.no_hevc() != "")
+            items.push(move item)
+        }
+        segments(mut v, "format", 101.0, items)
+    }
+    let hardware_only = c == .Hevc && s.encoders.hevc == ""
+    let why = if !s.tried { "HEVC: the encoders are tested" } else if hardware_only { "HEVC uses the hardware encoder" } else { s.encoders.no_hevc() }
+    if why != "" { hint(mut v, "why-hevc", why, FAINT) }
+}
+
+priv fn quality_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let c = s.choices
+    line_of(mut v, "quality", "Quality") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for q in [desk.Quality.Maximum, .High, .Balanced, .Compact] {
+            let item = pick(quality_name(q), c.quality == q && c.format != .Gif, CutMsg.Quality { quality: q })
+            item.off = c.format == .Gif
+            items.push(move item)
+        }
+        segments(mut v, "quality", 101.0, items)
+    }
+    if c.format == .Gif { hint(mut v, "why-quality", "A GIF has no quality setting", FAINT) }
+}
+
+priv fn size_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let (w, h) = s.project.output_size()
+    let short = std.num.min(w, h)
+    let side = if s.choices.side < short { s.choices.side } else { 0 }
+    line_of(mut v, "size", "Size") { mut v =>
+        let items: Vec<Pick<CutMsg>> = [pick("Original", side == 0, CutMsg.Side { side: 0 })]
+        for n in desk.SIZE_CHOICES {
+            let item = pick("${n}p", side == n, CutMsg.Side { side: n })
+            item.off = n >= short
+            items.push(move item)
+        }
+        segments(mut v, "size", 67.0, items)
+    }
+}
+
+priv fn fps_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let c = s.choices
+    line_of(mut v, "fps", "Frame rate") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        if c.format == .Gif {
+            for n in desk.GIF_FPS_CHOICES { items.push(pick("$n", c.gif_fps == n, CutMsg.GifFps { fps: n })) }
+        } else {
+            let present = if c.fps != 0 && c.fps.to_f64() < s.clip.fps - 0.5 { c.fps } else { 0 }
+            items.push(pick("Original", present == 0, CutMsg.Fps { fps: 0 }))
+            for n in desk.FPS_CHOICES {
+                let item = pick("$n", present == n, CutMsg.Fps { fps: n })
+                item.off = n.to_f64() >= s.clip.fps - 0.5
+                items.push(move item)
+            }
+        }
+        segments(mut v, "fps", 67.0, items)
+    }
+}
+
+priv fn limit_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let c = s.choices
+    let gif = c.format == .Gif
+    line_of(mut v, "limit", "Largest file") { mut v =>
+        let items: Vec<Pick<CutMsg>> = [pick("Off", !gif && !c.custom && c.limit == 0, CutMsg.Limit { bytes: 0 })]
+        for n in desk.LIMIT_CHOICES {
+            items.push(pick("$n MB", !gif && !c.custom && c.limit == n * desk.MB, CutMsg.Limit { bytes: n * desk.MB }))
+        }
+        items.push(pick("Custom", !gif && c.custom, CutMsg.Custom))
+        if gif { for i in mut items { i.off = true } }
+        segments(mut v, "limit", 67.0, items)
+    }
+    if gif { hint(mut v, "why-limit", "A GIF cannot have a limit", FAINT) }
+    if gif || !c.custom { return }
+    line_of(mut v, "custom", "") { mut v =>
+        let box = v.style(ui.Style {
+            bg: .Some(rgb(GROUND, 1.0))
+            color: .Some(rgb(INK, 1.0))
+            border_w: 1.0
+            border: .Some(rgb(0xffffff, 0.16))
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 6.0)
+            focus_for: v.scope_id().child("mb")
+        })
+        v.field("mb", "8", c.custom_mb, ui.FieldSpec { w: .Fixed(96.0), h: .Fixed(32.0), style: box }) { move text => CutMsg.CustomText { text } }
+        write(mut v, "unit", "MB", words(SOFT, 12.0, ui.FACE_MEDIUM))
+    }
+}
+
+priv fn hardware_row(s: CutterState, mut v: ui.View<CutMsg>) {
+    let c = s.choices
+    let has = s.encoders.hw_h264 != "" && (c.format == .Mp4 || (c.format == .Hevc && s.encoders.hevc != "" && s.encoders.hw_hevc != ""))
+    if !has { return }
+    line_of(mut v, "hardware", "Hardware") { mut v =>
+        segments(mut v, "hardware", 70.0, [pick("Off", !c.hardware, CutMsg.Hardware { on: false }), pick("On", c.hardware, CutMsg.Hardware { on: true })])
+        write(mut v, "note", "Use the hardware encoder", words(FAINT, 12.0, ui.FACE_REGULAR))
+    }
+}
+
+priv fn expected(s: CutterState, mut v: ui.View<CutMsg>) {
+    let p = s.plan()
+    let seconds = s.line.length_us.to_f64() / 1_000_000.0
+    let why = s.blocked()
+    let back = v.style(ui.Style { radius: 8.0, ..paint_box(0x000000, 0.28) })
+    v.col("expected", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(12.0), style: back }) { mut v =>
+        let rate = if s.choices.format == .Gif { s.choices.gif_fps.to_f64() } else { p.fps }
+        write(mut v, "facts", "${p.w} x ${p.h}, ${(rate + 0.5).to_u64()} fps, ${fine_time(s.out_ms())}", words(INK, 14.0, ui.FACE_SEMIBOLD))
+        if why != "" {
+            write(mut v, "why", why, words(ROSE, 12.0, ui.FACE_MEDIUM))
+            return
+        }
+        write(mut v, "size", size_line(s.choices, p, seconds), words(SOFT, 12.0, ui.FACE_REGULAR))
+        let warning = limit_warning(p, s.choices)
+        if warning != "" { write(mut v, "warning", warning, words(ROSE, 12.0, ui.FACE_MEDIUM)) }
+    }
+}
+
+/// A card in the middle of a dim window.
+@inline
+priv fn card(mut v: ui.View<CutMsg>, key: str, w: f32, body: |mut ui.View<CutMsg>| -> ()) {
+    v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let look = v.style(ui.Style { radius: 12.0, ..float_style() })
+        v.col(key, ui.Box { w: .Fixed(w), h: .Hug, gap: 12.0, pad: ui.Insets.all(20.0), style: look }) { mut v => body(mut v) }
+    }
+}
+
+fn export_panel(s: CutterState, mut v: ui.View<CutMsg>) {
+    over(mut v, "panel", true, 0.6) { mut v =>
+        // This layer blocks the keys of the window, so it has its own.
+        v.key(.Escape, ui.Mods {}, CutMsg.Panel { open: false })
+        v.key(.Enter, ui.Mods {}, CutMsg.Save { to: .Folder })
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, CutMsg.Save { to: .Folder })
+        v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, CutMsg.Close)
+        card(mut v, "export", PANEL_W) { mut v =>
+            write(mut v, "title", "Export", words(INK, 15.0, ui.FACE_SEMIBOLD))
+            format_row(s, mut v)
+            quality_row(s, mut v)
+            size_row(s, mut v)
+            fps_row(s, mut v)
+            limit_row(s, mut v)
+            hardware_row(s, mut v)
+            expected(s, mut v)
+            let ready = s.blocked() == ""
+            v.row("ends", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                word_button(mut v, "cancel", "Cancel", .None, Look { w: 84.0, h: 32.0, kind: .Plain }, CutMsg.Panel { open: false })
+                v.space()
+                word_button(mut v, "copy", "Copy", .None, Look { w: 84.0, h: 32.0, kind: .Plain, enabled: ready }, CutMsg.Save { to: .Clipboard })
+                word_button(mut v, "saveas", "Save as…", .None, Look { w: 104.0, h: 32.0, kind: .Plain, enabled: ready }, CutMsg.Save { to: .Choose })
+                word_button(mut v, "save", "Save", .Some(.Save), Look { w: 104.0, h: 32.0, kind: .Main, enabled: ready }, CutMsg.Save { to: .Folder })
+            }
+        }
+    }
+}
+
+fn done_card(s: CutterState, made: Made, mut v: ui.View<CutMsg>) {
+    over(mut v, "done", true, 0.6) { mut v =>
+        v.key(.Escape, ui.Mods {}, CutMsg.CardClose)
+        v.key(.Enter, ui.Mods {}, CutMsg.CardClose)
+        v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, CutMsg.Close)
+        card(mut v, "made", 520.0) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon(mut v, "icon", .Check, rgb(0x4cd97b, 1.0))
+                write(mut v, "title", if s.target_file == .Choose { "Saved to your file" } else { "Saved" }, words(INK, 15.0, ui.FACE_SEMIBOLD))
+            }
+            v.col("file", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                write(mut v, "name", ui.tokens.fit(base_name(made.path), 56, .Middle), words(INK, 14.0, ui.FACE_MEDIUM))
+                write(mut v, "facts", "${size_text(made.size)}, ${made.w} x ${made.h}", words(SOFT, 12.0, ui.FACE_REGULAR))
+                if made.note != "" { write(mut v, "note", ui.tokens.fit(made.note, 80, .Right), words(ROSE, 12.0, ui.FACE_REGULAR)) }
+                write(mut v, "said", if made.said == "" { " " } else { ui.tokens.fit(made.said, 80, .Right) }, words(if made.bad { ROSE } else { SOFT }, 12.0, ui.FACE_REGULAR))
+            }
+            let free = !made.busy
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                word_button(mut v, "copy", "Copy file", .None, Look { w: 100.0, h: 32.0, kind: .Plain, enabled: free }, CutMsg.Share { act: .CopyFile })
+                word_button(mut v, "reveal", "Show in folder", .None, Look { w: 128.0, h: 32.0, kind: .Plain, enabled: free }, CutMsg.Share { act: .Reveal })
+                if s.can_upload { word_button(mut v, "upload", "Upload", .None, Look { w: 92.0, h: 32.0, kind: .Plain, enabled: free }, CutMsg.Share { act: .Upload }) }
+                word_button(mut v, "open", "Open", .Some(.Play), Look { w: 92.0, h: 32.0, kind: .Plain, enabled: free }, CutMsg.Share { act: .Open })
+            }
+            v.row("ends", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                word_button(mut v, "close", "Done", .None, Look { w: 84.0, h: 32.0, kind: .Main }, CutMsg.CardClose)
+            }
+        }
+    }
+}

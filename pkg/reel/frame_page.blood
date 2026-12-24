@@ -1,0 +1,129 @@
+/// The page for the background, the space around the picture, and the shape of the output.
+namespace reel
+
+fn frame_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    let f = s.project.frame
+    group(mut v, "Background", "") { mut v =>
+        let kinds: Vec<Pick<CutMsg>> = []
+        for (kind, name) in [(film.Fill.None, "None"), (.Color, "Color"), (.Gradient, "Gradient"), (.Image, "Picture")] {
+            kinds.push(pick(name, f.fill == kind, set(.Frame { f: with_space(f, kind) })))
+        }
+        segments(mut v, "kind", (SIDE_W - 10.0) / 4.0, kinds)
+        match f.fill {
+            .None => {}
+            .Color => color_tiles(s, f.color, mut v)
+            .Gradient => gradient_part(s, mut v)
+            .Image => picture_part(s, mut v)
+        }
+    }
+    dial(mut v, "Space around the picture", percent(f.padding), f.padding / 0.4, true) { x, first => CutMsg.Edit { change: s.frame_with() { mut f => f.padding = round_part(x * 0.4) }, first } }
+    dial(mut v, "Round corners", percent(f.radius), f.radius / 0.5, true) { x, first => CutMsg.Edit { change: s.frame_with() { mut f => f.radius = round_part(x * 0.5) }, first } }
+    dial(mut v, "Shadow", percent(f.shadow), f.shadow, true) { x, first => CutMsg.Edit { change: s.frame_with() { mut f => f.shadow = round_part(x) }, first } }
+    shape_part(s, mut v)
+}
+
+priv fn gradient_part(s: CutterState, mut v: ui.View<CutMsg>) {
+    let now = s.project.frame.gradient
+    let all = gradients()
+    v.col("blends", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        for row in 0u64..2 {
+            v.row("row$row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for i in row * 8..row * 8 + 8 {
+                    let g = all[i]
+                    let size: f32 = 28.5
+                    let msg = set(s.frame_with() { mut f => f.gradient = g.clone() })
+                    tile(mut v, "g$i", "Gradient ${i + 1}", size, size, g == now, msg) { mut v, w, h =>
+                        if i < s.tiles.blends.len() { v.image("blend", ui.Size { w, h }, s.tiles.blends[i]) }
+                    }
+                }
+            }
+        }
+    }
+    word_button(mut v, "own", if s.own_gradient { "Hide the settings" } else { "Change the gradient" }, .None, Look { w: SIDE_W, h: 28.0, kind: .Soft }, CutMsg.OwnGradient)
+    if s.own_gradient { own_gradient(s, now, mut v) }
+}
+
+/// The kind, the direction and the stops of the gradient.
+priv fn own_gradient(s: CutterState, g: film.Gradient, mut v: ui.View<CutMsg>) {
+    let shapes: Vec<Pick<CutMsg>> = []
+    for (shape, name) in [(film.Shape.Linear, "Line"), (.Radial, "Circle"), (.Angular, "Around")] {
+        shapes.push(pick(name, g.shape == shape, set(s.frame_with() { mut f => f.gradient.shape = shape })))
+    }
+    segments(mut v, "shape", (SIDE_W - 8.0) / 3.0, shapes)
+    dial(mut v, "Angle", "${(g.angle + 0.5).to_u32()}°", g.angle / 360.0, g.shape != .Radial) { x, first =>
+        CutMsg.Edit { change: s.frame_with() { mut f => f.gradient.angle = std.f32.min((x * 72.0).round() * 5.0, 359.0) }, first }
+    }
+    let at = s.stop_now()
+    // The gradient from left to right, with a button at each color.
+    v.stack("strip", ui.Box { w: .Fill, h: .Fixed(38.0) }) { mut v =>
+        panel(mut v, "bar", Spot { x: 10.0, y: 2.0, w: SIDE_W - 20.0, h: 12.0 }, ui.Style { clip_children: true, radius: 4.0, ..paint_box(0x000000, 1.0) }) { mut v =>
+            if s.tiles.strip.raw != 0 { v.image("picture", ui.Size { w: SIDE_W - 20.0, h: 12.0 }, s.tiles.strip) }
+        }
+        for i in 0..g.stops.len() {
+            let x = g.stops[i].at * (SIDE_W - 20.0)
+            panel(mut v, "stop$i", Spot { x, y: 16.0, w: 20.0, h: 20.0 }, paint_box(0x000000, 0.0)) { mut v =>
+                tile(mut v, "dot", "Color ${i + 1}", 20.0, 20.0, i == at, CutMsg.Stop { op: .Pick { i }, first: true }) { mut v, w, h => put(mut v, "color", Spot { w, h }, paint_box(color_word(g.stops[i].color), 1.0)) }
+            }
+        }
+    }
+    dial(mut v, "Place of the color", percent(g.stops[at].at), g.stops[at].at, true) { x, first => CutMsg.Stop { op: .Place { at: round_part(x) }, first } }
+    v.row("stops", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        let look = Look { w: (SIDE_W - 16.0) / 3.0, h: 28.0, kind: .Soft }
+        word_button(mut v, "add", "Add", .None, Look { enabled: g.stops.len() < film.MOST_STOPS, ..look }, CutMsg.Stop { op: .Add, first: true })
+        word_button(mut v, "remove", "Remove", .None, Look { enabled: g.stops.len() > 2, ..look }, CutMsg.Stop { op: .Remove, first: true })
+        word_button(mut v, "flip", "Flip", .None, look, CutMsg.Stop { op: .Flip, first: true })
+    }
+    color_tiles(s, g.stops[at].color, mut v)
+}
+
+priv fn picture_part(s: CutterState, mut v: ui.View<CutMsg>) {
+    let f = s.project.frame
+    wide_button(mut v, "choose", "Choose file…", .Some(.Folder), true, CutMsg.ChoosePicture)
+    if s.wall_missing() {
+        lines(mut v, "missing", "This picture does not open. The background is plain.", ROSE)
+        write(mut v, "path", ui.tokens.fit(f.image, 40, .Left), words(FAINT, 12.0, ui.FACE_REGULAR))
+    }
+    let shown: Vec<str> = [p.clone() for p in s.book.pictures if s.tiles.walls.get_cloned(p) is .Some(id) && id.raw != 0]
+    let from: u64 = 0
+    while from < shown.len() {
+        v.row("walls$from", ui.Box { w: .Fill, h: .Hug, gap: TILE_GAP }) { mut v =>
+            for i in from..std.num.min(from + 4, shown.len()) {
+                let path = shown[i].clone()
+                let id = s.tiles.walls.get_cloned(path) ?? ui.ImageId { raw: 0 }
+                let msg = set(s.frame_with() { mut f => f.image = path.clone() })
+                tile(mut v, "w$i", base_name(path), tile_w(4), 42.0, f.image == path, msg) { mut v, w, h => v.image("wall", ui.Size { w, h }, id) }
+            }
+        }
+        from += 4
+    }
+}
+
+priv fn shape_part(s: CutterState, mut v: ui.View<CutMsg>) {
+    let f = s.project.frame
+    let (w, h) = s.project.output_size()
+    group(mut v, "Shape", "$w x $h") { mut v =>
+        for row in 0u64..3 {
+            let items: Vec<Pick<CutMsg>> = []
+            for i in row * 4..row * 4 + 4 {
+                let a = film.ASPECTS[i]
+                items.push(pick(a.label(), f.aspect == a, set(s.frame_with() { mut f =>
+                    // The own size starts with the present one.
+                    if a == .Custom && f.aspect != .Custom {
+                        f.custom_w = w
+                        f.custom_h = h
+                    }
+                    f.aspect = a
+                })))
+            }
+            segments(mut v, "row$row", (SIDE_W - 10.0) / 4.0, items)
+        }
+        if f.aspect == .Custom {
+            v.row("size", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                type_box(s, mut v, "w", .Width, "${f.custom_w}", 84.0)
+                write(mut v, "x", "x", words(FAINT, 13.0, ui.FACE_REGULAR))
+                type_box(s, mut v, "h", .Height, "${f.custom_h}", 84.0)
+            }
+        }
+        wide_button(mut v, "sizes", "Sizes for social media…", .None, true, CutMsg.Sizes { x: s.w - CUT_SIDE + 16.0, y: s.h })
+    }
+}

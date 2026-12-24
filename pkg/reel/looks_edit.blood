@@ -1,0 +1,170 @@
+/// The look of the video in the state: the colors, the gradient, the text fields and the saved looks.
+namespace reel
+
+/// A text that the user types. Only one is open.
+@derive(Copy, Eq) enum Field { Hex, Width, Height, LookName, Rename { i: u64 } }
+
+@derive(Copy, Eq) enum StopOp { Pick { i: u64 }, Place { at: f32 }, Add, Remove, Flip }
+
+/// A command for a saved look. Its number is the place in the list.
+@derive(Copy, Eq) enum LookOp { Plain, Apply { i: u64 }, Update { i: u64 }, Delete { i: u64 }, First { i: u64 }, FirstPlain, Save }
+
+/// Pointer data for this recording. `apart` is true if the picture has no pointer.
+fn CutterState.set_track(mut s: CutterState, track: film.PointerTrack, apart: bool) {
+    s.track = track.clone()
+    s.tiles.themes.clear()
+    s.apart = apart && !track.samples.is_empty()
+    s.project.has_pointer = s.apart
+    s.fresh.has_pointer = s.apart
+    s.revision += 1
+}
+
+/// A frame with one other value.
+fn CutterState.frame_with(s: CutterState, work: |mut film.Frame| -> ()) -> Change {
+    let f = s.project.frame.clone()
+    work(mut f)
+    .Frame { f }
+}
+
+fn CutterState.pointer_with(s: CutterState, work: |mut film.PointerStyle| -> ()) -> Change {
+    let p = s.project.pointer
+    work(mut p)
+    .Pointer { p }
+}
+
+// ---- Colors
+
+/// The color that the swatches and the field of the present page change.
+fn CutterState.color_now(s: CutterState) -> film.Color {
+    let f = s.project.frame
+    match s.tab {
+        .Hide => if s.picked_region() is .Some(r) { r.color } else { film.Color {} }
+        .Pointer => s.project.click.color
+        _ => if f.fill == .Gradient { f.gradient.stops[s.stop_now()].color } else { f.color }
+    }
+}
+
+fn CutterState.set_color(mut s: CutterState, c: film.Color) {
+    match s.tab {
+        .Hide => if s.picked_region() is .Some(r) { s.change(.Region { r: film.Region { color: c, ..r } }) }
+        .Pointer => s.change(.Click { c: film.ClickStyle { color: film.Color { a: s.project.click.color.a, ..c }, ..s.project.click } })
+        _ => {
+            let i = s.stop_now()
+            s.change(s.frame_with() { mut f => if f.fill == .Gradient { f.gradient.stops[i].color = c } else { f.color = c } })
+        }
+    }
+}
+
+/// The selected stop of the gradient.
+fn CutterState.stop_now(s: CutterState) -> u64 { std.num.min(s.stop, s.project.frame.gradient.stops.len() - 1) }
+
+fn CutterState.stop_update(mut s: CutterState, op: StopOp, first: bool) {
+    if first { s.tag += 1 }
+    let g = s.project.frame.gradient
+    let i = s.stop_now()
+    let next = match op {
+        .Pick { i: n } => (g.clone(), n)
+        .Place { at } => move_stop(g, i, at)
+        .Add => if g.stops.len() < film.MOST_STOPS { add_stop(g) } else { (g.clone(), i) }
+        .Remove => {
+            let new = g.clone()
+            if g.stops.len() > 2 { let _ = new.stops.try_remove(i) }
+            (new, i.saturating_sub(1))
+        }
+        .Flip => (flip_stops(g), g.stops.len() - 1 - i)
+    }
+    s.stop = next.1
+    let gradient = next.0.clone()
+    s.change(s.frame_with() { mut f => f.gradient = gradient.clone() })
+}
+
+// ---- Texts
+
+/// Opens a text field with its present value.
+fn CutterState.type_start(mut s: CutterState, field: Field) {
+    s.tag += 1
+    let f = s.project.frame
+    let text = match field {
+        .Hex => hex_text(s.color_now())
+        .Width => "${f.custom_w}"
+        .Height => "${f.custom_h}"
+        .LookName => ""
+        .Rename { i } => if i < s.book.looks.len() { s.book.looks[i].name.clone() } else { "" }
+    }
+    s.typed = .Some((field, text))
+}
+
+/// Takes a new text. A good value shows at once.
+fn CutterState.type_text(mut s: CutterState, text: str) {
+    let .Some((field, _)) = s.typed else { return }
+    if text.len() > MOST_NAME { return }
+    s.typed = .Some((field, text.clone()))
+    let n = (std.num.parse_u64(text.trim()) ?? 0).to_u32()
+    match field {
+        .Hex => if parse_hex(text) is .Some(c) { s.set_color(c) }
+        .Width => if n >= 16 { s.change(s.frame_with() { mut f => f.custom_w = n }) }
+        .Height => if n >= 16 { s.change(s.frame_with() { mut f => f.custom_h = n }) }
+        .LookName | .Rename { .. } => {}
+    }
+}
+
+/// Closes the text field. `keep` uses a name that the user typed.
+fn CutterState.type_end(mut s: CutterState, keep: bool) {
+    let .Some((field, text)) = std.mem.replace(mut s.typed, .None) else { return }
+    if !keep { return }
+    if field == .LookName {
+        s.save_look(text)
+    } else if field is .Rename { i } && i < s.book.looks.len() {
+        let from = s.book.looks[i].name.clone()
+        let .Some(to) = clean_name(text) else { return }
+        if to == from { return }
+        if s.book.look(to).is_some() { s.say = "Another preset has this name." } else { s.book_work.push(.Rename { from, to }) }
+    }
+}
+
+// ---- Saved looks
+
+priv fn CutterState.save_look(mut s: CutterState, text: str) {
+    let .Some(name) = clean_name(text) else {
+        s.say = "Type a name of 1 to $MOST_NAME letters."
+        return
+    }
+    if s.book.look(name).is_some() {
+        s.say = "Another preset has this name."
+        return
+    }
+    s.book_work.push(.Save { look: s.project.preset(name) })
+}
+
+fn CutterState.look_update(mut s: CutterState, op: LookOp) {
+    match op {
+        .Plain => s.use_look(film.Preset {})
+        .Apply { i } => if i < s.book.looks.len() { s.use_look(s.book.looks[i].clone()) }
+        .Update { i } => if i < s.book.looks.len() {
+            let name = s.book.looks[i].name.clone()
+            s.say = "\"$name\" has the present look now"
+            s.book_work.push(.Save { look: s.project.preset(name) })
+        }
+        .Delete { i } => if i < s.book.looks.len() { s.book_work.push(.Delete { name: s.book.looks[i].name.clone() }) }
+        .First { i } => if i < s.book.looks.len() { s.book_work.push(.First { name: s.book.looks[i].name.clone() }) }
+        .FirstPlain => s.book_work.push(.First { name: "" })
+        .Save => s.type_end(true)
+    }
+}
+
+priv fn CutterState.use_look(mut s: CutterState, look: film.Preset) {
+    s.tag += 1
+    let _ = s.edit() { mut p =>
+        p.apply(look)
+        true
+    }
+}
+
+/// The look for new recordings is the start of a new project. It is no undo step.
+fn CutterState.use_first_look(mut s: CutterState) {
+    let .Some(look) = s.book.look(s.book.first) else { return }
+    s.project.apply(look)
+    s.fresh = s.project.clone()
+    s.count_rows()
+    s.revision += 1
+}

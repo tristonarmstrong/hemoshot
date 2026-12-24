@@ -1,0 +1,57 @@
+/// The project of the user together with its recording. The preview and the export both start from it.
+namespace reel
+
+/// The recording, the project and the data beside them: all that a picture or a sound of the output needs.
+struct Movie {
+    pub project: film.Project = film.Project {}
+    pub track: film.PointerTrack = film.PointerTrack {}
+    pub clip: Clip = Clip {}
+    /// The length of the music file.
+    pub music_ms: u64 = 0
+}
+
+/// The changes that the direct `ffmpeg` command can make.
+fn Movie.direct_edit(m: Movie) -> desk.Edit {
+    let a = m.project.pieces[0]
+    let start = film.frame_at(a.start * 1000, m.clip.fps)
+    let end = film.frame_at(a.end * 1000, m.clip.fps)
+    let crop: Option<desk.CropBox> = if m.project.crop is .Some(c) { .Some(desk.CropBox { x: c.x, y: c.y, w: c.w, h: c.h }) } else { .None }
+    desk.Edit {
+        start_ms: m.clip.ms_of(start)
+        end_ms: if a.end >= m.project.source.length_ms { 0 } else { m.clip.ms_of(end) }
+        speed: a.speed
+        crop
+        mute: a.mute
+    }
+}
+
+/// The values for an export of this project. The caller adds the choices and the names.
+fn Movie.spec(m: Movie) -> desk.ExportSpec {
+    let c = m.clip
+    let edit = if m.project.is_simple() { m.direct_edit() } else { desk.Edit {} }
+    desk.ExportSpec { input: c.path.clone(), edit, width: c.w, height: c.h, fps: c.fps, duration_ms: c.duration_ms, has_audio: c.sound }
+}
+
+/// What the result has without the choices.
+fn Movie.source(m: Movie, c: desk.ExportChoices) -> desk.Source {
+    let (w, h) = m.project.output_size()
+    let seconds = m.project.timeline().length_us.to_f64() / 1_000_000.0
+    desk.Source { w, h, fps: m.clip.fps, seconds, sound: c.format != .Gif && m.has_sound() }
+}
+
+/// True if the output has something to hear.
+fn Movie.has_sound(m: Movie) -> bool {
+    let s = m.project.sound
+    if s.volume == 0.0 { return false }
+    if m.has_music() { return true }
+    if !m.project.click_sounds(m.track).is_empty() && s.click_volume > 0.0 { return true }
+    if !m.clip.sound { return false }
+    for a in m.project.pieces { if !a.mute && !a.hidden { return true } }
+    false
+}
+
+/// A file that is gone or has no sound has the length 0.
+fn Movie.has_music(m: Movie) -> bool {
+    let s = m.project.sound
+    s.music != "" && m.music_ms > 0 && !s.music_mute && s.music_volume > 0.0
+}

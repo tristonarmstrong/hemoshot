@@ -22,11 +22,17 @@ priv fn settings() needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Gly
     let me = program()
     let options = shelf.settings_options()
     options.recorder = part.Recorder.ready()
+    if options.recorder { options.extension = extension_state() }
     shelf.settings(options) { c =>
         if c is .InstallShortcuts { settings: s } { shelf.apply(.InstallShortcuts { settings: usable(s.clone()) }, path, me) } else { shelf.apply(c, path, me) }
     } catch {
         shelf.NoWindow {} => fail base.Stop.Why("cannot open a window")
     }
+}
+
+/// What GNOME does with our extension. The window asks only once, when it opens.
+priv fn extension_state() -> shelf.Extension needs { std.sys.Host } {
+    if bus.shell_extension().is_some() { .Runs } else if desk.extension_installed() { .Stopped } else { .Missing }
 }
 
 /// Opens an image, a project or a video in its editor.

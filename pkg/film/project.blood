@@ -1,0 +1,230 @@
+/// The video project: what the user did to a recording. The recording itself never changes.
+///
+/// Stored times are milliseconds of the source video. Moving times are microseconds, and their names end in `_us`.
+/// So the start of a frame is exact at each frame rate.
+namespace film
+
+/// Change it when an old program cannot read the new files.
+pub const VERSION: u32 = 1
+
+/// The shortest part of the source that a piece can hold.
+pub const LEAST_PIECE_MS: u64 = 100
+/// The shortest zoom.
+pub const LEAST_ZOOM_MS: u64 = 200
+/// The longest freeze and the longest gap.
+pub const MOST_STILL_MS: u64 = 600_000
+
+@derive(Copy, Eq, Show, std.Json) pub struct Color { pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub a: u8 = 255 }
+
+/// The recording.
+@derive(Copy, Eq, Show, std.Json) pub struct Source {
+    pub w: u32 = 1920
+    pub h: u32 = 1080
+    pub length_ms: u64 = 0
+    pub fps: f64 = 30.0
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Gap { Black, Background }
+
+/// One part of the source in the output. The order of the pieces is the order of the output.
+@derive(Copy, Eq, Show, std.Json) pub struct Piece {
+    pub id: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub speed: f64 = 1.0
+    pub mute: bool = false
+    pub hide_pointer: bool = false
+    /// A hidden piece stays in the project, but the output does not have it.
+    pub hidden: bool = false
+    /// How long the last frame stays, in output time.
+    pub hold_ms: u64 = 0
+    /// The empty time before the piece, in output time.
+    pub gap_before_ms: u64 = 0
+    pub gap: Gap = .Black
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Aim { Follow, Fixed }
+
+/// How a zoom moves. A new zoom gets the values of the project.
+@derive(Copy, Eq, Show, std.Json) pub struct ZoomStyle {
+    pub level: f32 = 2.0
+    pub smooth: bool = true
+    pub speed: f32 = 1.0
+    /// 0 to 1. More gives a softer start and a slower follow.
+    pub smoothness: f32 = 0.5
+    pub motion_blur: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json) pub struct Zoom {
+    pub id: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub aim: Aim = .Follow
+    /// The middle of the view for `Fixed`, from 0 to 1 of the source. `Follow` uses it if there is no pointer.
+    pub x: f32 = 0.5
+    pub y: f32 = 0.5
+    pub style: ZoomStyle = ZoomStyle {}
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Cover { Blur, Pixelate, Solid }
+@derive(Copy, Eq, Show, std.Json) pub enum Origin { Drawn, Text, Face }
+
+/// A private area. Position and size are from 0 to 1 of the source.
+@derive(Copy, Eq, Show, std.Json) pub struct Region {
+    pub id: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub cover: Cover = .Pixelate
+    /// 0 to 1. Text is not readable at 0.
+    pub strength: f32 = 0.5
+    pub color: Color = Color {}
+    /// Regions with the same number belong together. 0 is no group. Saved projects have this field.
+    pub group: u64 = 0
+    pub origin: Origin = .Drawn
+}
+
+/// A part of the source in pixels.
+@derive(Copy, Eq, Show, std.Json) pub struct Crop { pub x: u32 = 0, pub y: u32 = 0, pub w: u32 = 0, pub h: u32 = 0 }
+
+@derive(Copy, Eq, Show, std.Json) pub enum Fill { None, Color, Gradient, Image }
+@derive(Copy, Eq, Show, std.Json) pub enum Shape { Linear, Radial, Angular }
+
+/// `at` is from 0 to 1.
+@derive(Copy, Eq, Show, std.Json) pub struct Stop { pub at: f32 = 0.0, pub color: Color = Color {} }
+
+@derive(Eq, Show, std.Json) pub struct Gradient {
+    pub shape: Shape = .Linear
+    /// Degrees. For `Linear`, 0 goes to the right and 90 goes down.
+    pub angle: f32 = 45.0
+    pub stops: Vec<Stop> = [
+        Stop { at: 0.0, color: Color { r: 94, g: 92, b: 230 } },
+        Stop { at: 1.0, color: Color { r: 255, g: 100, b: 130 } },
+    ]
+}
+
+/// The space around the picture. All lengths are parts of an output side, so each output size looks the same.
+@derive(Eq, Show, std.Json) pub struct Frame {
+    /// `None` is black.
+    pub fill: Fill = .None
+    pub color: Color = Color { r: 40, g: 44, b: 60 }
+    pub gradient: Gradient = Gradient {}
+    /// The path of the image. The caller reads it and gives the pixels to the renderer.
+    pub image: str = ""
+    /// 0 to 0.4 of the shorter output side.
+    pub padding: f32 = 0.0
+    /// 0 to 0.5 of the shorter picture side.
+    pub radius: f32 = 0.0
+    /// 0 to 1.
+    pub shadow: f32 = 0.0
+    pub aspect: Aspect = .Original
+    /// The output size for `Custom`.
+    pub custom_w: u32 = 1920
+    pub custom_h: u32 = 1080
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Theme { Recorded, Adwaita, White, Black, Dot, Minimal }
+@derive(Copy, Eq, Show, std.Json) pub enum ClickEffect { Off, Ripple, Circle }
+
+@derive(Copy, Eq, Show, std.Json) pub struct ClickStyle {
+    pub effect: ClickEffect = .Off
+    pub color: Color = Color { r: 53, g: 132, b: 228, a: 200 }
+}
+
+@derive(Copy, Eq, Show, std.Json) pub struct PointerStyle {
+    pub visible: bool = true
+    pub theme: Theme = .Adwaita
+    pub size: f32 = 1.0
+    pub shadow: f32 = 0.3
+    /// 0 to 1.
+    pub smoothing: f32 = 0.4
+    /// 0.25 to 3. A faster pointer has less smoothing.
+    pub speed: f32 = 1.0
+    pub remove_shake: bool = false
+    /// 0 to 1. The pointer leans in the direction of its motion.
+    pub tilt: f32 = 0.0
+    pub hide_idle: bool = false
+    pub idle_ms: u64 = 2000
+    /// The pointer does not move in the last second of the output.
+    pub stop_at_end: bool = false
+    /// The pointer goes back to its first position at the end of the output.
+    pub loop_back: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum Voice { Off, Standard, Loud, NoiseReduction, Podcast, Warm }
+@derive(Copy, Eq, Show, std.Json) pub enum ClickSound { Off, Soft }
+
+@derive(Eq, Show, std.Json) pub struct Sound {
+    pub volume: f32 = 1.0
+    pub voice: Voice = .Off
+    /// The path of the music file. Empty means no music.
+    pub music: str = ""
+    pub music_volume: f32 = 0.05
+    pub music_mute: bool = false
+    pub music_loop: bool = true
+    pub click: ClickSound = .Off
+    pub click_volume: f32 = 0.5
+}
+
+@derive(Eq, Show, std.Json) pub struct Project {
+    pub version: u32 = VERSION
+    pub source: Source = Source {}
+    pub pieces: Vec<Piece> = []
+    pub zooms: Vec<Zoom> = []
+    pub regions: Vec<Region> = []
+    pub crop: Option<Crop> = .None
+    pub frame: Frame = Frame {}
+    /// The caller sets this if the pointer is only in the track. Without it, the pointer is already in the picture, and
+    /// a track gives only the click effects, the click sounds and the zooms that follow.
+    pub has_pointer: bool = false
+    pub pointer: PointerStyle = PointerStyle {}
+    pub click: ClickStyle = ClickStyle {}
+    pub zoom_style: ZoomStyle = ZoomStyle {}
+    pub sound: Sound = Sound {}
+}
+
+/// A new project: the full recording as one piece.
+pub fn Project.new(source: Source) -> Project {
+    let p = Project { source }
+    p.clean()
+    p
+}
+
+/// The visible part of the source.
+pub fn Project.shown(p: Project) -> Crop {
+    if p.crop is .Some(c) { return c }
+    Crop { x: 0, y: 0, w: p.source.w, h: p.source.h }
+}
+
+/// The fastest speed of the direct `ffmpeg` command.
+priv const DIRECT_SPEED: f64 = 16.0
+
+/// True if the direct `ffmpeg` command can make the output: one piece, with a crop, a speed and a mute at most.
+/// Without a track, the caller must set the click effect and the click sound to `Off` first.
+pub fn Project.is_simple(p: Project) -> bool {
+    if p.pieces.len() != 1 || !p.zooms.is_empty() || !p.regions.is_empty() { return false }
+    let a = p.pieces[0]
+    if a.hidden || a.hold_ms != 0 || a.gap_before_ms != 0 || a.speed > DIRECT_SPEED { return false }
+    if (p.has_pointer && p.pointer.visible) || p.click.effect != .Off || p.sound.click != .Off { return false }
+    p.frame.is_plain() && p.sound.is_plain()
+}
+
+/// True if the frame adds nothing to the picture.
+priv fn Frame.is_plain(f: Frame) -> bool { f.aspect == .Original && f.padding == 0.0 && f.radius == 0.0 }
+
+/// True if the sound of the recording stays the same.
+priv fn Sound.is_plain(s: Sound) -> bool {
+    s.volume == 1.0 && s.voice == .Off && (s.music == "" || s.music_mute || s.music_volume == 0.0)
+}
+
+/// An id that no piece, zoom or region has.
+priv fn new_id(p: Project) -> u64 {
+    let most: u64 = 0
+    for a in p.pieces { most = std.num.max(most, a.id) }
+    for z in p.zooms { most = std.num.max(most, z.id) }
+    for r in p.regions { most = std.num.max(most, std.num.max(r.id, r.group)) }
+    most + 1
+}

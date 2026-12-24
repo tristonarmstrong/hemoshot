@@ -1,0 +1,111 @@
+/// The output size, and the place of the picture in it.
+namespace film
+
+/// The shape of the output. `Original` is the shape of the visible picture.
+@derive(Copy, Eq, Show, std.Json) pub enum Aspect { Original, R21x9, R16x9, R3x2, R4x3, R5x4, R1x1, R4x5, R3x4, R2x3, R9x16, Custom }
+
+pub const ASPECTS: [Aspect; 12] = [.Original, .R21x9, .R16x9, .R3x2, .R4x3, .R5x4, .R1x1, .R4x5, .R3x4, .R2x3, .R9x16, .Custom]
+
+/// Width and height. `Original` and `Custom` have no fixed shape.
+pub fn Aspect.ratio(a: Aspect) -> Option<(u32, u32)> {
+    match a {
+        .Original | .Custom => .None
+        .R21x9 => .Some((21, 9))
+        .R16x9 => .Some((16, 9))
+        .R3x2 => .Some((3, 2))
+        .R4x3 => .Some((4, 3))
+        .R5x4 => .Some((5, 4))
+        .R1x1 => .Some((1, 1))
+        .R4x5 => .Some((4, 5))
+        .R3x4 => .Some((3, 4))
+        .R2x3 => .Some((2, 3))
+        .R9x16 => .Some((9, 16))
+    }
+}
+
+pub fn Aspect.label(a: Aspect) -> str {
+    match a {
+        .Original => "Original"
+        .Custom => "Custom"
+        _ => if a.ratio() is .Some(r) { "${r.0}:${r.1}" } else { "" }
+    }
+}
+
+/// An output size for a service.
+@derive(Eq, Show) pub struct SizeChoice { pub name: str, pub w: u32, pub h: u32 }
+
+pub fn social_sizes() -> Vec<SizeChoice> {
+    [
+        SizeChoice { name: "X / Twitter", w: 1280, h: 720 },
+        SizeChoice { name: "X / Twitter square", w: 1080, h: 1080 },
+        SizeChoice { name: "Instagram post", w: 1080, h: 1350 },
+        SizeChoice { name: "Instagram story", w: 1080, h: 1920 },
+        SizeChoice { name: "Instagram reel", w: 1080, h: 1920 },
+        SizeChoice { name: "YouTube", w: 1920, h: 1080 },
+        SizeChoice { name: "YouTube Shorts", w: 1080, h: 1920 },
+        SizeChoice { name: "TikTok", w: 1080, h: 1920 },
+        SizeChoice { name: "Facebook", w: 1080, h: 1080 },
+        SizeChoice { name: "LinkedIn", w: 1920, h: 1080 },
+        SizeChoice { name: "Pinterest", w: 1000, h: 1500 },
+        SizeChoice { name: "Dribbble", w: 1600, h: 1200 },
+    ]
+}
+
+/// An even number, because most video formats need it.
+priv fn even(x: f64) -> u32 { std.num.max((x / 2.0 + 0.5).to_u32() * 2, 2) }
+
+/// The full output size. A new shape keeps the shorter side of the picture.
+pub fn Project.output_size(p: Project) -> (u32, u32) {
+    let c = p.shown()
+    if p.frame.aspect == .Custom { return (even(p.frame.custom_w.to_f64()), even(p.frame.custom_h.to_f64())) }
+    // For the original shape, one pixel goes away at an odd side. A new scale makes text less sharp.
+    let .Some(r) = p.frame.aspect.ratio() else { return (std.num.max(c.w / 2 * 2, 2), std.num.max(c.h / 2 * 2, 2)) }
+    let side = std.num.min(c.w, c.h).to_f64()
+    let (rw, rh) = (r.0.to_f64(), r.1.to_f64())
+    if rw >= rh { (even(side * rw / rh), even(side)) } else { (even(side), even(side * rh / rw)) }
+}
+
+/// The largest size of the output shape in a box, for the preview. It is never larger than the full size.
+pub fn Project.preview_size(p: Project, box_w: u32, box_h: u32) -> (u32, u32) {
+    let (w, h) = p.output_size()
+    let k = std.f64.min(std.f64.min(box_w.to_f64() / w.to_f64(), box_h.to_f64() / h.to_f64()), 1.0)
+    (even(w.to_f64() * k), even(h.to_f64() * k))
+}
+
+/// The place of the picture in an output of `w` by `h`.
+@derive(Copy, Eq, Show) pub struct Layout {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub pic_w: u32 = 0
+    pub pic_h: u32 = 0
+    /// The radius of the round corners, in output pixels.
+    pub radius: f64 = 0.0
+}
+
+/// The preview uses the same function with a smaller size.
+pub fn Project.layout(p: Project, w: u32, h: u32) -> Layout {
+    let c = p.shown()
+    let pad = p.frame.padding.to_f64() * std.num.min(w, h).to_f64()
+    let room_w = std.f64.max(w.to_f64() - pad * 2.0, 1.0)
+    let room_h = std.f64.max(h.to_f64() - pad * 2.0, 1.0)
+    let k = std.f64.min(room_w / c.w.to_f64(), room_h / c.h.to_f64())
+    let pic_w = fill_side(c.w.to_f64() * k, room_w, w)
+    let pic_h = fill_side(c.h.to_f64() * k, room_h, h)
+    let radius = p.frame.radius.to_f64() * std.num.min(pic_w, pic_h).to_f64()
+    Layout { w, h, x: (w - pic_w) / 2, y: (h - pic_h) / 2, pic_w, pic_h, radius }
+}
+
+/// The picture side in full pixels. It fills the room if less than 2 pixels stay free, so no thin line shows.
+priv fn fill_side(side: f64, room: f64, most: u32) -> u32 {
+    let n = if room - side < 2.0 { room.round() } else { side.round() }
+    std.num.clamp(n.to_u32(), 1, most)
+}
+
+/// The part of the crop that shows at level 1. If the picture is one pixel smaller than the crop, because the
+/// output sides are even, one line goes away. So the pixels stay the same.
+fn Layout.trim(l: Layout, c: Crop) -> Crop {
+    let near = c.w >= l.pic_w && c.w - l.pic_w <= 1 && c.h >= l.pic_h && c.h - l.pic_h <= 1
+    if near { Crop { w: l.pic_w, h: l.pic_h, ..c } } else { c }
+}

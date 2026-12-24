@@ -10,14 +10,28 @@ priv const KEY_ROOT: str = "/org/gnome/settings-daemon/plugins/media-keys/custom
     pub area: str = "<Control><Shift>4"
     pub screen: str = "<Control><Shift>3"
     pub record: str = "<Control><Shift>5"
+    pub pause: str = "<Control><Shift><Alt>p"
+    pub restart: str = "<Control><Shift><Alt>r"
 }
+
+/// The name of each binding in the desktop settings, the words of its command, and its title.
+priv const ACTIONS: [(str, str, str); 5] = [
+    ("area", "area", "Bloodshot area")
+    ("screen", "screen", "Bloodshot screen")
+    ("record", "record", "Bloodshot record")
+    ("pause", "record pause", "Bloodshot pause recording")
+    ("restart", "record restart", "Bloodshot restart recording")
+]
 
 priv fn our_path(action: str) -> str {
     "${KEY_ROOT}bloodshot-$action/"
 }
 
 priv fn is_ours(path: str) -> bool {
-    path == our_path("area") || path == our_path("screen") || path == our_path("record")
+    for (action, _, _) in ACTIONS {
+        if path == our_path(action) { return true }
+    }
+    false
 }
 
 priv fn bad_list(text: str) -> Error {
@@ -121,17 +135,16 @@ pub fn hotkey_install_argvs(current: str, program: str, keys: Hotkeys) -> Vec<Ve
     }
     let out: Vec<Vec<str>> = []
     let gone: Vec<str> = []
-    let actions: Vec<str> = ["area", "screen", "record"]
-    let bindings: Vec<str> = [keys.area.clone(), keys.screen.clone(), keys.record.clone()]
-    let names: Vec<str> = ["Bloodshot area", "Bloodshot screen", "Bloodshot record"]
-    for i in 0..actions.len() {
-        let path = our_path(actions[i])
+    let bindings: Vec<str> = [keys.area.clone(), keys.screen.clone(), keys.record.clone(), keys.pause.clone(), keys.restart.clone()]
+    for i in 0..bindings.len() {
+        let (action, word, title) = ACTIONS[i]
+        let path = our_path(action)
         if bindings[i] == "" {
             if list.contains(path.clone()) { gone.push(path) }
             continue
         }
-        out.push(set_key_argv(path, "name", names[i]))
-        out.push(set_key_argv(path, "command", "${command_word(program)} ${actions[i]}"))
+        out.push(set_key_argv(path, "name", title))
+        out.push(set_key_argv(path, "command", "${command_word(program)} $word"))
         out.push(set_key_argv(path, "binding", bindings[i]))
         kept.push(path)
     }
@@ -148,8 +161,7 @@ pub fn hotkey_uninstall_argvs(current: str) -> Vec<Vec<str>> fails { Error } {
         if !is_ours(path) { kept.push(path.clone()) }
     }
     let out: Vec<Vec<str>> = [set_list_argv(kept)]
-    let actions: Vec<str> = ["area", "screen", "record"]
-    for action in actions { out.push(reset_argv(our_path(action))) }
+    for (action, _, _) in ACTIONS { out.push(reset_argv(our_path(action))) }
     out
 }
 

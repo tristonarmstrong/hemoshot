@@ -1,0 +1,80 @@
+/// The project as JSON text. The caller reads and writes the file.
+namespace film
+
+@derive(Copy, Eq, Show) pub enum Error {
+    /// The text is not a project.
+    Broken
+    /// A newer program wrote it.
+    Newer { version: u32 }
+    /// The output size is not possible.
+    Size
+    /// The frame has the wrong number of bytes.
+    Frame
+}
+
+/// A sentence for the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Broken => "the project file is damaged"
+        .Newer { version } => "a newer version of bloodshot wrote this project (format $version)"
+        .Size => "this output size is not possible"
+        .Frame => "the video frame has a wrong size"
+    }
+}
+
+pub fn Project.to_json(p: Project) -> str {
+    let c = p.clone()
+    c.clean()
+    std.json.encode(c)
+}
+
+/// Only the version, so that a newer file gives a clear message.
+@derive(Copy, std.Json) priv struct Stamp { version: u32 = VERSION }
+
+priv fn check_version(text: str) fails { Error } {
+    let s = std.json.decode<Stamp>(text) catch { std.json.Bad { .. } => fail .Broken }
+    if s.version > VERSION { fail .Newer { version: s.version } }
+}
+
+/// Unknown fields are ignored. Missing fields get their defaults, and values out of their limits are corrected.
+pub fn Project.from_json(text: str) -> Project fails { Error } {
+    check_version(text)?
+    let p = std.json.decode<Project>(text) catch { std.json.Bad { .. } => fail .Broken }
+    p.clean()
+    p
+}
+
+/// The look of a project, without its content.
+@derive(Eq, Show, std.Json) pub struct Preset {
+    pub version: u32 = VERSION
+    pub name: str = ""
+    pub frame: Frame = Frame {}
+    pub pointer: PointerStyle = PointerStyle {}
+    pub click: ClickStyle = ClickStyle {}
+    pub zoom: ZoomStyle = ZoomStyle {}
+}
+
+pub fn Project.preset(p: Project, name: str) -> Preset {
+    Preset { name: name.clone(), frame: p.frame.clone(), pointer: p.pointer, click: p.click, zoom: p.zoom_style }
+}
+
+/// Change the look. Zooms that exist keep their values, and new zooms get the values of the preset.
+pub fn Project.apply(mut p: Project, look: Preset) {
+    p.frame = look.frame.clone()
+    p.pointer = look.pointer
+    p.click = look.click
+    p.zoom_style = look.zoom
+    p.clean()
+}
+
+pub fn Preset.to_json(s: Preset) -> str { std.json.encode(s) }
+
+pub fn Preset.from_json(text: str) -> Preset fails { Error } {
+    check_version(text)?
+    let s = std.json.decode<Preset>(text) catch { std.json.Bad { .. } => fail .Broken }
+    s.version = VERSION
+    s.frame.clean()
+    s.pointer.clean()
+    s.zoom.clean()
+    s
+}

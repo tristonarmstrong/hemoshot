@@ -3,7 +3,7 @@
 
 The core alone must work. With a fake recorder, the checks read the request that the core sends.
 """
-import os, shutil, subprocess, sys
+import os, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loss_check as base
 
@@ -52,13 +52,13 @@ def core_alone_captures():
 @check
 def core_sends_each_request():
     h = core("ask", "")
-    for args, want in ((["record"], "1|record|"), (["record", "pause"], "1|control|pause|"), (["video"], "1|video||"), (["video", "/a b.mp4"], "1|video|/a b.mp4|")):
+    for args, want in ((["record"], "2|record|"), (["record", "pause"], "2|control|pause|"), (["video"], "2|video||"), (["video", "/a b.mp4"], "2|video|/a b.mp4|")):
         got = plain(h, *args)
         assert got.returncode == 0 and h.read("asked") == want, (h.read("asked"), got.stderr)
         os.remove(os.path.join(h.dir, "asked"))
     h.run("wait 2.5, move 200 100, down, move 600 400, up, wait 0.4, key r, wait 1", "area")
     words = (h.read("asked") or "").split("|")
-    assert words[:2] == ["1", "record"] and len(words) == 12, words
+    assert words[:2] == ["2", "record"] and len(words) == 12, words
 
 
 @check
@@ -67,6 +67,53 @@ def core_reports_each_failure_once():
     assert got.returncode == 1 and got.stderr.count("bloodshot:") == 1 and "my reason" in got.stderr, got.stderr
     got = plain(core("old", "exit 3"), "record")
     assert got.returncode == 1 and "another version" in got.stderr, got.stderr
+
+
+# The real gsettings, shell and bus must not see these checks.
+FAKES = {
+    "gsettings": 'f="$HOME/enabled"; [ -f "$f" ] || echo "@as []" > "$f"\n'
+                 'case "$1 $3" in\n"get enabled-extensions") cat "$f" ;;\n"set enabled-extensions") echo "$4" > "$f" ;;\n*) echo false ;;\nesac\n',
+    "gnome-shell": 'echo "GNOME Shell 51.0"\n',
+    "busctl": 'echo "b false"\n',
+}
+
+
+@check
+def install_copies_the_extension_and_the_cli_uses_it():
+    """A private PREFIX and HOME. The build in build/ must be current."""
+    uuid = "bloodshot@klectr.dev"
+    os.makedirs(os.path.join(BUILD, "part-check"), exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=os.path.join(BUILD, "part-check")) as top:
+        home, prefix, bin = os.path.join(top, "home"), os.path.join(top, "prefix"), os.path.join(top, "bin")
+        os.makedirs(home); os.makedirs(bin)
+        for name, script in FAKES.items():
+            with open(os.path.join(bin, name), "w") as f: f.write("#!/bin/sh\n" + script)
+            os.chmod(os.path.join(bin, name), 0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "DBUS_SESSION_BUS_ADDRESS")}
+        env.update(HOME=home, PREFIX=prefix, PATH=bin + ":" + env["PATH"])
+        def run(*command): return subprocess.run(command, cwd=base.ROOT, env=env, capture_output=True, text=True, timeout=600)
+        got = run("./install.sh")
+        assert got.returncode == 0 and "bloodshot extension install" in got.stdout, got.stderr[-400:]
+        installed = os.path.join(home, ".local/share/gnome-shell/extensions", uuid)
+        assert not os.path.exists(installed) and not os.path.exists(home + "/enabled"), "install.sh installed the extension"
+        app, program = os.path.join(prefix, "lib/bloodshot"), os.path.join(prefix, "bin/bloodshot")
+        assert os.access(app + "/tools/extension.sh", os.X_OK) and os.path.isfile(app + f"/extension/{uuid}/metadata.json")
+        def ask(word):
+            got = run(program, "extension", word)
+            assert got.returncode == 0, (word, got.stderr)
+            return got.stdout
+        assert "not installed" in ask("status")
+        assert "Log out" in ask("install") and os.path.isfile(installed + "/metadata.json")
+        assert uuid in open(home + "/enabled").read()
+        assert "not running" in ask("status")
+        ask("remove")
+        assert not os.path.exists(installed) and uuid not in open(home + "/enabled").read()
+        # The program in build/ uses the repository.
+        program = os.path.join(BUILD, "bloodshot")
+        assert "not installed" in ask("status")
+        got = run("./install.sh", "--remove")
+        assert got.returncode == 0 and "extension.sh remove" in got.stdout
+        assert not os.path.exists(app), os.listdir(app)
 
 
 if __name__ == "__main__":

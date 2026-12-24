@@ -1,0 +1,104 @@
+/// The files with the pointer data of the recordings: one file for each video, in the data folder.
+///
+/// The name of a file comes from the content of its video. So a video keeps its data after a new name or a move,
+/// and another video at the same path never gets it.
+namespace desk
+
+/// How much of the start and of the end of a video goes in its name. The end of a video has its index or its last frames.
+priv const MARK_BYTES: u64 = 65536
+
+/// `$XDG_DATA_HOME/bloodshot/pointer`. A relative value of XDG_DATA_HOME does not count.
+pub fn pointer_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let root = if xdg.starts_with("/") { xdg } else { std.path.join(home_dir(), ".local/share") }
+    std.path.join(root, "bloodshot/pointer")
+}
+
+/// The path of the data for a video. The video must exist.
+pub fn pointer_path(folder: str, video: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(video, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let len = std.sys.Fs.size(fd)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(len)
+        let _ = std.sys.Fs.read_at(fd, 0, MARK_BYTES, mut bytes)?
+        if len > MARK_BYTES { let _ = std.sys.Fs.read_at(fd, std.num.max(len - MARK_BYTES, MARK_BYTES), MARK_BYTES, mut bytes)? }
+        std.path.join(folder, "${std.enc.hex_32(std.hash.blake3(bytes))[0..32]}.json")
+    } catch { std.sys.IoError { kind, .. } => fail .File { path: video.clone(), message: kind.message() } }
+}
+
+/// Writes the data for a video in one step. Only the user can read the file.
+pub fn save_pointer(folder: str, video: str, text: str) needs { std.sys.Fs } fails { Error } {
+    save_private(pointer_path(folder, video)?, text)?
+}
+
+/// The data for a video. `.None` when the video has none.
+pub fn load_pointer(folder: str, video: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    optional_text(pointer_path(folder, video)?)
+}
+
+/// Removes the data of a video. Call it before you delete the video.
+pub fn forget_pointer(folder: str, video: str) needs { std.sys.Fs } fails { Error } {
+    let _ = remove_quiet(pointer_path(folder, video)?)
+}
+
+/// Old data of a video that is gone is of no use.
+priv const KEEP_NS: i64 = 90 * 24 * 3600 * 1_000_000_000
+/// The data file starts with the path of its video.
+priv const HEAD_BYTES: u64 = 8192
+
+/// The start of a data file, without the samples.
+@derive(std.Json) priv struct Head { version: u32 = 0, mode: str = "", video: str = "" }
+
+/// Where the trash of the home folder keeps its files. A video in it can come back.
+pub fn trash_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let root = if xdg.starts_with("/") { xdg } else { std.path.join(home_dir(), ".local/share") }
+    std.path.join(root, "Trash/files")
+}
+
+/// Removes the data that is more than 90 days old, when its video does not exist any more.
+/// A video that has a new name stays known if it is in one of the `places`.
+/// It reads the videos there only when some data has no video at its path. A problem keeps the data.
+pub fn prune_pointers(folder: str, places: [str], now_ns: i64) needs { std.sys.Fs } {
+    let lost: Vec<str> = []
+    for name in names_in(folder) {
+        if !name.ends_with(".json") { continue }
+        let path = std.path.join(folder, name)
+        if is_old(path, now_ns) && video_is_gone(path) { lost.push(path) }
+    }
+    if lost.len() == 0 { return }
+    for place in places {
+        for name in names_in(place) {
+            if !(name.ends_with(".mp4") || name.ends_with(".webm")) { continue }
+            let found = pointer_path(folder, std.path.join(place, name)) catch { Error.Missing { .. } | Error.Failed { .. } | Error.File { .. } | Error.Invalid { .. } => continue }
+            lost.retain() { p => p != found }
+        }
+    }
+    for path in lost { let _ = remove_quiet(path) }
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn is_old(path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    try { now_ns - std.sys.Fs.stat(path)?.modified.ns > KEEP_NS } catch { std.sys.IoError { .. } => false }
+}
+
+/// False when the file does not tell its video.
+priv fn video_is_gone(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, HEAD_BYTES, mut bytes)?
+        let text = std.bytes.to_str(bytes.view_of()) ?? return false
+        let end = text.find(",\"samples\"") catch { std.NotFound { .. } => return false }
+        let head = std.json.decode<Head>("${text[0..end]}}") catch { std.json.Bad { .. } => return false }
+        head.video != "" && !std.sys.Fs.exists(head.video)?
+    } catch { std.sys.IoError { .. } => false }
+}

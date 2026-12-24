@@ -1,0 +1,178 @@
+/// The worker that plays the output: the pictures in this program, and the sound with `ffplay`. The sound is the clock.
+namespace reel
+
+/// The most pictures in one second. More than this only makes the computer warm.
+priv const MOST_FPS: f64 = 30.0
+priv const NS: f64 = 1_000_000_000.0
+/// The longest wait for the first sound.
+priv const SOUND_WAIT_NS: u64 = 900_000_000
+/// The sound starts about this time after its program, if the program does not tell it.
+priv const SOUND_GUESS_NS: u64 = 180_000_000
+
+/// Playback shows one frame of so many.
+fn play_step(fps: f64) -> u64 { std.num.max((fps / MOST_FPS - 0.05).ceil().to_u64(), 1) }
+
+fn serve_player(orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let next: Option<Reel> = .None
+    let painter = Painter.new()
+    loop {
+        if next is .None {
+            let got = try orders.recv()
+            match move got {
+                .Ok(o) => next = .Some(move o)
+                .Err(_) => return
+            }
+        }
+        let now = std.mem.take(mut next)
+        if now is .Some(.Play(p)) { next = play(p, mut painter, orders, news) }
+    }
+}
+
+/// Plays until the end or the next order. It gives the order that ended it.
+priv fn play(p: Play, mut painter: Painter, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    // The time at which output time `from` sounds. 0 means not known, and 1 means that there is no sound.
+    let zero = std.sync.Atomic.new(0u64)
+    let end: Option<Reel> = .None
+    let why = ""
+    scope {
+        let token = std.tasks.scope_token()
+        let sound = fork { play_sound(p, zero) }
+        let got = try show_frames(p, mut painter, zero, orders, news)
+        token.cancel()
+        std.tasks.Task.join_ok(move sound)
+        match move got {
+            .Ok(o) => end = move o
+            .Err(e) => why = first_line(e)
+        }
+    }
+    if end is .None { report(news, .PlayEnd { turn: p.turn, why }) }
+    end
+}
+
+/// Waits for a time or for the next order.
+priv fn wait_until(due: u64, orders: std.sync.Channel<Reel>) -> Option<Reel> needs { std.sys.Clock } {
+    let got = orders.recv_timeout(due.saturating_sub(std.sys.Clock.now()))
+    match move got {
+        .Ok(o) => .Some(o.clone())
+        .Err(.Closed) => .Some(.Stop)
+        .Err(.Timeout) => .None
+    }
+}
+
+priv fn show_frames(p: Play, mut painter: Painter, zero: std.sync.Atomic<u64>, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    let (w, h) = reading_size(p.movie.project, p.w, p.h)
+    let source = open_projector(p.movie.clip.reading(w, h), p.movie.project.timeline(), p.from, p.movie.clip.fps)
+    let got = try show_all(p, mut painter, mut source, zero, orders, news)
+    source.close()
+    got?
+}
+
+priv fn show_all(p: Play, mut painter: Painter, mut source: Projector, zero: std.sync.Atomic<u64>, orders: std.sync.Channel<Reel>, news: std.sync.Channel<Media>) -> Option<Reel> needs { film.Loops, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { desk.Error } {
+    let begin = std.sys.Clock.now()
+    let m = p.movie
+    let t = m.project.timeline()
+    let fps = m.clip.fps
+    let all = t.frames(fps)
+    let step = play_step(fps)
+    let start: u64 = 0
+    let n = p.from
+    let shown: u64 = 0
+    while n < all {
+        source.show(n, wanted_frame(t, n, fps) ?? 0)?
+        if start == 0 {
+            // Both parts start together: the first picture is ready, and now the sound must be ready too.
+            while zero.load(.Relaxed) == 0 && std.sys.Clock.now() < begin + SOUND_WAIT_NS {
+                if wait_until(std.sys.Clock.now() + 4_000_000, orders) is .Some(o) { return .Some(o.clone()) }
+            }
+            let told = zero.load(.Relaxed)
+            start = if told > 1 { told } else if told == 1 { std.sys.Clock.now() } else { std.num.max(std.sys.Clock.now(), begin + SOUND_GUESS_NS) }
+        } else if zero.load(.Relaxed) > 1 {
+            start = zero.load(.Relaxed)
+        }
+        let due = start + ((n - p.from).to_f64() / fps * NS).to_u64()
+        // A late picture goes away, but some of them must show on a slow computer.
+        let late = std.sys.Clock.now() > due + (step.to_f64() / fps * NS).to_u64()
+        if news.len() < 4 && (!late || shown % 8 == 0) {
+            let out = image.Image { w: 0, h: 0, pixels: [] }
+            painter.draw(source.frame.view_of(), source.reading, m.project, m.track, film.sample_us(n, fps), p.w, p.h, mut out)?
+            if wait_until(due, orders) is .Some(o) { return .Some(o.clone()) }
+            report(news, .Played { turn: p.turn, at: n, picture: move out })
+        } else if wait_until(0, orders) is .Some(o) {
+            return .Some(o.clone())
+        }
+        shown += 1
+        n += step
+    }
+    // The last picture stays for its time.
+    wait_until(start + ((all - p.from).to_f64() / fps * NS).to_u64(), orders)
+}
+
+// ---- The sound
+
+/// `ffplay` has no window here. It reads the samples from its input and tells its clock on its error output.
+fn ffplay_argv(plan: SoundPlan) -> Vec<str> {
+    let argv: Vec<str> = ["ffplay", "-hide_banner", "-v", "quiet", "-stats", "-nodisp", "-autoexit", "-probesize", "32", "-analyzeduration", "0"]
+    argv.append_move(raw_sound_argv(plan.channels()))
+    argv.append_move(["-i", "pipe:0", "-af", plan.graph.clone()])
+    argv
+}
+
+/// Without `ffplay`, the video plays without sound.
+priv fn play_sound(p: Play, zero: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Process } {
+    if !p.movie.has_sound() {
+        zero.store(1, .Relaxed)
+        return
+    }
+    let plan = plan_sound(p.movie, film.frame_us(p.from, p.movie.clip.fps))
+    let started = try start_child(ffplay_argv(plan), .Pipe, std.sys.Stream.Null, std.sys.Stream.Capture)
+    match move started {
+        .Ok(sink) => {
+            let words = std.bytes.Bytes.new()
+            let got = try pour_sound(plan, mut sink) { mut sink, _n =>
+                read_clock(mut sink, mut words, 0, zero)
+            }
+            if got is .Ok(true) {
+                sink.close_stdin()
+                while read_clock(mut sink, mut words, 40_000_000, zero) {}
+            }
+            sink.abort()
+        }
+        .Err(_) => zero.store(1, .Relaxed)
+    }
+}
+
+/// Reads the clock of `ffplay`. False means that it ended or that this task must stop.
+priv fn read_clock(mut sink: std.sys.IoChild, mut words: std.bytes.Bytes, wait_ns: u64, zero: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return false }
+    let got = try sink.read_stderr_within(mut words, wait_ns)
+    match got {
+        .Ok(0) => return false
+        .Ok(_) => {}
+        .Err(e) => return e.kind is .TimedOut
+    }
+    if clock_of(words.view_of()) is .Some(seconds) {
+        let now = std.sys.Clock.now().to_f64() - seconds * NS
+        if now > 1.0 { zero.store(now.to_u64(), .Relaxed) }
+    }
+    if words.len() > 4096 { words.clear() }
+    true
+}
+
+/// The last clock in the text of `ffplay -stats`, such as `   1.23 M-A: ...`. Each line starts with a carriage return.
+fn clock_of(text: [u8]) -> Option<f64> {
+    let found: Option<f64> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        // A line counts only with its label, so a cut line does not count.
+        while i < text.len() && (text[i] == 13 || text[i] == 32) { i += 1 }
+        let from = i
+        while i < text.len() && text[i] != 32 && text[i] != 13 { i += 1 }
+        let to = i
+        if i + 4 < text.len() && text[i] == 32 && text[i + 2] == 45 && text[i + 4] == 58 {
+            let x = std.num.parse_f64(std.text.from_utf8_lossy(text[from..to])) ?? std.f64.NAN
+            if x.is_finite() { found = .Some(x) }
+        }
+        while i < text.len() && text[i] != 13 { i += 1 }
+    }
+    found
+}

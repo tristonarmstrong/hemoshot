@@ -1,0 +1,93 @@
+/// The page for the pointer and its clicks. What works depends on the pointer data of the recording.
+namespace reel
+
+/// What the program knows about the pointer.
+@derive(Copy, Eq, Show) enum Known { Nothing, Clicks, All }
+
+fn CutterState.known(s: CutterState) -> Known {
+    if s.apart { return .All }
+    if s.track.samples.is_empty() && s.track.clicks.is_empty() { .Nothing } else { .Clicks }
+}
+
+fn pointer_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    let k = s.known()
+    match k {
+        .Nothing => lines(mut v, "why", "This recording has no pointer data, so these settings do not work here.", SOFT)
+        .Clicks => lines(mut v, "why", "The pointer is a part of this picture, so its look cannot change. Click effects and automatic zoom work.", SOFT)
+        .All => {}
+    }
+    click_part(s, k != .Nothing, mut v)
+    look_part(s, k == .All, mut v)
+}
+
+priv fn click_part(s: CutterState, on: bool, mut v: ui.View<CutMsg>) {
+    let c = s.project.click
+    group(mut v, "Click effect", "") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for (effect, name) in [(film.ClickEffect.Off, "Off"), (.Ripple, "Ripple"), (.Circle, "Circle")] {
+            items.push(Pick<CutMsg> { name: name.clone(), on: on && c.effect == effect, msg: set(.Click { c: film.ClickStyle { effect, ..c } }), off: !on })
+        }
+        segments(mut v, "effect", (SIDE_W - 8.0) / 3.0, items)
+        if on && c.effect != .Off { color_tiles(s, c.color, mut v) }
+    }
+    let k = s.project.sound
+    let sounds = on && !s.track.clicks.is_empty()
+    group(mut v, "Click sounds", if sounds && k.click != .Off { percent(k.click_volume) } else { "" }) { mut v =>
+        choice(mut v, "sounds", "On", "Off", if sounds { .Some(k.click != .Off) } else { .None }, .ClickSound { on: true }, .ClickSound { on: false })
+        if sounds && k.click != .Off { slider(mut v, "volume", "Volume of the clicks", k.click_volume, SIDE_W, true) { x, first => CutMsg.Edit { change: .ClickVolume { x: round_part(x) }, first } } }
+    }
+}
+
+priv fn look_part(s: CutterState, on: bool, mut v: ui.View<CutMsg>) {
+    let p = s.project.pointer
+    group(mut v, "Pointer", "") { mut v =>
+        toggle(mut v, "Show the pointer", if on { .Some(p.visible) } else { .None }, set(s.pointer_with() { mut p => p.visible = !p.visible }))
+        if on && p.visible { theme_tiles(s, p.theme, mut v) }
+    }
+    let shown = on && p.visible
+    // Without its own pointer, one group of dead controls says enough.
+    dial(mut v, "Size", speed_text(p.size.to_f64()), place_of(p.size, 0.5, 3.0), shown) { x, first => CutMsg.Edit { change: s.pointer_with() { mut p => p.size = value_at(x, 0.5, 3.0) }, first } }
+    dial(mut v, "Pointer shadow", percent(p.shadow), p.shadow, shown) { x, first => CutMsg.Edit { change: s.pointer_with() { mut p => p.shadow = round_part(x) }, first } }
+    group(mut v, "Path", "") { mut v =>
+        let items: Vec<Pick<CutMsg>> = []
+        for (name, x) in [("Exact", 0.0f32), ("Smooth", 0.4), ("Focused", 0.8)] {
+            items.push(Pick<CutMsg> { name: name.clone(), on: shown && p.smoothing == x, msg: set(s.pointer_with() { mut p => p.smoothing = x }), off: !shown })
+        }
+        segments(mut v, "smooth", (SIDE_W - 8.0) / 3.0, items)
+        dial(mut v, "Pointer speed", speed_text(p.speed.to_f64()), place_of(p.speed, 0.25, 3.0), shown && p.smoothing > 0.0) { x, first => CutMsg.Edit { change: s.pointer_with() { mut p => p.speed = value_at(x, 0.25, 3.0) }, first } }
+        dial(mut v, "Lean in the direction", percent(p.tilt), p.tilt, shown) { x, first => CutMsg.Edit { change: s.pointer_with() { mut p => p.tilt = round_part(x) }, first } }
+        toggle(mut v, "Remove small shakes", if shown { .Some(p.remove_shake) } else { .None }, set(s.pointer_with() { mut p => p.remove_shake = !p.remove_shake }))
+        toggle(mut v, "Stop at the end", if shown { .Some(p.stop_at_end) } else { .None }, set(s.pointer_with() { mut p => p.stop_at_end = !p.stop_at_end }))
+        toggle(mut v, "Go back to the first place", if shown { .Some(p.loop_back) } else { .None }, set(s.pointer_with() { mut p => p.loop_back = !p.loop_back }))
+        toggle(mut v, "Hide when it does not move", if shown { .Some(p.hide_idle) } else { .None }, set(s.pointer_with() { mut p => p.hide_idle = !p.hide_idle }))
+        if shown && p.hide_idle {
+            dial(mut v, "Hide after", "${decimals(p.idle_ms.to_f64() / 1000.0, 1)} s", (p.idle_ms.to_f32() - 500.0) / 9500.0, true) { x, first =>
+                CutMsg.Edit { change: s.pointer_with() { mut p => p.idle_ms = 500 + (x * 19.0 + 0.5).to_u64() * 500 }, first }
+            }
+        }
+    }
+}
+
+priv fn theme_name(t: film.Theme) -> str {
+    match t {
+        .Recorded => "As recorded"
+        .Adwaita => "Standard"
+        .White => "White"
+        .Black => "Black"
+        .Dot => "Dot"
+        .Minimal => "Ring"
+    }
+}
+
+priv fn theme_tiles(s: CutterState, now: film.Theme, mut v: ui.View<CutMsg>) {
+    let from: u64 = if s.track.shapes.is_empty() { 1 } else { 0 }
+    let n = THEMES.len() - from
+    v.row("themes", ui.Box { w: .Fill, h: .Hug, gap: TILE_GAP }) { mut v =>
+        for i in from..THEMES.len() {
+            let t = THEMES[i]
+            tile(mut v, "t$i", theme_name(t), tile_w(n), tile_w(n), now == t, set(s.pointer_with() { mut p => p.theme = t })) { mut v, w, h =>
+                if i < s.tiles.themes.len() { v.image("theme", ui.Size { w, h }, s.tiles.themes[i]) }
+            }
+        }
+    }
+}

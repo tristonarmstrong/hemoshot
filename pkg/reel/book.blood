@@ -1,0 +1,84 @@
+/// The saved looks of the user, and the last background pictures. One private file holds all of them.
+namespace reel
+
+/// The most pictures that the window offers again.
+const MOST_PICTURES: u64 = 8
+const MOST_NAME: u64 = 40
+
+@derive(Eq, std.Json) struct Book {
+    pub version: u32 = 1
+    pub looks: Vec<film.Preset> = []
+    /// The name of the look for new recordings. Empty is the plain look.
+    pub first: str = ""
+    /// The paths of the last background pictures, newest first.
+    pub pictures: Vec<str> = []
+}
+
+/// A change of the file. The loop applies it to the newest file, so that two windows do not lose looks.
+@derive(Eq) enum BookOp {
+    /// Adds a look, or replaces the one with its name.
+    Save { look: film.Preset }
+    Rename { from: str, to: str }
+    Delete { name: str }
+    First { name: str }
+    Picture { path: str }
+}
+
+fn book_path() -> str needs { std.sys.Env } { std.path.join(std.path.parent(desk.edits_dir()) ?? "", "looks.json") }
+
+fn Book.look(b: Book, name: str) -> Option<film.Preset> {
+    for k in b.looks { if k.name == name { return .Some(k.clone()) } }
+    .None
+}
+
+fn Book.apply(mut b: Book, op: BookOp) {
+    match op {
+        .Save { look } => {
+            for i in 0..b.looks.len() {
+                if b.looks[i].name == look.name {
+                    b.looks[i] = look.clone()
+                    return
+                }
+            }
+            b.looks.push(look.clone())
+        }
+        .Rename { from, to } => {
+            if b.look(to).is_some() { return }
+            for k in mut b.looks { if k.name == from { k.name = to.clone() } }
+            if b.first == from { b.first = to.clone() }
+        }
+        .Delete { name } => {
+            b.looks.retain { k => k.name != name }
+            if b.first == name { b.first = "" }
+        }
+        .First { name } => b.first = name.clone()
+        .Picture { path } => {
+            b.pictures.retain { p => p != path }
+            b.pictures.insert(0, path.clone()) catch { std.NotFound => b.pictures.push(path.clone()) }
+            b.pictures.truncate(MOST_PICTURES)
+        }
+    }
+}
+
+/// The file, or an empty book. The second value is true if the file is damaged or from a newer program.
+fn load_book(path: str) -> (Book, bool) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return (Book {}, false) }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return (Book {}, true) }
+    let b = std.json.decode<Book>(text) catch { std.json.Bad { .. } => return (Book {}, true) }
+    if b.version != 1 { (Book {}, true) } else { (b, false) }
+}
+
+/// Applies the changes to the newest file. A damaged file goes to a `.bak` name first.
+fn change_book(path: str, ops: Vec<BookOp>) -> Book needs { std.sys.Fs } fails { desk.Error } {
+    let (b, bad) = load_book(path)
+    if bad { let _ = desk.put_edit_away(path)? }
+    for op in ops { b.apply(op) }
+    desk.save_private(path, std.json.encode(b))?
+    b
+}
+
+/// A name for a look without space around it. `None` if it is empty or too long.
+fn clean_name(text: str) -> Option<str> {
+    let t = text.trim()
+    if t == "" || t.len() > MOST_NAME { .None } else { .Some(t.clone()) }
+}

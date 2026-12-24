@@ -3,7 +3,8 @@ namespace reel
 
 @derive(Copy, Eq) enum Icon {
     Screen, Window, Area, Mic, Sound, Mute, Dot, Pause, Play, Stop, Restart, Trash, Close, Check
-    Eye, EyeOff, Crop, Save, Back, Forward, Film, Loop, Warn, Folder
+    Eye, EyeOff, Down, Crop, Save, Back, Forward, Film, Loop, Warn, Folder
+    Undo, Redo, Cut, More, Plus, Minus, Note, Star, Pencil, Lens
 }
 
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
@@ -102,6 +103,7 @@ fn draw_icon(mut c: ui.canvas.Ctx, i: Icon, ink: ui.Color) {
             eye(mut c, st)
             c.line(pt(4.0, 16.4), pt(16.0, 3.6), st)
         }
+        .Down => path(mut c, st, [pt(5.6, 8.0), pt(10.0, 12.4), pt(14.4, 8.0)])
         .Crop => {
             path(mut c, st, [pt(5.6, 2.4), pt(5.6, 14.4), pt(17.6, 14.4)])
             path(mut c, st, [pt(2.4, 5.6), pt(14.4, 5.6), pt(14.4, 17.6)])
@@ -133,6 +135,54 @@ fn draw_icon(mut c: ui.canvas.Ctx, i: Icon, ink: ui.Color) {
             path(mut c, st, [pt(10.0, 3.2), pt(17.4, 16.2), pt(2.6, 16.2), pt(10.0, 3.2)])
             c.line(pt(10.0, 8.2), pt(10.0, 11.4), st)
             c.line(pt(10.0, 13.8), pt(10.05, 13.8), st)
+        }
+        .Undo => {
+            path(mut c, st, [pt(7.0, 4.0), pt(3.6, 7.4), pt(7.0, 10.8)])
+            c.cubic_bezier(pt(3.8, 7.4), pt(12.0, 7.4), pt(16.4, 8.4), pt(16.4, 15.6), st)
+        }
+        .Redo => {
+            path(mut c, st, [pt(13.0, 4.0), pt(16.4, 7.4), pt(13.0, 10.8)])
+            c.cubic_bezier(pt(16.2, 7.4), pt(8.0, 7.4), pt(3.6, 8.4), pt(3.6, 15.6), st)
+        }
+        // Scissors.
+        .Cut => {
+            c.arc(pt(5.8, 14.8), 2.1, 0.0, turn * 2.0, st)
+            c.arc(pt(14.2, 14.8), 2.1, 0.0, turn * 2.0, st)
+            c.line(pt(7.0, 13.0), pt(13.6, 3.2), st)
+            c.line(pt(13.0, 13.0), pt(6.4, 3.2), st)
+        }
+        .More => {
+            let dot = ui.canvas.StrokeStyle { width: 2.8, ..st }
+            for x in [4.4f32, 10.0, 15.6] { c.line(pt(x, 10.0), pt(x + 0.05, 10.0), dot) }
+        }
+        .Plus => {
+            c.line(pt(10.0, 4.6), pt(10.0, 15.4), st)
+            c.line(pt(4.6, 10.0), pt(15.4, 10.0), st)
+        }
+        .Minus => c.line(pt(4.6, 10.0), pt(15.4, 10.0), st)
+        .Note => {
+            c.arc(pt(6.2, 14.6), 2.2, 0.0, turn * 2.0, st)
+            path(mut c, st, [pt(8.4, 14.6), pt(8.4, 4.2), pt(15.4, 3.0), pt(15.4, 7.0), pt(8.4, 8.2)])
+        }
+        .Star => {
+            let pts: Vec<ui.canvas.Pt> = []
+            for n in 0u32..11 {
+                let r: f32 = if n % 2 == 0 { 7.4 } else { 3.3 }
+                let a = turn * (n.to_f32() / 5.0 - 0.5)
+                pts.push(pt(10.0 + r * a.cos(), 10.6 + r * a.sin()))
+            }
+            path(mut c, st, pts)
+        }
+        .Pencil => {
+            path(mut c, st, [pt(3.6, 16.4), pt(4.6, 12.4), pt(13.2, 3.8), pt(16.2, 6.8), pt(7.6, 15.4), pt(3.6, 16.4)])
+            c.line(pt(11.2, 5.8), pt(14.2, 8.8), st)
+        }
+        // A lens with a plus.
+        .Lens => {
+            c.arc(pt(8.8, 8.8), 5.6, 0.0, turn * 2.0, st)
+            c.line(pt(13.0, 13.0), pt(16.8, 16.8), st)
+            c.line(pt(8.8, 6.4), pt(8.8, 11.2), st)
+            c.line(pt(6.4, 8.8), pt(11.2, 8.8), st)
         }
         .Folder => {
             path(mut c, st, [pt(2.8, 15.6), pt(2.8, 4.8), pt(7.8, 4.8), pt(9.6, 6.8), pt(17.2, 6.8), pt(17.2, 15.6), pt(2.8, 15.6)])

@@ -1,0 +1,112 @@
+/// The motion of a project: the timeline, the path of the pointer, and the camera.
+namespace film
+
+/// Make a new one after a change of the pieces, the zooms, the crop, the pointer style or the track.
+/// The renderer keeps its own. The window can use one to draw the pointer path or the view.
+pub struct Motion {
+    pub timeline: Timeline = Timeline {}
+    priv path: Option<Path> = .None
+    priv camera: Camera = Camera {}
+    priv style: PointerStyle = PointerStyle {}
+    priv length_us: u64 = 0
+    /// After this output time, no click shows.
+    priv quiet_from: u64 = 0
+    priv width: f64 = 1.0
+}
+
+pub fn Project.motion(p: Project, track: PointerTrack) -> Motion {
+    let t = p.timeline()
+    // The path of a pointer in the picture cannot change, so it is exact.
+    let style = if p.has_pointer { p.pointer } else { PointerStyle { smoothing: 0.0 } }
+    let path = Path.of(track, p.source, style)
+    let quiet: u64 = 0
+    for c in track.clicks { for us in t.outs_of(c.at * 1000) { quiet = std.num.max(quiet, us) } }
+    let m = Motion { length_us: t.length_us, timeline: move t, path: move path, style, quiet_from: quiet, width: p.source.w.to_f64() }
+    m.camera = Camera.of(p, m.timeline) { us => m.spot(us) }
+    m
+}
+
+/// The visible part of the cropped picture at an output time.
+pub fn Motion.sight(m: Motion, out_us: u64) -> Sight { m.camera.at(out_us) }
+
+priv const STILL_END_US: u64 = 1_000_000
+priv const LOOP_US: u64 = 800_000
+
+/// The position of the pointer in source pixels at an output time. `None` without pointer data.
+pub fn Motion.spot(m: Motion, out_us: u64) -> Option<Spot> {
+    let .Some(path) = m.path else { return .None }
+    let us = out_us
+    // A click must stay at its position, so the last motions start after the last click.
+    if m.style.stop_at_end { us = std.num.min(us, std.num.max(m.length_us.saturating_sub(STILL_END_US), m.quiet_from)) }
+    let .Some(at) = m.timeline.place(us) else { return .None }
+    let spot = path.at(at.source_us)
+    if !m.style.loop_back { return .Some(spot) }
+    let from = std.num.max(m.length_us.saturating_sub(LOOP_US), m.quiet_from)
+    if out_us <= from { return .Some(spot) }
+    let .Some(first) = m.timeline.place(0) else { return .Some(spot) }
+    let k = (out_us - from).to_f64() / std.num.max(m.length_us - std.num.min(from, m.length_us), 1).to_f64()
+    .Some(spot.toward(path.at(first.source_us), ease(k, 0.0)))
+}
+
+/// How the pointer looks at one moment.
+@derive(Copy, Eq, Show) pub struct Look {
+    /// The hot spot in source pixels.
+    pub at: Spot = Spot {}
+    /// 0 to 1.
+    pub alpha: f64 = 1.0
+    /// In radians, to the right.
+    pub angle: f64 = 0.0
+    pub shape: u32 = 0
+}
+
+/// `None` if the pointer does not show.
+fn Motion.look(m: Motion, p: Project, track: PointerTrack, out_us: u64) -> Option<Look> {
+    if !p.has_pointer || !p.pointer.visible { return .None }
+    let .Some(path) = m.path else { return .None }
+    let .Some(at) = m.timeline.place(out_us) else { return .None }
+    if at.part == .Gap || p.pieces[at.index].hide_pointer { return .None }
+    let .Some(raw) = track.sample_at(at.source_us / 1000) else { return .None }
+    if !raw.visible { return .None }
+    let .Some(spot) = m.spot(out_us) else { return .None }
+    let alpha = if p.pointer.hide_idle { path.awake(at.source_us, p.pointer.idle_ms * 1000) } else { 1.0 }
+    if alpha <= 0.0 { return .None }
+    .Some(Look { at: spot, alpha, angle: m.lean(out_us), shape: raw.shape })
+}
+
+priv const LEAN_US: u64 = 60_000
+
+/// The angle from the horizontal speed. It goes softly to its limit.
+priv fn Motion.lean(m: Motion, out_us: u64) -> f64 {
+    if m.style.tilt == 0.0 { return 0.0 }
+    let .Some(a) = m.spot(out_us.saturating_sub(LEAN_US)) else { return 0.0 }
+    let .Some(b) = m.spot(out_us + LEAN_US) else { return 0.0 }
+    // Picture widths in one second.
+    let v = (b.x - a.x) / m.width * 1_000_000.0 / (2 * LEAN_US).to_f64()
+    m.style.tilt.to_f64() * 0.6 * v / (1.0 + v.abs())
+}
+
+/// A click that shows its effect now.
+@derive(Copy, Eq, Show) pub struct Flash {
+    pub at: Spot = Spot {}
+    /// 0 at the click, and 1 at the end of the effect.
+    pub age: f64 = 0.0
+}
+
+priv const FLASH_US: f64 = 550_000.0
+
+/// The clicks whose effect shows at an output time.
+fn Motion.flashes(m: Motion, p: Project, track: PointerTrack, out_us: u64) -> Vec<Flash> {
+    let out: Vec<Flash> = []
+    if p.click.effect == .Off || m.path.is_none() { return out }
+    let .Some(at) = m.timeline.place(out_us) else { return out }
+    if at.part == .Gap || (p.has_pointer && p.pieces[at.index].hide_pointer) { return out }
+    for c in track.clicks {
+        let us = c.at * 1000
+        if us > at.source_us { break }
+        let .Some(start) = m.timeline.out_of(at.id, us) else { continue }
+        if us < p.pieces[at.index].start * 1000 || out_us < start { continue }
+        let age = (out_us - start).to_f64() / FLASH_US
+        if age < 1.0 { out.push(Flash { at: Spot { x: c.x.to_f64(), y: c.y.to_f64() }, age }) }
+    }
+    out
+}

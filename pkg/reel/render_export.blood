@@ -1,0 +1,284 @@
+/// The export of a project that needs drawing. The frames go through these tasks at the same time:
+/// a decoder, some painters, and the writer to the encoder. All queues are short, so the memory stays the same.
+namespace reel
+
+/// Exports a project in the quickest way that can make it.
+fn export_project(spec: desk.ExportSpec, m: Movie, enc: desk.Encoders, go_on: (u32, u32) -> bool) -> Option<desk.ExportDone> needs { film.Loops, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { desk.Error } {
+    if m.project.is_simple() { desk.export_video(spec, enc, go_on)? } else { render_video(spec, m, enc, go_on)? }
+}
+
+/// The part of the progress bar for the sound.
+priv const SOUND_PART: u32 = 30
+
+/// Runs one export with film. `go_on` gets the progress from 0 to 1000 and the number of the try. If it gives false,
+/// the export stops and the result is `.None`.
+fn render_video(spec: desk.ExportSpec, m: Movie, enc: desk.Encoders, go_on: (u32, u32) -> bool) -> Option<desk.ExportDone> needs { film.Loops, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { desk.Error } {
+    if spec.dest != "" && spec.dest == spec.input { fail desk.Error.Invalid { message: "An export cannot replace the video that it reads." } }
+    let src = m.source(spec.choices)
+    if !(src.seconds > 0.0) { fail desk.Error.Invalid { message: "All pieces are hidden, so there is no video." } }
+    // Each try uses the same sound, so it is made one time.
+    let sound = ""
+    if src.sound {
+        let folder = spec.target_folder()
+        desk.make_folder(folder)?
+        sound = desk.free_path(folder, ".${spec.stem}.partial-sound", "flac")
+    }
+    defer { if sound != "" { let _ = try std.sys.Fs.remove(sound) } }
+    let base: u32 = if src.sound { SOUND_PART } else { 0 }
+    if src.sound {
+        let made = make_sound(m, sound) { p => go_on(p * SOUND_PART / 1000, 1) }?
+        if !made { return .None }
+    }
+    desk.export_with(spec, src, enc) { p =>
+        try render_pass(m, p, sound) { n => go_on(base + p.progress(n) * (1000 - base) / 1000, p.attempt) }
+    }?
+}
+
+// ---- The sound
+
+/// How often the export looks at the progress and at the wish to stop.
+priv const LOOK_NS: u64 = 40_000_000
+
+/// Tells the progress until `over` closes. False means that the caller wants to stop.
+priv fn watch(over: std.sync.Channel<bool>, done: std.sync.Atomic<u64>, all: u64, go_on: u32 -> bool) -> bool {
+    while over.recv_timeout(LOOK_NS) is .Err(.Timeout) {
+        if !go_on((done.load(.Relaxed) * 1000 / std.num.max(all, 1)).to_u32()) { return false }
+    }
+    true
+}
+
+/// Writes the sound of the output to a file without a loss.
+priv fn make_sound(m: Movie, path: str, go_on: u32 -> bool) -> bool needs { std.sys.Process, std.tasks.Tasks } fails { desk.Error } {
+    let plan = plan_sound(m, 0)
+    let argv: Vec<str> = ["ffmpeg", "-hide_banner", "-nostdin", "-n", "-v", "error"]
+    argv.append_move(raw_sound_argv(plan.channels()))
+    argv.append_move(["-i", "pipe:0", "-filter_complex", "[0:a]${plan.graph}[out]", "-map", "[out]", "-ar", "$SAMPLE_RATE", "-ac", "2", "-c:a", "flac", "-sample_fmt", "s16", "-f", "flac", "file:$path"])
+    let done = std.sync.Atomic.new(0u64)
+    let over = std.sync.Channel.unbounded<bool>()
+    let end: Result<bool, desk.Error> = .Ok(false)
+    let went = true
+    scope {
+        let token = std.tasks.scope_token()
+        let t = fork { feed_and_close(plan, argv, done, over)? }
+        went = watch(over, done, plan.total, go_on)
+        if !went { token.cancel() }
+        end = std.tasks.Task.join(move t)
+    }
+    over.release()
+    // A program that this stopped also gives an error.
+    if !went { return false }
+    end?
+}
+
+priv fn feed_and_close(plan: SoundPlan, argv: Vec<str>, done: std.sync.Atomic<u64>, over: std.sync.Channel<bool>) -> bool needs { std.sys.Process } fails { desk.Error } {
+    let got = try feed_file(plan, argv, done)
+    over.close()
+    got?
+}
+
+priv fn feed_file(plan: SoundPlan, argv: Vec<str>, done: std.sync.Atomic<u64>) -> bool needs { std.sys.Process } fails { desk.Error } {
+    let sink = start_child(argv, .Pipe, std.sys.Stream.Null, std.sys.Stream.Capture)?
+    let got = try pour_sound(plan, mut sink) { mut _sink, n =>
+        done.store(n, .Relaxed)
+        true
+    }
+    match move got {
+        .Ok(all) => {
+            end_child(move sink, "ffmpeg")?
+            all
+        }
+        .Err(e) => {
+            sink.abort()
+            fail e
+        }
+    }
+}
+
+/// Closes the input of a program and waits for its end. A cancelled task kills it.
+priv fn end_child(move c: std.sys.IoChild, name: str) needs { std.sys.Process } fails { desk.Error } {
+    c.close_stdin()
+    while !std.tasks.scope_cancelled() {
+        let got = c.wait_within(LOOK_NS) catch { std.sys.IoError { .. } => break }
+        if got is .Some(_) { break }
+    }
+    if std.tasks.scope_cancelled() {
+        c.abort()
+        return
+    }
+    let end = c.close() catch { std.sys.IoError { kind, .. } => fail desk.Error.Failed { program: name.clone(), message: kind.message() } }
+    if end.status is .Code { code } && code == 0 { return }
+    let why = end.stderr.trim().clone()
+    fail desk.Error.Failed { program: name.clone(), message: if why == "" { "it stopped too early" } else { why } }
+}
+
+// ---- The pictures
+
+/// One frame on its way. The pixels move from task to task, and the buffers come back.
+priv struct Raw { n: u64, pixels: std.bytes.Bytes }
+
+/// The most frames that wait in one queue.
+priv const QUEUE: u64 = 2
+
+/// One queue for each painter. Painter `i` gets each frame `n` with `n % painters == i`, and the writer takes the
+/// results in the same order. So the frames stay in order without a sort.
+priv fn queues<T>(painters: u64) -> Vec<std.sync.Channel<T>> {
+    let out: Vec<std.sync.Channel<T>> = Vec.new_linear<std.sync.Channel<T>>()
+    for _ in 0..painters { out.push_linear(std.sync.Channel.new<T>(QUEUE)) }
+    out
+}
+
+priv fn close_queues<T>(q: Vec<std.sync.Channel<T>>) { for i in 0..q.len() { q[i].close() } }
+
+priv fn release_queues<T>(move q: Vec<std.sync.Channel<T>>) { std.Vec.drain_with(move q) { move c => c.release() } }
+
+/// The number of painters. Large pictures need much memory, so they get fewer.
+priv fn painter_count(w: u32, h: u32) -> u64 needs { std.tasks.Tasks } {
+    let most: u64 = if w.to_u64() * h.to_u64() > 5_000_000 { 2 } else { 3 }
+    std.num.clamp(std.tasks.Tasks.width() / 2, 1, most)
+}
+
+/// The command of the encoder. It reads raw frames from its standard input.
+priv fn encoder_command(p: desk.ExportPass, sound: str) -> Vec<str> fails { desk.Error } {
+    let gif = p.encode.format == .Gif
+    let loud = sound != "" && p.encode.pass != 1
+    let argv: Vec<str> = ["ffmpeg", "-hide_banner", "-n", "-v", "error"]
+    argv.append_move(desk.encoder_device_argv(p.encode))
+    argv.append_move(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${p.plan.w}x${p.plan.h}", "-r", decimals(p.plan.fps, 6), "-i", "pipe:0"])
+    if loud { argv.append_move(["-i", "file:$sound"]) }
+    argv.append_move(desk.encoder_input_argv(p.encode))
+    if !gif { argv.append_move(["-map", "0:v:0"]) }
+    if loud { argv.append_move(["-map", "1:a:0"]) }
+    // Say which colors the file has. Without it, players guess.
+    let colors = if gif { "" } else { "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv" }
+    argv.append_move(desk.encoder_graph_argv(p.encode, colors, if loud { 2 } else { 1 }))
+    argv.append_move(desk.encoder_argv(p.encode, loud)?)
+    argv.push(desk.encoder_output(p.encode, p.out))
+    argv
+}
+
+/// One run of the encoder. False means that the caller stopped it.
+priv fn render_pass(m: Movie, p: desk.ExportPass, sound: str, go_on: u32 -> bool) -> bool needs { film.Loops, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { desk.Error } {
+    let argv = encoder_command(p, sound)?
+    let t = m.project.timeline()
+    let all = t.frames(p.plan.fps)
+    let painters = painter_count(p.plan.w, p.plan.h)
+    let raw = queues<Raw>(painters)
+    let drawn = queues<image.Image>(painters)
+    // The buffers go back and forth, so each frame needs no new memory.
+    let old_raw = std.sync.Channel.unbounded<std.bytes.Bytes>()
+    let old_drawn = std.sync.Channel.unbounded<image.Image>()
+    // It closes when the writer is ready or a task failed.
+    let over = std.sync.Channel.unbounded<bool>()
+    let written = std.sync.Atomic.new(0u64)
+    let went = true
+    let first: Option<desk.Error> = .None
+    scope {
+        let token = std.tasks.scope_token()
+        let source = fork { feed_frames(m, p, t, all, raw, old_raw, over)? }
+        let paints = fork { paint_with(painters, m, p, raw, drawn, old_raw, old_drawn, over)? }
+        let writer = fork { write_frames(argv, all, drawn, old_drawn, written, over)? }
+        went = watch(over, written, all, go_on)
+        // The writer is ready, or something failed, or the user stopped it.
+        close_queues(raw)
+        close_queues(drawn)
+        token.cancel()
+        // The decoder is last, because it also reports an error when the others stop it.
+        keep_error(mut first, std.tasks.Task.join(move writer))
+        keep_error(mut first, std.tasks.Task.join(move paints))
+        keep_error(mut first, std.tasks.Task.join(move source))
+    }
+    release_queues(move raw)
+    release_queues(move drawn)
+    old_raw.release()
+    old_drawn.release()
+    over.release()
+    if !went { return false }
+    if first is .Some(e) { fail e.again() }
+    if written.load(.Relaxed) != all { fail desk.Error.Failed { program: "ffmpeg", message: "it stopped too early" } }
+    true
+}
+
+priv fn keep_error(mut first: Option<desk.Error>, got: Result<(), desk.Error>) {
+    if first is .None && got is .Err(e) { first = .Some(e.again()) }
+}
+
+/// Reads the frames of the recording and gives them to the painters.
+priv fn feed_frames(m: Movie, p: desk.ExportPass, t: film.Timeline, all: u64, raw: Vec<std.sync.Channel<Raw>>, old: std.sync.Channel<std.bytes.Bytes>, over: std.sync.Channel<bool>) needs { std.sys.Process } fails { desk.Error } {
+    let (w, h) = reading_size(m.project, p.plan.w, p.plan.h)
+    let source = open_projector(m.clip.reading(w, h), t, 0, p.plan.fps)
+    let got = try feed_all(mut source, p.plan.fps, t, all, raw, old)
+    source.close()
+    if got is .Err(_) { over.close() }
+    got?
+}
+
+priv fn feed_all(mut source: Projector, fps: f64, t: film.Timeline, all: u64, raw: Vec<std.sync.Channel<Raw>>, old: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Process } fails { desk.Error } {
+    for n in 0..all {
+        source.show(n, wanted_frame(t, n, fps) ?? 0)?
+        let pixels = old.try_recv().ok() ?? std.bytes.Bytes.new()
+        pixels.clear()
+        pixels.push_bytes(source.frame.view_of())
+        // A closed queue means that the export stops.
+        if raw[n % raw.len()].send(Raw { n, pixels: move pixels }).is_err() { return }
+    }
+    close_queues(raw)
+}
+
+/// Runs the painters. It ends when all of them are ready.
+priv fn paint_with(painters: u64, m: Movie, p: desk.ExportPass, raw: Vec<std.sync.Channel<Raw>>, drawn: Vec<std.sync.Channel<image.Image>>, old_raw: std.sync.Channel<std.bytes.Bytes>, old_drawn: std.sync.Channel<image.Image>, over: std.sync.Channel<bool>) needs { film.Loops, std.sys.Fs, std.tasks.Tasks } fails { desk.Error } {
+    let first: Option<desk.Error> = .None
+    scope {
+        let all: Vec<std.tasks.Task<(), desk.Error>> = Vec.new_linear<std.tasks.Task<(), desk.Error>>()
+        for i in 0..painters { all.push_linear(fork { paint_frames(m, p, raw[i], drawn[i], old_raw, old_drawn, over)? }) }
+        std.Vec.drain_with(move all) { move k => keep_error(mut first, std.tasks.Task.join(move k)) }
+    }
+    if first is .Some(e) { fail e.again() }
+}
+
+priv fn paint_frames(m: Movie, p: desk.ExportPass, raw: std.sync.Channel<Raw>, drawn: std.sync.Channel<image.Image>, old_raw: std.sync.Channel<std.bytes.Bytes>, old_drawn: std.sync.Channel<image.Image>, over: std.sync.Channel<bool>) needs { film.Loops, std.sys.Fs } fails { desk.Error } {
+    let got = try paint_all(m, p, raw, drawn, old_raw, old_drawn)
+    if got is .Err(_) { over.close() }
+    got?
+}
+
+priv fn paint_all(m: Movie, p: desk.ExportPass, raw: std.sync.Channel<Raw>, drawn: std.sync.Channel<image.Image>, old_raw: std.sync.Channel<std.bytes.Bytes>, old_drawn: std.sync.Channel<image.Image>) needs { film.Loops, std.sys.Fs } fails { desk.Error } {
+    let (w, h) = reading_size(m.project, p.plan.w, p.plan.h)
+    let size = m.clip.reading(w, h)
+    let painter = Painter.new()
+    loop {
+        let one = raw.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let out = old_drawn.try_recv().ok() ?? image.Image { w: 0, h: 0, pixels: [] }
+        painter.draw(one.pixels.view_of(), size, m.project, m.track, film.sample_us(one.n, p.plan.fps), p.plan.w, p.plan.h, mut out)?
+        let Raw { pixels, .. } = move one
+        let _ = old_raw.try_send(move pixels)
+        if drawn.send(move out).is_err() { return }
+    }
+}
+
+/// Sends the finished frames to the encoder and waits for its end.
+priv fn write_frames(argv: Vec<str>, all: u64, drawn: Vec<std.sync.Channel<image.Image>>, old: std.sync.Channel<image.Image>, written: std.sync.Atomic<u64>, over: std.sync.Channel<bool>) needs { std.sys.Process } fails { desk.Error } {
+    let got = try write_all_frames(argv, all, drawn, old, written)
+    over.close()
+    got?
+}
+
+priv fn write_all_frames(argv: Vec<str>, all: u64, drawn: Vec<std.sync.Channel<image.Image>>, old: std.sync.Channel<image.Image>, written: std.sync.Atomic<u64>) needs { std.sys.Process } fails { desk.Error } {
+    let sink = start_child(argv, .Pipe, std.sys.Stream.Null, std.sys.Stream.Capture)?
+    for n in 0..all {
+        let got = try drawn[n % drawn.len()].recv()
+        match move got {
+            .Ok(done) => {
+                let went = try sink.write_all(done.pixels.view_of())
+                // The encoder died. Its error output says why.
+                if went.is_err() { break }
+                let _ = old.try_send(move done)
+                written.store(n + 1, .Relaxed)
+            }
+            .Err(_) => {
+                sink.abort()
+                return
+            }
+        }
+    }
+    end_child(move sink, "ffmpeg")?
+}

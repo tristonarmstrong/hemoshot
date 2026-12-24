@@ -1,0 +1,73 @@
+/// The page for the zooms.
+namespace reel
+
+priv const LEAST_LEVEL: f32 = 1.2
+priv const MOST_LEVEL: f32 = 5.0
+/// The slowest and the fastest camera.
+priv const SLOW_CAMERA: f32 = 0.25
+priv const FAST_CAMERA: f32 = 3.0
+
+fn zoom_page(s: CutterState, mut v: ui.View<CutMsg>) {
+    if s.picked_zoom() is .Some(z) {
+        one_zoom(s, z, mut v)
+        return
+    }
+    wide_button(mut v, "add", "Add a zoom here", .Some(.Plus), true, CutMsg.Span { tool: .AddZoom })
+    let tracked = !s.track.samples.is_empty()
+    group(mut v, "Automatic", "") { mut v =>
+        wide_button(mut v, "auto", "Zoom to the clicks", .Some(.Lens), tracked, CutMsg.Span { tool: .AutoZoom })
+        if !tracked { lines(mut v, "why", "This recording has no pointer data. bloodshot saves it only for its own new recordings.", FAINT) }
+        else if !s.project.zooms.is_empty() { lines(mut v, "note", "This replaces your ${s.project.zooms.len()} zooms. You can undo it.", FAINT) }
+    }
+    if !s.project.zooms.is_empty() { lines(mut v, "help", "Click a zoom on the timeline to change it.", FAINT) }
+}
+
+/// The message for a zoom with one other value.
+priv fn zoom_to(z: film.Zoom, first: bool) -> CutMsg { CutMsg.Edit { change: .Zoom { z }, first } }
+
+priv fn styled(z: film.Zoom, first: bool, work: |mut film.ZoomStyle| -> ()) -> CutMsg {
+    let style = z.style
+    work(mut style)
+    zoom_to(film.Zoom { style, ..z }, first)
+}
+
+priv fn one_zoom(s: CutterState, z: film.Zoom, mut v: ui.View<CutMsg>) {
+    let k = z.style
+    dial(mut v, "Zoom", speed_text(k.level.to_f64()), (k.level - LEAST_LEVEL) / (MOST_LEVEL - LEAST_LEVEL), true) { x, first =>
+        styled(z, first) { mut k => k.level = ((LEAST_LEVEL + x * (MOST_LEVEL - LEAST_LEVEL)) * 10.0).round() / 10.0 }
+    }
+    let tracked = !s.track.samples.is_empty()
+    group(mut v, "Place", "") { mut v =>
+        let follow = pick("Follow the pointer", z.aim == .Follow && tracked, zoom_to(film.Zoom { aim: .Follow, ..z }, true))
+        follow.off = !tracked
+        segments(mut v, "aim", (SIDE_W - 6.0) / 2.0, [follow, pick("Fixed place", z.aim == .Fixed || !tracked, zoom_to(film.Zoom { aim: .Fixed, ..z }, true))])
+        if z.aim == .Fixed {
+            word_button(mut v, "place", if s.aiming { "Done" } else { "Choose the place" }, .Some(if s.aiming { .Check } else { .Area }), Look { w: SIDE_W, h: 32.0, kind: if s.aiming { .On } else { .Soft } }, CutMsg.Span { tool: .Aim })
+            if s.aiming { lines(mut v, "help", "Drag the box on the picture to the place that you want to show.", FAINT) }
+        }
+        if !tracked { lines(mut v, "why", "This recording has no pointer to follow.", FAINT) }
+    }
+    group(mut v, "Movement", "") { mut v =>
+        segments(mut v, "move", (SIDE_W - 6.0) / 2.0, [pick("Smooth", k.smooth, styled(z, true) { mut k => k.smooth = true }), pick("Instant", !k.smooth, styled(z, true) { mut k => k.smooth = false })])
+        let on = k.smooth
+        dial(mut v, "Camera speed", speed_text(k.speed.to_f64()), place_of(k.speed, SLOW_CAMERA, FAST_CAMERA), on) { x, first => styled(z, first) { mut k => k.speed = value_at(x, SLOW_CAMERA, FAST_CAMERA) } }
+        dial(mut v, "Smoothness", percent(k.smoothness), k.smoothness, on) { x, first => styled(z, first) { mut k => k.smoothness = round_part(x) } }
+        dial(mut v, "Motion blur", percent(k.motion_blur), k.motion_blur, on) { x, first => styled(z, first) { mut k => k.motion_blur = round_part(x) } }
+    }
+    v.col("ends", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        wide_button(mut v, "all", "Use for all zooms", .None, true, CutMsg.Span { tool: .ForAll })
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let half = Look { w: (SIDE_W - 8.0) / 2.0, h: 32.0, kind: .Soft }
+            word_button(mut v, "reset", "Reset", .None, Look { enabled: k != film.ZoomStyle {}, ..half }, CutMsg.Span { tool: .ResetZoom })
+            word_button(mut v, "delete", "Delete", .Some(.Trash), half, CutMsg.Span { tool: .Remove })
+        }
+    }
+}
+
+/// The place of a value on a logarithmic slider, and the round value for a place.
+fn place_of(x: f32, low: f32, high: f32) -> f32 { (x / low).ln() / (high / low).ln() }
+
+fn value_at(at: f32, low: f32, high: f32) -> f32 {
+    if (place_of(1.0, low, high) - at).abs() < 0.02 { return 1.0 }
+    ((low * ((high / low).ln() * at).exp()) * 20.0).round() / 20.0
+}

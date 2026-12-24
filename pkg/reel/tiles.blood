@@ -1,0 +1,84 @@
+/// The small pictures in the side panel: gradients, pointer themes and background pictures.
+namespace reel
+
+const TILE_W: u32 = 116
+const TILE_H: u32 = 80
+priv const THEME_SIDE: u32 = 72
+const THEMES: [film.Theme; 6] = [.Recorded, .Adwaita, .White, .Black, .Dot, .Minimal]
+
+struct Tiles {
+    /// One picture for each of `gradients()`, and one for each of `THEMES`.
+    pub blends: Vec<ui.ImageId> = []
+    pub themes: Vec<ui.ImageId> = []
+    /// The strip of the gradient that the user edits, and that gradient.
+    pub strip: ui.ImageId = ui.ImageId { raw: 0 }
+    pub strip_of: Option<film.Gradient> = .None
+    /// The background pictures. The number is 0 if the file does not open.
+    pub walls: Map<str, ui.ImageId> = Map.new()
+    /// The paths that a worker has.
+    pub asked: Vec<str> = []
+}
+
+/// Makes the pictures that the present page needs. True if there is a new one.
+fn keep_tiles(mut r: ui.app.Runner<ui.app.Main, CutMsg>, mut s: CutterState) -> bool needs { ui.WindowHost } {
+    if s.scene != .Ready { return false }
+    if s.tab == .Pointer && s.tiles.themes.is_empty() {
+        for t in THEMES { s.tiles.themes.push(send_picture(mut r, ui.ImageId { raw: 0 }, film.theme_picture(t, s.track, THEME_SIDE, film.Color { r: 74, g: 76, b: 86 }))) }
+        return true
+    }
+    if s.tab != .Frame || s.project.frame.fill != .Gradient { return false }
+    let fresh = false
+    if s.tiles.blends.is_empty() {
+        for g in gradients() { s.tiles.blends.push(send_picture(mut r, ui.ImageId { raw: 0 }, film.gradient_picture(g, 56, 56))) }
+        fresh = true
+    }
+    let now = s.project.frame.gradient
+    if s.own_gradient && s.tiles.strip_of != .Some(now.clone()) {
+        let flat = film.Gradient { shape: .Linear, angle: 0.0, stops: now.stops.clone() }
+        s.tiles.strip = send_picture(mut r, s.tiles.strip, film.gradient_picture(flat, 512, 4))
+        s.tiles.strip_of = .Some(now.clone())
+        fresh = true
+    }
+    fresh
+}
+
+fn send_picture(mut r: ui.app.Runner<ui.app.Main, CutMsg>, old: ui.ImageId, p: view image.Image) -> ui.ImageId needs { ui.WindowHost } {
+    let id = old
+    let _ = r.with_window(ui.app.MAIN) { mut win => id = win.replace_image(id, p.pixels.view_of(), p.w.to_u64(), p.h.to_u64()) }
+    id
+}
+
+/// The background pictures that the window needs and that no worker has.
+fn CutterState.new_walls(mut s: CutterState) -> Vec<str> {
+    let f = s.project.frame
+    let out: Vec<str> = []
+    if f.fill == .Image && f.image != "" && !s.tiles.asked.contains(f.image) { out.push(f.image.clone()) }
+    if s.tab == .Frame && f.fill == .Image { for p in s.book.pictures { if !s.tiles.asked.contains(p) && !out.contains(p) { out.push(p.clone()) } } }
+    for p in out { s.tiles.asked.push(p.clone()) }
+    out
+}
+
+/// True if the file of the background picture does not open.
+fn CutterState.wall_missing(s: CutterState) -> bool {
+    let f = s.project.frame
+    f.fill == .Image && f.image != "" && s.tiles.walls.get_cloned(f.image) is .Some(id) && id.raw == 0
+}
+
+/// A small version of a picture that fills the tile. An empty picture means that the file does not open.
+fn wall_tile(path: str) -> image.Image needs { std.sys.Fs } {
+    let none = image.Image { w: 0, h: 0, pixels: [] }
+    let .Some(full) = (try desk.load_image(path)).ok() else { return none }
+    if full.w == 0 || full.h == 0 { return none }
+    let k = std.f64.max(TILE_W.to_f64() / full.w.to_f64(), TILE_H.to_f64() / full.h.to_f64())
+    let (w, h) = (std.num.max((full.w.to_f64() * k + 0.5).to_u32(), TILE_W), std.num.max((full.h.to_f64() * k + 0.5).to_u32(), TILE_H))
+    let .Some(small) = (try image.resize(full, w, h)).ok() else { return none }
+    let out = image.Image { w: TILE_W, h: TILE_H, pixels: [] }
+    let (x, y) = (((w - TILE_W) / 2).to_u64(), ((h - TILE_H) / 2).to_u64())
+    let line = TILE_W.to_u64() * 4
+    out.pixels.resize_u8(line * TILE_H.to_u64(), 0)
+    for row in 0..TILE_H.to_u64() {
+        let from = ((y + row) * w.to_u64() + x) * 4
+        out.pixels.copy_from_slice(row * line, small.pixels, from, line)
+    }
+    out
+}
