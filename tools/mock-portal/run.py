@@ -45,7 +45,7 @@ def private_bus(mode):
             address = daemon.stdout.readline().strip()
             if not address:
                 sys.exit("dbus-daemon did not start")
-            env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address, BLOODSHOT_MOCK="1")
+            env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address, HEMOSHOT_MOCK="1")
             with open(log, "w") as err:
                 if mode != "none":
                     mock = subprocess.Popen(

@@ -1,6 +1,6 @@
 # Plan: recording features
 
-Goal: the recording features that work in ApexShot on Linux, plus what bloodshot has now. No code from ApexShot (GPL-3.0).
+Goal: the recording features that work in ApexShot on Linux, plus what hemoshot has now. No code from ApexShot (GPL-3.0).
 Describe and test behaviour only. The build must stay light: no new build dependency, except a small C file where Blood cannot do the work.
 
 Not in the plan, because they do not work in ApexShot on Linux: webcam, keystroke display, captions.

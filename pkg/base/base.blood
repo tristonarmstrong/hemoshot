@@ -6,7 +6,7 @@ pub fn say(text: str) needs { std.sys.Stdio } {
 }
 
 pub fn complain(text: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodshot: $text")
+    std.sys.Stdio.eprintln("hemoshot: $text")
     1
 }
 
@@ -21,7 +21,7 @@ pub fn load() -> desk.Settings needs { std.sys.Host } {
 @derive(Eq) pub enum Stop {
     Cancelled
     Why(str)
-    /// Another program of bloodshot already told the user the reason.
+    /// Another program of hemoshot already told the user the reason.
     Told
 }
 
@@ -53,7 +53,7 @@ pub fn notify(title: str, body: str) needs { std.sys.Host } {
 pub fn warn(text: str) needs { std.sys.Host } {
     let _ = complain(text)
     if has_terminal() { return }
-    notify("bloodshot", text)
+    notify("hemoshot", text)
 }
 
 /// The full path of a file that the user named.
@@ -67,5 +67,5 @@ pub fn full_path(path: str) -> str needs { std.sys.Fs } {
 pub fn state_path(name: str) -> str needs { std.sys.Env } {
     let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
     if root == "" { root = std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/state") }
-    std.path.join(root, "bloodshot/$name")
+    std.path.join(root, "hemoshot/$name")
 }

@@ -32,7 +32,7 @@ fn Saver.restore(mut k: Saver, mut s: CutterState) needs { std.sys.Clock, std.sy
                 .Ok(p) => s.take_edits(p)
                 .Err(.Newer { .. }) => {
                     k.off = true
-                    tell_user(mut s, "A newer version of bloodshot has edits for this video. This version does not save.", true)
+                    tell_user(mut s, "A newer version of hemoshot has edits for this video. This version does not save.", true)
                 }
                 .Err(_) => k.put_away(mut s)
             }

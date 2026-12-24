@@ -32,7 +32,7 @@ pub fn path_of_uri(uri: str) -> str fails { Error } {
 
 fn Conn.next_token(mut c: Conn) -> str {
     c.token += 1
-    "bloodshot${c.token}"
+    "hemoshot${c.token}"
 }
 
 /// Gives the portal's own errors their simple names.
@@ -231,7 +231,7 @@ pub struct Note {
     pub title: str
     pub body: str = ""
     /// An icon name or a file path.
-    pub icon: str = "bloodshot"
+    pub icon: str = "hemoshot"
     /// The path of an image to show, for example the new screenshot.
     pub image: str = ""
 }
@@ -240,10 +240,10 @@ pub struct Note {
 pub fn notify(note: Note) -> u32 needs { Sys } fails { Error } {
     let c = connect()?
     let hints: Vec<Value> = []
-    put_option(mut hints, "desktop-entry", .Str("bloodshot"))
+    put_option(mut hints, "desktop-entry", .Str("hemoshot"))
     if !note.image.is_empty() { put_option(mut hints, "image-path", .Str(note.image.clone())) }
     let args: Vec<Value> = [
-        .Str("bloodshot"), .U32(0), .Str(note.icon.clone()), .Str(note.title.clone()), .Str(escape_markup(note.body)),
+        .Str("hemoshot"), .U32(0), .Str(note.icon.clone()), .Str(note.title.clone()), .Str(escape_markup(note.body)),
         .List { elem: "s", items: [] }, options(move hints), .I32(-1),
     ]
     let got = try c.call(Object { dest: "org.freedesktop.Notifications", path: "/org/freedesktop/Notifications", iface: "org.freedesktop.Notifications" }, "Notify", move args)

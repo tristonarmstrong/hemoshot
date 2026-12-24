@@ -10,7 +10,7 @@ typedef uint16_t u16x4 __attribute__((vector_size(8)));
 typedef uint32_t u32x4 __attribute__((vector_size(16)));
 
 // out[i] = the sum of weights[k] * src[k * stride + i]. The weights add up to 256.
-int32_t bloodshot_film_mix_rows(const uint8_t *restrict src, size_t src_len, uint64_t stride, const uint16_t *weights, size_t count,
+int32_t hemoshot_film_mix_rows(const uint8_t *restrict src, size_t src_len, uint64_t stride, const uint16_t *weights, size_t count,
                                 uint16_t *restrict out, size_t n) {
     if (count == 0 || n > stride || src_len < n || (src_len - n) / stride < count - 1) return 0;
     const uint8_t *b = src + stride;
@@ -49,7 +49,7 @@ static inline void store(uint8_t *p, u32x4 sum) {
 
 // Pixel i of `out` is the sum of `taps` pixels of `row`, from pixel first[i]. The weights of one pixel add up to 32768.
 // `first` never goes down, so a check of its last value is enough.
-int32_t bloodshot_film_mix_columns(const uint16_t *restrict row, size_t row_len, const uint32_t *restrict first, size_t n,
+int32_t hemoshot_film_mix_columns(const uint16_t *restrict row, size_t row_len, const uint32_t *restrict first, size_t n,
                                    const uint16_t *restrict weights, size_t weights_len, uint8_t *restrict out, size_t out_len) {
     if (n == 0 || out_len != n * 4 || weights_len % n != 0) return 0;
     const size_t taps = weights_len / n;
@@ -78,14 +78,14 @@ int32_t bloodshot_film_mix_columns(const uint16_t *restrict row, size_t row_len,
 }
 
 // Add one row to the sums. 256 rows fit.
-int32_t bloodshot_film_add_row(const uint8_t *restrict row, size_t n, uint16_t *restrict sums, size_t sums_len) {
+int32_t hemoshot_film_add_row(const uint8_t *restrict row, size_t n, uint16_t *restrict sums, size_t sums_len) {
     if (n != sums_len) return 0;
     for (size_t i = 0; i < n; i++) sums[i] = (uint16_t)(sums[i] + row[i]);
     return 1;
 }
 
 // out[i] = sums[i] / count. `factor` is 65536 / count + 1, which gives the exact quotient for 32 rows or less.
-int32_t bloodshot_film_end_row(const uint16_t *restrict sums, size_t sums_len, uint32_t factor, uint8_t *restrict out, size_t n) {
+int32_t hemoshot_film_end_row(const uint16_t *restrict sums, size_t sums_len, uint32_t factor, uint8_t *restrict out, size_t n) {
     if (n != sums_len) return 0;
     for (size_t i = 0; i < n; i++) {
         const uint32_t v = (sums[i] * factor) >> 16;

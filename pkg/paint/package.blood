@@ -5,7 +5,7 @@ Package {
     test_caps: [.Fs, .Stdio]
     deps: [Dep { name: "image" }, Dep { name: "mark" }]
     ffi: .Some { value: Ffi {
-        symbols: ["bloodshot_glyph_*"]
+        symbols: ["hemoshot_glyph_*"]
         linux: Link {
             c_sources: ["c/glyph.c"]
             c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/local/include/freetype2"]

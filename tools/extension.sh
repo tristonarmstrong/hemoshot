@@ -1,9 +1,9 @@
 #!/bin/sh
-# The GNOME Shell extension of bloodshot, for this user: tools/extension.sh install|remove|status
+# The GNOME Shell extension of hemoshot, for this user: tools/extension.sh install|remove|status
 # It gives the pointer and the clicks to the recorder, and it shows a menu in the top bar while you record.
 # GNOME finds a new extension, or a new version of it, only after the next login.
 set -eu
-uuid=bloodshot@klectr.dev
+uuid=hemoshot@klectr.dev
 source=$(cd "$(dirname "$0")/.." && pwd)/extension/$uuid
 folder=${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions
 key="org.gnome.shell enabled-extensions"
@@ -12,7 +12,7 @@ fail() { echo "extension.sh: $*" >&2; exit 1; }
 enabled() { gsettings get $key | grep -qF "'$uuid'"; }
 # Whether the shell of this session runs the extension now.
 running() {
-    [ "$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s dev.klectr.Bloodshot 2>/dev/null)" = "b true" ]
+    [ "$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s dev.klectr.Hemoshot 2>/dev/null)" = "b true" ]
 }
 # The list stays as it is, except for our name.
 enable() {

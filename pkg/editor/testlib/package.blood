@@ -4,7 +4,7 @@ Package {
     name: "editor.testlib"
     caps: []
     ffi: .Some { value: Ffi {
-        symbols: ["bloodshot_testlib"]
+        symbols: ["hemoshot_testlib"]
         linux: Link { c_sources: ["path.c"], c_flags: ["-std=c23"], ld_flags: ["-Wl,-rpath,build/lib"] }
     } }
 }

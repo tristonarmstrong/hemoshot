@@ -360,7 +360,7 @@ priv fn camera_mark(mut v: ui.View<HistoryMsg>) {
 
 priv fn empty(mut v: ui.View<HistoryMsg>, s: History) {
     let (title, detail) = if s.entries.len() == 0 {
-        let how = if s.shortcut == "" { "Run “bloodshot area” to take a screenshot." } else { "Press ${accel_words(s.shortcut)} to take a screenshot." }
+        let how = if s.shortcut == "" { "Run “hemoshot area” to take a screenshot." } else { "Press ${accel_words(s.shortcut)} to take a screenshot." }
         ("No captures yet", how)
     } else if s.query != "" {
         ("Nothing matches", "No name has “${middle_cut(s.query, 40)}”. Press Esc to clear the search.")

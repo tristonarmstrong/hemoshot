@@ -3,11 +3,11 @@ namespace desk
 
 test "a missing program is named" {
     provide { std.sys.Host } {
-        let a = try { run(["bloodshot-no-such-program"], 5)?; "" } catch { e => e.message() }
-        assert a == "bloodshot-no-such-program is not installed or not on PATH"
-        let b = try { run_input(["bloodshot-no-such-program"], b"x", 5)?; "" } catch { e => e.message() }
+        let a = try { run(["hemoshot-no-such-program"], 5)?; "" } catch { e => e.message() }
+        assert a == "hemoshot-no-such-program is not installed or not on PATH"
+        let b = try { run_input(["hemoshot-no-such-program"], b"x", 5)?; "" } catch { e => e.message() }
         assert b == a
-        let c = try { copy_with([["bloodshot-no-such-program"], ["bloodshot-other"]], b"x")?; "" } catch { e => e.message() }
+        let c = try { copy_with([["hemoshot-no-such-program"], ["hemoshot-other"]], b"x")?; "" } catch { e => e.message() }
         assert c == a
         let d = try { run(["false"], 5)?; "" } catch { e => e.message() }
         assert d == "false failed: exit code 1"

@@ -1,4 +1,4 @@
-namespace bloodshot
+namespace hemoshot
 
 test "cut copies exact pixels" {
     let px: Vec<u8> = []

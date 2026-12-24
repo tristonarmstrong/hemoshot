@@ -1,4 +1,4 @@
-/// What each program of bloodshot needs: messages, settings, exit status, and small state files.
+/// What each program of hemoshot needs: messages, settings, exit status, and small state files.
 Package {
     name: "base"
     caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process]

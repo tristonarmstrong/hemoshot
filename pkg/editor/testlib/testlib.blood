@@ -1,4 +1,4 @@
 /// The search path of the test programs. See `package.blood`.
 namespace editor.testlib
 
-pub extern service Path { fn ready() -> i32 = "bloodshot_testlib" }
+pub extern service Path { fn ready() -> i32 = "hemoshot_testlib" }

@@ -47,7 +47,7 @@ priv fn grab_command(node: u32, c: Crop, frame: (u32, u32), start: str) -> std.s
 priv fn new_prefix() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     if !root.starts_with("/") { fail std.sys.io(.NotFound, "XDG_RUNTIME_DIR") }
-    let dir = std.path.join(root, "bloodshot")
+    let dir = std.path.join(root, "hemoshot")
     std.sys.Fs.make_dir_all(dir)?
     (dir, "scroll-${std.sys.Clock.now()}-")
 }

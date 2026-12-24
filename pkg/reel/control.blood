@@ -39,7 +39,7 @@ pub fn parse_control(text: str) -> Option<Control> {
 pub fn control_dir() -> Option<str> needs { std.sys.Env } {
     let .Some(root) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
     if !root.starts_with("/") { return .None }
-    .Some(std.path.join(root, "bloodshot"))
+    .Some(std.path.join(root, "hemoshot"))
 }
 
 /// The right to record. One process has it at a time.

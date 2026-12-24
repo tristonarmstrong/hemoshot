@@ -1,5 +1,5 @@
 /// The `area` command: capture, select, then do the chosen action.
-namespace bloodshot
+namespace hemoshot
 
 /// Copies the pixels inside `r`. `r` has whole numbers and lies inside the image.
 pub fn cut(img: image.Image, r: mark.Rect) -> image.Image {

@@ -160,16 +160,16 @@ priv fn check_files(work: str) needs { std.sys.Fs, std.sys.Process } fails { std
     let dir = "$work/check-files"
     std.sys.Fs.make_dir_all(dir)?
     std.sys.write_text("$dir/a.png", "x")?
-    assert picture_path("$dir/a.bloodshot.json", .Project) == "$dir/a.png"
+    assert picture_path("$dir/a.hemoshot.json", .Project) == "$dir/a.png"
     assert picture_path("$dir/a.png", .Image) == "$dir/a.png"
 
     let path = "$dir/settings.json"
-    assert !apply(.Save { settings: desk.Settings {} }, path, "bloodshot").failed
+    assert !apply(.Save { settings: desk.Settings {} }, path, "hemoshot").failed
     std.sys.write_text(path, "{ broken")?
-    let refused = apply(.Save { settings: desk.Settings {} }, path, "bloodshot")
+    let refused = apply(.Save { settings: desk.Settings {} }, path, "hemoshot")
     assert refused.failed && refused.text != ""
     assert std.sys.Fs.read_text(path)? == "{ broken"
-    assert !apply(.ReplaceBroken { settings: desk.Settings {} }, path, "bloodshot").failed
+    assert !apply(.ReplaceBroken { settings: desk.Settings {} }, path, "hemoshot").failed
     assert desk.load_settings(path).error.is_none()
 
     assert perform(Pick { action: .Open, path: "$dir/a.png" }, desk.Settings {}) { true }.failed

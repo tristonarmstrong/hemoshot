@@ -32,7 +32,7 @@ test "claim, commands and old files" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("reel")?
         defer tmp.close_quiet()
-        let dir = std.path.join(tmp.path(), "bloodshot")
+        let dir = std.path.join(tmp.path(), "hemoshot")
         assert !is_active_in(dir)
         let sent = try send_to(dir, .Stop)
         assert sent is .Err(.NotRecording)

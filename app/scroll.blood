@@ -1,5 +1,5 @@
 /// Scroll capture: the user scrolls the area, and the frames become one tall picture.
-namespace bloodshot
+namespace hemoshot
 
 /// The desktop can skip its dialog with this token. The recorder has its own, because it asks for the pointer too.
 @derive(std.Json) priv struct ScrollMemory { pub token: str = "" }

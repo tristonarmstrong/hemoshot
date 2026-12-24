@@ -182,7 +182,7 @@ export class PointerLog {
             this._shape = 0;
         } else if (this._shapes < MOST_SHAPES) {
             this._shape = ++this._shapes;
-            const work = this._saveShape(this._shape, texture).catch(e => console.warn(`bloodshot: no pointer picture: ${e.message}`));
+            const work = this._saveShape(this._shape, texture).catch(e => console.warn(`hemoshot: no pointer picture: ${e.message}`));
             this._pending.add(work);
             work.finally(() => this._pending.delete(work));
         }

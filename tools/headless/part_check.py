@@ -18,13 +18,13 @@ def core(name, recorder=None, **settings):
     """A copy of the core in its own folder, with a fake recorder or with none."""
     h = base.Home("part-" + name, **settings)
     folder = os.path.join(h.dir, "app"); os.mkdir(folder)
-    shutil.copy2(os.path.join(BUILD, "bloodshot"), folder)
+    shutil.copy2(os.path.join(BUILD, "hemoshot"), folder)
     os.symlink(os.path.join(BUILD, "lib"), os.path.join(folder, "lib"))
     if recorder is not None:
-        path = os.path.join(folder, "bloodshot-recorder")
+        path = os.path.join(folder, "hemoshot-recorder")
         with open(path, "w") as f: f.write('#!/bin/sh\nfor a; do printf "%s|" "$a"; done >> "$HOME/asked"\n' + recorder)
         os.chmod(path, 0o755)
-    base.APP = os.path.join(folder, "bloodshot")
+    base.APP = os.path.join(folder, "hemoshot")
     return h
 
 
@@ -63,8 +63,8 @@ def core_sends_each_request():
 
 @check
 def core_reports_each_failure_once():
-    got = plain(core("told", "echo 'bloodshot: my reason' >&2; exit 1"), "record")
-    assert got.returncode == 1 and got.stderr.count("bloodshot:") == 1 and "my reason" in got.stderr, got.stderr
+    got = plain(core("told", "echo 'hemoshot: my reason' >&2; exit 1"), "record")
+    assert got.returncode == 1 and got.stderr.count("hemoshot:") == 1 and "my reason" in got.stderr, got.stderr
     got = plain(core("old", "exit 3"), "record")
     assert got.returncode == 1 and "another version" in got.stderr, got.stderr
 
@@ -81,7 +81,7 @@ FAKES = {
 @check
 def install_copies_the_extension_and_the_cli_uses_it():
     """A private PREFIX and HOME. The build in build/ must be current."""
-    uuid = "bloodshot@klectr.dev"
+    uuid = "hemoshot@klectr.dev"
     os.makedirs(os.path.join(BUILD, "part-check"), exist_ok=True)
     with tempfile.TemporaryDirectory(dir=os.path.join(BUILD, "part-check")) as top:
         home, prefix, bin = os.path.join(top, "home"), os.path.join(top, "prefix"), os.path.join(top, "bin")
@@ -93,10 +93,10 @@ def install_copies_the_extension_and_the_cli_uses_it():
         env.update(HOME=home, PREFIX=prefix, PATH=bin + ":" + env["PATH"])
         def run(*command): return subprocess.run(command, cwd=base.ROOT, env=env, capture_output=True, text=True, timeout=600)
         got = run("./install.sh")
-        assert got.returncode == 0 and "bloodshot extension install" in got.stdout, got.stderr[-400:]
+        assert got.returncode == 0 and "hemoshot extension install" in got.stdout, got.stderr[-400:]
         installed = os.path.join(home, ".local/share/gnome-shell/extensions", uuid)
         assert not os.path.exists(installed) and not os.path.exists(home + "/enabled"), "install.sh installed the extension"
-        app, program = os.path.join(prefix, "lib/bloodshot"), os.path.join(prefix, "bin/bloodshot")
+        app, program = os.path.join(prefix, "lib/hemoshot"), os.path.join(prefix, "bin/hemoshot")
         assert os.access(app + "/tools/extension.sh", os.X_OK) and os.path.isfile(app + f"/extension/{uuid}/metadata.json")
         def ask(word):
             got = run(program, "extension", word)
@@ -109,7 +109,7 @@ def install_copies_the_extension_and_the_cli_uses_it():
         ask("remove")
         assert not os.path.exists(installed) and uuid not in open(home + "/enabled").read()
         # The program in build/ uses the repository.
-        program = os.path.join(BUILD, "bloodshot")
+        program = os.path.join(BUILD, "hemoshot")
         assert "not installed" in ask("status")
         got = run("./install.sh", "--remove")
         assert got.returncode == 0 and "extension.sh remove" in got.stdout

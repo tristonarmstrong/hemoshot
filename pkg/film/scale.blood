@@ -6,10 +6,10 @@ namespace film
 
 /// The functions of `c/loops.c`. A root provides them with `provide { film.Loops } { ... }`.
 pub shareable extern service Loops {
-    fn mix_rows(src: [u8], stride: u64, weights: [u16], mut out: [u16]) -> i32 = "bloodshot_film_mix_rows"
-    fn mix_columns(row: [u16], first: [u32], weights: [u16], mut out: [u8]) -> i32 = "bloodshot_film_mix_columns"
-    fn add_row(row: [u8], mut sums: [u16]) -> i32 = "bloodshot_film_add_row"
-    fn end_row(sums: [u16], factor: u32, mut out: [u8]) -> i32 = "bloodshot_film_end_row"
+    fn mix_rows(src: [u8], stride: u64, weights: [u16], mut out: [u16]) -> i32 = "hemoshot_film_mix_rows"
+    fn mix_columns(row: [u16], first: [u32], weights: [u16], mut out: [u8]) -> i32 = "hemoshot_film_mix_columns"
+    fn add_row(row: [u8], mut sums: [u16]) -> i32 = "hemoshot_film_add_row"
+    fn end_row(sums: [u16], factor: u32, mut out: [u8]) -> i32 = "hemoshot_film_end_row"
 }
 
 /// A picture of RGBA pixels that this module only reads.

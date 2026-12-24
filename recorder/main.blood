@@ -68,7 +68,7 @@ priv fn record(area: Option<reel.ScreenArea>) needs { film.Loops, std.sys.Host, 
     if kept is .Err(e) { let _ = base.complain(e.message()) }
     if done.warning != "" {
         let _ = base.complain(done.warning)
-        base.notify("bloodshot", done.warning)
+        base.notify("hemoshot", done.warning)
     }
     if done.path == "" { return }
     base.say(done.path)

@@ -1,4 +1,4 @@
-/// GNOME custom keybindings through `gsettings`. Only the bindings of bloodshot change.
+/// GNOME custom keybindings through `gsettings`. Only the bindings of hemoshot change.
 namespace desk
 
 priv const KEY_SCHEMA: str = "org.gnome.settings-daemon.plugins.media-keys"
@@ -16,15 +16,15 @@ priv const KEY_ROOT: str = "/org/gnome/settings-daemon/plugins/media-keys/custom
 
 /// The name of each binding in the desktop settings, the words of its command, and its title.
 priv const ACTIONS: [(str, str, str); 5] = [
-    ("area", "area", "Bloodshot area")
-    ("screen", "screen", "Bloodshot screen")
-    ("record", "record", "Bloodshot record")
-    ("pause", "record pause", "Bloodshot pause recording")
-    ("restart", "record restart", "Bloodshot restart recording")
+    ("area", "area", "Hemoshot area")
+    ("screen", "screen", "Hemoshot screen")
+    ("record", "record", "Hemoshot record")
+    ("pause", "record pause", "Hemoshot pause recording")
+    ("restart", "record restart", "Hemoshot restart recording")
 ]
 
 priv fn our_path(action: str) -> str {
-    "${KEY_ROOT}bloodshot-$action/"
+    "${KEY_ROOT}hemoshot-$action/"
 }
 
 priv fn is_ours(path: str) -> bool {
@@ -126,7 +126,7 @@ priv fn reset_argv(path: str) -> Vec<str> {
 }
 
 /// The commands that install our bindings. `current` is the output of `hotkey_list_argv`.
-/// `program` is the path of the bloodshot binary.
+/// `program` is the path of the hemoshot binary.
 pub fn hotkey_install_argvs(current: str, program: str, keys: Hotkeys) -> Vec<Vec<str>> fails { Error } {
     let list = parse_list(current)?
     let kept: Vec<str> = []

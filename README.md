@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="data/bloodshot.svg" width="128" alt="bloodshot logo">
+<img src="data/hemoshot.svg" width="128" alt="hemoshot logo">
 
-<h1>bloodshot</h1>
+<h1>hemoshot</h1>
 
 <p>Screenshots, annotation and screen recording for GNOME on Wayland.</p>
 
@@ -15,7 +15,7 @@
 <p>
   <a href="#quick-start"><strong>Install</strong></a> ·
   <a href="docs/">Documentation</a> ·
-  <a href="https://github.com/tristonarmstrong/bloodshot/issues">Report a bug</a>
+  <a href="https://github.com/tristonarmstrong/hemoshot/issues">Report a bug</a>
 </p>
 
 <img src="docs/readme/video-editor.webp" width="100%" alt="Video editor with a preview, a side panel and a timeline with a zoom">
@@ -26,7 +26,7 @@
 
 ## About
 
-bloodshot takes screenshots, adds annotations to them, records the screen and edits the recordings.
+hemoshot takes screenshots, adds annotations to them, records the screen and edits the recordings.
 It is for people who use GNOME on Wayland.
 It is written in [Blood](https://github.com/anomalyco/blood).
 It is light and easy to compile: no Rust, Qt, GTK or CMake.
@@ -66,18 +66,18 @@ It is light and easy to compile: no Rust, Qt, GTK or CMake.
 
 ## Quick start
 
-bloodshot has no release download. You build and install it from the source.
+hemoshot has no release download. You build and install it from the source.
 First install the [requirements](#build-from-source).
 
 ```sh
-git clone https://github.com/tristonarmstrong/bloodshot.git
-cd bloodshot
+git clone https://github.com/tristonarmstrong/hemoshot.git
+cd hemoshot
 ./install.sh                  # builds and installs to ~/.local, without sudo
-bloodshot hotkeys install     # adds the GNOME shortcuts
-bloodshot area                # select an area
+hemoshot hotkeys install     # adds the GNOME shortcuts
+hemoshot area                # select an area
 ```
 
-If the shell does not find `bloodshot`, add `~/.local/bin` to your `PATH`.
+If the shell does not find `hemoshot`, add `~/.local/bin` to your `PATH`.
 GNOME can ask for permission at the first capture and the first recording.
 
 ### Shortcuts
@@ -96,39 +96,39 @@ You can change the shortcuts in the settings.
 
 | Command | Function |
 |---|---|
-| `bloodshot area [--delay N]` | Select an area. Then copy, save, edit, read the text, record or scroll. |
-| `bloodshot screen [--delay N]` | Capture all monitors |
-| `bloodshot scroll` | Select an area, scroll it and get one tall picture |
-| `bloodshot window` | Select a window in the desktop dialog |
-| `bloodshot edit [FILE]` | Annotate a picture or open a project |
-| `bloodshot record` | Record. A second `record` stops the recording. |
-| `bloodshot record stop\|pause\|restart\|discard` | Control the recording |
-| `bloodshot video [FILE]` | Edit and export a video |
-| `bloodshot text FILE`, `bloodshot qr FILE` | Print the text or the QR codes |
-| `bloodshot history`, `bloodshot settings` | Open the history or the settings |
-| `bloodshot hotkeys install\|remove` | Add or remove the GNOME shortcuts |
-| `bloodshot extension install\|remove\|status` | Add, remove or show the GNOME extension |
+| `hemoshot area [--delay N]` | Select an area. Then copy, save, edit, read the text, record or scroll. |
+| `hemoshot screen [--delay N]` | Capture all monitors |
+| `hemoshot scroll` | Select an area, scroll it and get one tall picture |
+| `hemoshot window` | Select a window in the desktop dialog |
+| `hemoshot edit [FILE]` | Annotate a picture or open a project |
+| `hemoshot record` | Record. A second `record` stops the recording. |
+| `hemoshot record stop\|pause\|restart\|discard` | Control the recording |
+| `hemoshot video [FILE]` | Edit and export a video |
+| `hemoshot text FILE`, `hemoshot qr FILE` | Print the text or the QR codes |
+| `hemoshot history`, `hemoshot settings` | Open the history or the settings |
+| `hemoshot hotkeys install\|remove` | Add or remove the GNOME shortcuts |
+| `hemoshot extension install\|remove\|status` | Add, remove or show the GNOME extension |
 
 ### GNOME extension
 
 The extension is optional and needs GNOME Shell 51. It gives two things:
 
-- **Editable pointer.** bloodshot saves the pointer and the clicks apart from the picture. You change them in the video editor. The pointer shows in the exported video.
+- **Editable pointer.** hemoshot saves the pointer and the clicks apart from the picture. You change them in the video editor. The pointer shows in the exported video.
 - **Menu in the top bar.** It shows while you record. A setting keeps it there all the time.
 
 ```sh
-bloodshot extension install
+hemoshot extension install
 ```
 
 Then log out and log in again. The extension never reads the keyboard.
 Without the extension, the pointer is always in the picture.
 
-The pointer data is in `~/.local/share/bloodshot/pointer`. It stays with its video after a new name or a move.
-When a recording starts, bloodshot removes data that is more than 90 days old and has no video.
+The pointer data is in `~/.local/share/hemoshot/pointer`. It stays with its video after a new name or a move.
+When a recording starts, hemoshot removes data that is more than 90 days old and has no video.
 
 ### Optional programs
 
-bloodshot starts these programs when you use the function:
+hemoshot starts these programs when you use the function:
 
 | Function | Program |
 |---|---|
@@ -143,11 +143,11 @@ bloodshot starts these programs when you use the function:
 ### Remove
 
 ```sh
-./install.sh --remove             # removes bloodshot; your pictures and settings stay
+./install.sh --remove             # removes hemoshot; your pictures and settings stay
 ./install.sh --remove recorder    # removes only the recorder
 ```
 
-Run `bloodshot extension remove` before you remove bloodshot, if you installed the extension.
+Run `hemoshot extension remove` before you remove hemoshot, if you installed the extension.
 
 ## Build from source
 
@@ -167,7 +167,7 @@ It downloads one prebuilt library, `wgpu-native`, and checks its checksum.
 ./build.sh recorder
 ```
 
-bloodshot is one app. Its two parts build separately, so each build stays small:
+hemoshot is one app. Its two parts build separately, so each build stays small:
 
 | Part | Content | Time from an empty cache | Peak memory |
 |---|---|---|---|
@@ -178,7 +178,7 @@ We measured this on an Apple M1 Pro computer that runs Linux. A later build is f
 
 The core works without the recorder. Then it hides the recording functions.
 Use `./install.sh core` or `./install.sh recorder` to install one part. The recorder needs the core.
-After you add or remove the recorder, run `bloodshot hotkeys install` again.
+After you add or remove the recorder, run `hemoshot hotkeys install` again.
 
 ## FAQ
 
@@ -186,21 +186,21 @@ After you add or remove the recorder, run `bloodshot hotkeys install` again.
 <summary>The extension does not work after the installation. Why?</summary>
 
 GNOME finds a new extension only after a login. Log out and log in again.
-Run `bloodshot extension status` to see its state.
+Run `hemoshot extension status` to see its state.
 
 </details>
 
 <details>
 <summary>Why does my video have no pointer data?</summary>
 
-bloodshot saves pointer data only for its own recordings, and only with the GNOME extension.
+hemoshot saves pointer data only for its own recordings, and only with the GNOME extension.
 
 </details>
 
 <details>
 <summary>Which window gives the pointer data when two windows have the same size?</summary>
 
-bloodshot takes the window of that size that you used last.
+hemoshot takes the window of that size that you used last.
 
 </details>
 
@@ -215,7 +215,7 @@ bloodshot takes the window of that size that you used last.
 
 ## Contributing
 
-Report bugs and ideas in [Issues](https://github.com/tristonarmstrong/bloodshot/issues).
+Report bugs and ideas in [Issues](https://github.com/tristonarmstrong/hemoshot/issues).
 Read [docs/spec.md](docs/spec.md) for the scope and [docs/architecture.md](docs/architecture.md) for the packages and the tests.
 Run the tests of the package that you change. Use `tools/b`, which limits the memory of Blood:
 
@@ -231,4 +231,4 @@ tools/lab-test pkg/reel/
 
 ## License
 
-bloodshot has no license file yet. The copied Blood packages keep their [MIT license](pkg/ui/LICENSE-blood).
+hemoshot has no license file yet. The copied Blood packages keep their [MIT license](pkg/ui/LICENSE-blood).

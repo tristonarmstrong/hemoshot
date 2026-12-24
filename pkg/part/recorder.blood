@@ -5,7 +5,7 @@ namespace part
 @derive(Copy, Eq) pub enum Error {
     /// The part is not installed.
     Missing
-    /// The part is from another version of bloodshot.
+    /// The part is from another version of hemoshot.
     OtherVersion
     /// The part failed. It already told the user the reason.
     Told
@@ -13,8 +13,8 @@ namespace part
 
 pub fn Error.message(e: Error) -> str {
     match e {
-        .Missing => "the recorder is not installed. In the bloodshot folder, run: ./install.sh recorder"
-        .OtherVersion => "the recorder is from another version. In the bloodshot folder, run: ./install.sh"
+        .Missing => "the recorder is not installed. In the hemoshot folder, run: ./install.sh recorder"
+        .OtherVersion => "the recorder is from another version. In the hemoshot folder, run: ./install.sh"
         .Told => "the recorder stopped with an error"
     }
 }

@@ -3,7 +3,7 @@ namespace desk
 
 priv const IMAGE_EXTENSIONS: [str; 4] = ["png", "jpg", "jpeg", "webp"]
 priv const VIDEO_EXTENSIONS: [str; 4] = ["mp4", "webm", "gif", "mkv"]
-priv const PROJECT_SUFFIX: str = ".bloodshot.json"
+priv const PROJECT_SUFFIX: str = ".hemoshot.json"
 
 /// The image in the given format. JPEG puts transparent pixels on white. WebP is lossless.
 pub fn encode_image(img: image.Image, format: ImageFormat, quality: u32) -> Vec<u8> fails { Error } {
@@ -51,7 +51,7 @@ pub fn make_folder(dir: str) needs { std.sys.Fs } fails { Error } {
 pub fn save_image(img: image.Image, dir: str, stem: str, format: ImageFormat, quality: u32) -> str needs { std.sys.Fs } fails { Error } {
     let bytes = encode_image(img, format, quality)?
     make_folder(dir)?
-    let taken: Vec<str> = ["png", "jpg", "jpeg", "webp", "bloodshot.json"]
+    let taken: Vec<str> = ["png", "jpg", "jpeg", "webp", "hemoshot.json"]
     let name = free_stem(dir, safe_name(stem), taken.view_of())
     let path = std.path.join(dir, "$name.${format.extension()}")
     write_new(path, bytes.view_of())?
@@ -71,7 +71,7 @@ pub fn load_image(path: str) -> image.Image needs { std.sys.Fs } fails { Error }
     try {
         image.decode(bytes.view_of(), image.Caps.default())?
     } catch {
-        _ => fail .File { path: path.clone(), message: "not an image that bloodshot can read" }
+        _ => fail .File { path: path.clone(), message: "not an image that hemoshot can read" }
     }
 }
 
@@ -98,7 +98,7 @@ priv fn strip_extension(path: str) -> str {
     path.clone()
 }
 
-/// `NAME.png` and `NAME.bloodshot.json` both give `NAME.bloodshot.json`.
+/// `NAME.png` and `NAME.hemoshot.json` both give `NAME.hemoshot.json`.
 pub fn project_path(image_path: str) -> str {
     if image_path.ends_with(PROJECT_SUFFIX) { return image_path.clone() }
     "${strip_extension(image_path)}$PROJECT_SUFFIX"
@@ -112,9 +112,9 @@ pub fn load_project(path: str) -> Project needs { std.sys.Fs } fails { Error } {
     let p: Project = try {
         std.json.decode<Project>(text)?
     } catch {
-        std.json.Bad { .. } => fail .File { path: path.clone(), message: "not a bloodshot project" }
+        std.json.Bad { .. } => fail .File { path: path.clone(), message: "not a hemoshot project" }
     }
-    if p.version != 1 || p.image == "" { fail .File { path: path.clone(), message: "not a bloodshot project" } }
+    if p.version != 1 || p.image == "" { fail .File { path: path.clone(), message: "not a hemoshot project" } }
     p
 }
 

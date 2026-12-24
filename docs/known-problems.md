@@ -2,7 +2,7 @@
 
 ## To correct
 
-- Choose a license for bloodshot, and add the `LICENSE` file. The README says now that there is none.
+- Choose a license for hemoshot, and add the `LICENSE` file. The README says now that there is none.
 
 ## Corrected on 2026-12-24, to confirm by the user
 

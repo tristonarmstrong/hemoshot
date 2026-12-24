@@ -1,5 +1,5 @@
 /// The `history` and `settings` commands.
-namespace bloodshot
+namespace hemoshot
 
 /// Shows the history window until the user closes it. "Open" shows the file, then the window comes back.
 priv fn history() needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {

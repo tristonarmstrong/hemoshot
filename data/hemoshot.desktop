@@ -1,25 +1,25 @@
 [Desktop Entry]
 Type=Application
-Name=bloodshot
+Name=hemoshot
 Comment=Screenshots, annotation, and screen recording
-Exec=bloodshot history
-Icon=bloodshot
+Exec=hemoshot history
+Icon=hemoshot
 Categories=Graphics;
 Keywords=screenshot;capture;record;annotate;
 Actions=area;screen;record;settings;
 
 [Desktop Action area]
 Name=Select an Area
-Exec=bloodshot area
+Exec=hemoshot area
 
 [Desktop Action screen]
 Name=Capture the Screen
-Exec=bloodshot screen
+Exec=hemoshot screen
 
 [Desktop Action record]
 Name=Record the Screen
-Exec=bloodshot record
+Exec=hemoshot record
 
 [Desktop Action settings]
 Name=Settings
-Exec=bloodshot settings
+Exec=hemoshot settings

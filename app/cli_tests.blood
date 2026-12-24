@@ -1,4 +1,4 @@
-namespace bloodshot
+namespace hemoshot
 
 test "commands parse" {
     assert parse([]) == Command.Help

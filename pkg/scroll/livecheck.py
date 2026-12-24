@@ -65,7 +65,7 @@ def page_window():
     from gi.repository import GLib, Gtk
     head, page, foot = surfaces()
     state = {"offset": 0}
-    app = Gtk.Application(application_id="test.bloodshot.Page")
+    app = Gtk.Application(application_id="test.hemoshot.Page")
 
     def activate(app):
         win = Gtk.ApplicationWindow(application=app, title="Page")
@@ -93,7 +93,7 @@ def inner(out, area, stop):
             time.sleep(4)
             open(out + ".stop", "w").close()
         print("probe exit", probe.wait(30), flush=True)
-        folder = os.path.join(os.environ["XDG_RUNTIME_DIR"], "bloodshot")
+        folder = os.path.join(os.environ["XDG_RUNTIME_DIR"], "hemoshot")
         print("files left", sorted(os.listdir(folder)), flush=True)
         print("writers left", sum(1 for _ in subprocess.run(["pgrep", "-f", "multifilesink location=" + folder],
               capture_output=True, text=True).stdout.split()), flush=True)

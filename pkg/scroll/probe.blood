@@ -60,7 +60,7 @@ pub fn main() -> u8 needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, s
         bench()
         return 0
     }
-    if mode != "capture" || args.len() < 8 || std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+    if mode != "capture" || args.len() < 8 || std.sys.Env.var("HEMOSHOT_MOCK") is .None {
         say("use: bench, or capture OUT.png X Y W H SCREEN_W SCREEN_H inside tools/headless/live.sh")
         return 2
     }

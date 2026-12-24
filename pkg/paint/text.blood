@@ -3,10 +3,10 @@ namespace paint
 
 /// The FreeType functions of `c/glyph.c`. A root provides them with `provide { paint.Glyphs } { ... }`.
 pub extern service Glyphs {
-    fn metrics(mut out: [f32]) -> i32 = "bloodshot_glyph_metrics"
-    fn advance(cp: u32) -> f32 = "bloodshot_glyph_advance"
-    fn draw(cp: u32, size: f32, dx: f32, dy: f32, mut box: [i32], mut out: [u8]) -> u64 = "bloodshot_glyph_draw"
-    fn hide(on: i32) = "bloodshot_glyph_hide"
+    fn metrics(mut out: [f32]) -> i32 = "hemoshot_glyph_metrics"
+    fn advance(cp: u32) -> f32 = "hemoshot_glyph_advance"
+    fn draw(cp: u32, size: f32, dx: f32, dy: f32, mut box: [i32], mut out: [u8]) -> u64 = "hemoshot_glyph_draw"
+    fn hide(on: i32) = "hemoshot_glyph_hide"
 }
 
 /// The size of a text block in source pixels. `ascent` is from the top of a line to its baseline.

@@ -6,12 +6,12 @@ One app with two parts. Small packages with one owner each. Read `docs/spec.md` 
 
 | Part | Program | Own packages |
 |---|---|---|
-| core | `bloodshot` | `app`, `mark`, `paint`, `pick`, `editor`, `scroll`, `shelf` |
-| recorder | `bloodshot-recorder` | `recorder`, `reel` |
+| core | `hemoshot` | `app`, `mark`, `paint`, `pick`, `editor`, `scroll`, `shelf` |
+| recorder | `hemoshot-recorder` | `recorder`, `reel` |
 
 Both use `ui`, `image`, `desk`, `bus`, `base` and `part`.
 
-- The user knows only `bloodshot`. It starts `bloodshot-recorder` from its own folder, and waits for it.
+- The user knows only `hemoshot`. It starts `hemoshot-recorder` from its own folder, and waits for it.
 - `pkg/part` is the adapter. `part.Request` is the contract: record, control, or open a video. `part.Recorder` is the
   service that the core calls. `part.Program` is the layer behind it, which runs the program. Another recorder needs only
   another layer, or another program that reads the same request.
@@ -55,11 +55,11 @@ Rules:
 
 ## The GNOME extension
 
-`extension/bloodshot@klectr.dev` gives the pointer and the clicks, and it has the menu in the top bar.
+`extension/hemoshot@klectr.dev` gives the pointer and the clicks, and it has the menu in the top bar.
 `pkg/bus/shell.blood` calls it. `pkg/reel/pointer.blood` makes the data fit the video. `pkg/desk/pointer_store.blood` keeps it.
 
 - `tools/extension.sh install|remove|status` installs it for the user. It is the only installer.
-- `pkg/desk/extension.blood` runs that script for `bloodshot extension` and for the button in the settings.
+- `pkg/desk/extension.blood` runs that script for `hemoshot extension` and for the button in the settings.
   It uses only `tools/extension.sh` beside the program, or the one of the repository for a program in `build/`.
 - `install.sh` copies the script and `extension/` beside the programs. It does not install the extension.
 - Limits: GNOME Shell 51 only. No pointer data for a window when two windows have the same size. Not at the lock screen.
@@ -107,7 +107,7 @@ Rules:
 It runs inside the mock portal, so it never touches the real desktop:
 
     tools/mock-portal/run.py ok tools/headless/drive.py --size 1280x720 \
-      "wait 1.5, move 200 100, down, move 600 400, up, wait 0.3, key s" -- build/bloodshot area
+      "wait 1.5, move 200 100, down, move 600 400, up, wait 0.3, key s" -- build/hemoshot area
 
 Set `HOME`, `LD_LIBRARY_PATH`, and a fake `wl-copy` in `PATH` first. The program can save files and copy.
 
@@ -129,21 +129,21 @@ Set `HOME`, `LD_LIBRARY_PATH`, and a fake `wl-copy` in `PATH` first. The program
 - `source.blood` starts the decoders, one for each part of the output, and the next one early. The player and the export use it.
   `sound_plan.blood` makes the sound graph for both.
 - `render_export.blood` exports with the renderer. A project that is only a trim, a crop and one speed uses one direct `ffmpeg` command.
-- `cutter_save.blood` saves the edits. The files are in `$XDG_DATA_HOME/bloodshot/edits`, and `desk` can list and delete them.
+- `cutter_save.blood` saves the edits. The files are in `$XDG_DATA_HOME/hemoshot/edits`, and `desk` can list and delete them.
 - A new page of the side panel: a name in `tabs` (`cutter.blood`), a value in `Change` (`cutter_edit.blood`), a function in `side_draw.blood`.
 - A new lane: its height in `line_h` (`lane.blood`), a function in `line_draw.blood`, a value in `Hit` and in `Drag`.
 - `Tab` has the pages of the side panel. `side_draw.blood` has Edit and Sound, and each other page has its own file: `frame_page`, `zoom_page`, `hide_page` and `pointer_page`. `swatch.blood` and `knobs.blood` have the controls.
 - `stage.blood` tells what the picture shows. For a crop, for the place of a zoom and on the page Hide, it is the full recording without its frame and its zooms.
 - `CutterState.set_track(track, apart)` takes the pointer data. `load_track` in `track_source.blood` gives it when a video opens. `apart` is true if the picture has no pointer.
-- `book.blood` keeps the presets and the last background pictures in `$XDG_DATA_HOME/bloodshot/looks.json`. The preset for new recordings is the start of a new project. Saved edits win over it.
+- `book.blood` keeps the presets and the last background pictures in `$XDG_DATA_HOME/hemoshot/looks.json`. The preset for new recordings is the start of a new project. Saved edits win over it.
 - Tests: `tools/lab-test pkg/reel/` (it runs each test on the engine that works), `python3 pkg/reel/check.py cut_`, and `python3 tools/headless/export_check.py`.
 
 ## Live recording test
 
 `python3 tools/headless/record_check.py` runs the app in a private headless desktop with a real PipeWire screen cast.
 It records MP4 and WebM, with a pause, an area, and sound, and it reads each video with `ffprobe`. It also checks the
-recording options. A fake `gsettings` keeps the settings of the user safe. `BLOODSHOT_FREE_FILE` takes the place of the
-free disk space, and `BLOODSHOT_ENCODER=software` forces the software video encoder.
+recording options. A fake `gsettings` keeps the settings of the user safe. `HEMOSHOT_FREE_FILE` takes the place of the
+free disk space, and `HEMOSHOT_ENCODER=software` forces the software video encoder.
 `tools/headless/live.sh` hides `/dev/snd` with `bwrap`. Always use it for sound tests: a private PipeWire server without
 this block can load the user's configuration and open the real speakers.
 
@@ -156,7 +156,7 @@ and starts them at each pause.
   stream of the program to it. The program also plays on its usual speaker. Without a stream, the hub gives silence.
 - `pw-cli` tells about new streams at once. `AppSound` also looks at the full list two times each second.
 - PipeWire removes the hub and the links when `pw-cli` ends, and `pw-cli` dies with the recorder (`setpriv --pdeathsig`).
-- The hub has the media class `Bloodshot/Hub`. So the session manager and the desktop do not see a new speaker. It has the lowest
+- The hub has the media class `Hemoshot/Hub`. So the session manager and the desktop do not see a new speaker. It has the lowest
   driver priority, so the real speaker sets the speed.
 - A GStreamer source without a link stops the full pipeline. So `AppSound.open` fails if there is no hub, before the recording starts.
 - If `pw-cli` dies, the recorder starts it again, and a sentence at the end tells about the gap.

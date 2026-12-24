@@ -125,10 +125,10 @@ static FT_Face find(uint32_t cp, FT_UInt *glyph) {
     return faces[0];
 }
 
-void bloodshot_glyph_hide(int32_t on) { hidden = on != 0; }
+void hemoshot_glyph_hide(int32_t on) { hidden = on != 0; }
 
 // The first face, for one em: ascent, descent (positive) and line step. Returns 0 without a font.
-int32_t bloodshot_glyph_metrics(float *out, size_t n) {
+int32_t hemoshot_glyph_metrics(float *out, size_t n) {
     if (n < 3) return 0;
     pthread_mutex_lock(&lock);
     bool ok = ready();
@@ -143,7 +143,7 @@ int32_t bloodshot_glyph_metrics(float *out, size_t n) {
 }
 
 // The advance for one em, without hinting. Returns 0 without a font.
-float bloodshot_glyph_advance(uint32_t cp) {
+float hemoshot_glyph_advance(uint32_t cp) {
     pthread_mutex_lock(&lock);
     float out = 0;
     if (ready()) {
@@ -159,7 +159,7 @@ float bloodshot_glyph_advance(uint32_t cp) {
 // Coverage of one glyph at `size` pixels per em, moved right and down by `dx` and `dy` pixels (0 to 1).
 // `box` gets left, top (y down, from the baseline), width and height.
 // Returns the byte count. If `cap` is too small, `out` does not change.
-uint64_t bloodshot_glyph_draw(uint32_t cp, float size, float dx, float dy, int32_t *box, size_t box_n, uint8_t *out, size_t cap) {
+uint64_t hemoshot_glyph_draw(uint32_t cp, float size, float dx, float dy, int32_t *box, size_t box_n, uint8_t *out, size_t cap) {
     if (box_n < 4) return 0;
     memset(box, 0, 4 * sizeof *box);
     if (!(size >= 0.5f && size <= 4000.0f)) return 0;

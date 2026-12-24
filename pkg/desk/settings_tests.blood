@@ -15,7 +15,7 @@ test "settings: missing, save, load, mode, broken" {
         let tmp = std.r#test.TempDir.with_prefix("desk")?
         let dir = tmp.path().clone()
         defer tmp.close_quiet()
-        let path = "$dir/bloodshot/settings.json"
+        let path = "$dir/hemoshot/settings.json"
 
         let none = load_settings(path)
         assert none.error.is_none()
@@ -27,7 +27,7 @@ test "settings: missing, save, load, mode, broken" {
         assert back.error.is_none()
         assert back.settings == s
         assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
-        assert std.sys.Fs.list("$dir/bloodshot")?.len() == 1
+        assert std.sys.Fs.list("$dir/hemoshot")?.len() == 1
         // A second save replaces the good file.
         save_settings(path, Settings {})?
         assert load_settings(path).settings == Settings {}
@@ -60,12 +60,12 @@ test "settings keep the shortcuts" {
 
 test "names from a template" {
     let at = Stamp { year: 2026, month: 3, day: 7, hour: 9, minute: 5, second: 1 }
-    assert expand_template("bloodshot-{date}-{time}", at) == "bloodshot-2026-03-07-09-05-01"
+    assert expand_template("hemoshot-{date}-{time}", at) == "hemoshot-2026-03-07-09-05-01"
     assert expand_template("{year}{month}{day}_{hour}{minute}{second}", at) == "20260307_090501"
     assert safe_name("../../etc/passwd") == "etc-passwd"
     assert safe_name("-rf a:b?\n") == "rf a-b--"
-    assert safe_name("...") == "bloodshot"
-    assert safe_name("") == "bloodshot"
+    assert safe_name("...") == "hemoshot"
+    assert safe_name("") == "hemoshot"
     let long = ""
     for _ in 0..200 { long.push("é") }
     assert safe_name(long).len() <= 180

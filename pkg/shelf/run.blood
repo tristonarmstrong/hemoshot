@@ -102,7 +102,7 @@ priv fn rescan(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, fo
 priv fn history_turn(mut r: ui.app.Runner<ui.app.Main, HistoryMsg>, mut s: History, turn: u64) -> bool needs { ui.WindowHost } {
     r.next(mut s,
         { s, mut sh =>
-            sh.window_with(ui.app.MAIN, "Bloodshot history", ui.app.WindowSpec {
+            sh.window_with(ui.app.MAIN, "Hemoshot history", ui.app.WindowSpec {
                 kind: .Standard {
                     initial_size: ui.app.Size { w: 1040.0, h: 700.0 }
                     min: .Some(ui.app.Size { w: WINDOW_MIN_W, h: WINDOW_MIN_H })
@@ -251,7 +251,7 @@ pub fn drive_settings(mut r: ui.app.Runner<ui.app.Main, PrefsMsg>, mut s: Prefs,
     r.set_idle_wait_ms(2000)
     while r.next(mut s,
         { s, mut sh =>
-            sh.window_with(ui.app.MAIN, "Bloodshot settings", ui.app.WindowSpec {
+            sh.window_with(ui.app.MAIN, "Hemoshot settings", ui.app.WindowSpec {
                 kind: .Standard {
                     initial_size: ui.app.Size { w: 820.0, h: 640.0 }
                     min: .Some(ui.app.Size { w: WINDOW_MIN_W, h: WINDOW_MIN_H })

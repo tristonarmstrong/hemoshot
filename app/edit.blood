@@ -1,5 +1,5 @@
 /// The `edit` command: the editor window, and the work that it asks for.
-namespace bloodshot
+namespace hemoshot
 
 /// The files behind the picture in the editor.
 priv struct Desk {
@@ -27,7 +27,7 @@ priv fn stem_of(path: str) -> str {
     name[0..name.len() - parts[parts.len() - 1].len() - 1].clone()
 }
 
-priv fn is_project(path: str) -> bool { path.ends_with(".bloodshot.json") }
+priv fn is_project(path: str) -> bool { path.ends_with(".hemoshot.json") }
 
 /// Reads a picture or a project into the editor.
 priv fn open_file(mut s: editor.State, mut d: Desk, path: str) needs { std.sys.Host } fails { desk.Error } {
@@ -79,7 +79,7 @@ priv fn go_on(mut ed: editor.Editor) -> bool needs { ui.WindowHost, paint.Glyphs
 priv fn upload(mut ed: editor.Editor, d: Desk) -> Option<str> needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { desk.Error } {
     let png = exported_png(ed.s)?
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    let path = desk.free_path(dir, "bloodshot-upload", "png")
+    let path = desk.free_path(dir, "hemoshot-upload", "png")
     desk.write_new(path, png)?
     ed.r.set_idle_wait_ms(1)
     let got = try desk.upload_file_watched(d.settings.upload_url, d.settings.upload_token, path) { go_on(mut ed) }
@@ -136,7 +136,7 @@ priv fn do_job(mut ed: editor.Editor, mut d: Desk, job: editor.Job) -> Option<st
             if d.original == "" { d.original = store(ed.s.image, d.settings)? }
             let target = if d.project != "" { d.project.clone() } else {
                 // Another picture, or an earlier session, can have a project with this name.
-                desk.free_path(std.path.parent(d.original) ?? ".", stem_of(d.original), "bloodshot.json")
+                desk.free_path(std.path.parent(d.original) ?? ".", stem_of(d.original), "hemoshot.json")
             }
             let path = desk.save_project(target, d.original, std.json.encode(ed.s.scene))?
             d.project = path.clone()
@@ -144,11 +144,11 @@ priv fn do_job(mut ed: editor.Editor, mut d: Desk, job: editor.Job) -> Option<st
         }
         .OpenImage | .OpenProject => {
             let project = job == .OpenProject
-            let patterns: Vec<str> = if project { ["*.bloodshot.json"] } else { PICTURES.to_vec() }
+            let patterns: Vec<str> = if project { ["*.hemoshot.json"] } else { PICTURES.to_vec() }
             let ask = bus.FileAsk {
                 title: if project { "Open a project" } else { "Open a picture" }
                 folder: desk.save_folder(d.settings)
-                filter: if project { "bloodshot projects" } else { "Pictures" }
+                filter: if project { "hemoshot projects" } else { "Pictures" }
                 patterns
             }
             let .Some(path) = choose(mut ed, ask)? else { return .None }

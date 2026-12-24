@@ -1,9 +1,9 @@
-/// The core of bloodshot: the command line and all functions for pictures.
+/// The core of hemoshot: the command line and all functions for pictures.
 /// It must not depend on `reel` or `recorder`. It asks the recorder part through `part`.
 Package {
-    name: "bloodshot"
+    name: "hemoshot"
     version: "0.1.0"
-    entry: "bloodshot.main"
+    entry: "hemoshot.main"
     caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Tty, .Random]
     deps: [
         Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }

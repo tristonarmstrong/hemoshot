@@ -88,7 +88,7 @@ priv fn fill_folder(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio
     make_dir("$dir/empty")
     for i in 0..14u32 {
         let d = if i < 10 { "0$i" } else { "$i" }
-        shot("$dir/pics", "bloodshot-2026-12-$d-09-15-00.png", 1280, 720, i)
+        shot("$dir/pics", "hemoshot-2026-12-$d-09-15-00.png", 1280, 720, i)
     }
     shot("$dir/pics", "tall-sidebar.png", 420, 900, 2)
     shot("$dir/pics", "tiny-button.png", 160, 48, 3)
@@ -185,8 +185,8 @@ priv fn settings_options(dir: str) -> shelf.SettingsOptions {
         settings: desk.Settings { format: .Jpeg, upload_url: "http://files.example.org", upload_token: "0123456789abcdef", hotkey_record: "<Control><Shift>4" }
         languages: ["eng", "deu", "fra", "spa", "ita", "por", "nld", "swe", "pol", "ces", "rus", "ukr", "jpn", "chi_sim", "chi_tra", "kor"]
         now: desk.Stamp { year: 2026, month: 12, day: 23, hour: 14, minute: 3, second: 9 }
-        default_save_dir: "/home/sam/Pictures/bloodshot"
-        default_record_dir: "/home/sam/Videos/bloodshot"
+        default_save_dir: "/home/sam/Pictures/hemoshot"
+        default_record_dir: "/home/sam/Videos/hemoshot"
     }
 }
 
@@ -255,7 +255,7 @@ priv fn settings_shots(dir: str) needs { ui.WindowHost, std.sys.Stdio } {
         .Shot { n: 11 },
     ], names, false)
     let bad = settings_options(dir)
-    bad.load_error = .Some("/home/sam/.config/bloodshot/settings.json: not a valid settings file")
+    bad.load_error = .Some("/home/sam/.config/hemoshot/settings.json: not a valid settings file")
     play_settings(dir, bad, [.Shot { n: 8 }], names, false)
 }
 

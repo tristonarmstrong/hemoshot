@@ -1,1 +1,1 @@
-int bloodshot_testlib(void) { return 1; }
+int hemoshot_testlib(void) { return 1; }

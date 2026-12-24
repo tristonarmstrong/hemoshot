@@ -29,7 +29,7 @@ priv fn run(args: Vec<str>) -> str needs { bus.Sys } fails { bus.Error } {
         return "Screenshot ${bus.portal_version("Screenshot")?} ScreenCast ${bus.portal_version("ScreenCast")?}\n"
     }
     // The other commands open dialogs on a real desktop, so they need the mock.
-    if std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+    if std.sys.Env.var("HEMOSHOT_MOCK") is .None {
         fail .Denied("run this command through tools/mock-portal/run.py")
     }
     let limit = std.num.parse_u64(std.sys.Env.var("PROBE_TIMEOUT_MS") ?? "") catch { std.Malformed { .. } | std.Overflow { .. } => 5000 }

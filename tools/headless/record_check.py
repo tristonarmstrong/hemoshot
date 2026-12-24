@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """The full recording path on a real screen cast: tools/headless/record_check.py [NAME...]
 
-It starts `build/bloodshot record` in tools/headless/live.sh, presses Start, and uses
-`bloodshot record pause` and `stop`. Then it reads the video with ffprobe.
+It starts `build/hemoshot record` in tools/headless/live.sh, presses Start, and uses
+`hemoshot record pause` and `stop`. Then it reads the video with ffprobe.
 """
 import json, os, re, shutil, subprocess, sys, time
 from suite import no_gpu_memory, run_cases
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-APP = os.environ.get("BLOODSHOT_APP") or os.path.join(ROOT, "build", "bloodshot")
+APP = os.environ.get("HEMOSHOT_APP") or os.path.join(ROOT, "build", "hemoshot")
 WORK = os.path.join(ROOT, "build", "record-check")
 #        settings, area command, steps of the inner run, seconds of video
 CASES = {
@@ -69,7 +69,7 @@ CASES = {
 
 
 # The window can be late under load. So the key comes again until the recording takes its lock.
-PRESS = "until Return bloodshot/record.lock"
+PRESS = "until Return hemoshot/record.lock"
 START = f"wait 3.5, {PRESS}, wait 2"
 STEPS = {"restart": f"wait 3.5, {PRESS}, wait 14", "area": f"wait 3, move 300 150, down, move 980 580, up, wait 0.5, key r, wait 2, {PRESS}, wait 2",
          # A place where the video is one color without the pointer.
@@ -101,7 +101,7 @@ def show_graph():
         default = default or re.search(r'"name":\s*"([^"]*)"', subprocess.run(["pw-metadata", "0", "default.audio.sink"], capture_output=True, text=True).stdout)
     on_speaker = links.partition("speaker:playback_FL")[2].partition("speaker:")[0].count("Loud App:")
     parts = sum(f.count(".part") and not f.endswith(".log") for _, _, fs in os.walk(os.environ["HOME"] + "/Videos") for f in fs)
-    print(f"graph hub={'bloodshot-hub' in nodes} default={default and default[1]} on-speaker={on_speaker} parts={parts}", flush=True)
+    print(f"graph hub={'hemoshot-hub' in nodes} default={default and default[1]} on-speaker={on_speaker} parts={parts}", flush=True)
 
 
 def inner(name):
@@ -153,7 +153,7 @@ def inner(name):
             if word == "kill-helper": subprocess.run(["pkill", "-KILL", "-x", "pw-cli"]); continue
             if word == "graph": show_graph(); continue
             if word == "fill":
-                with open(os.environ["BLOODSHOT_FREE_FILE"], "w") as f: f.write("100\n")
+                with open(os.environ["HEMOSHOT_FREE_FILE"], "w") as f: f.write("100\n")
                 continue
             if word == "argv":
                 for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -245,16 +245,16 @@ def outer(name):
     settings, _, _, seconds = CASES[name]
     home = os.path.join(WORK, name)
     shutil.rmtree(home, ignore_errors=True)
-    os.makedirs(os.path.join(home, ".config", "bloodshot"))
-    os.makedirs(os.path.join(home, ".local", "state", "bloodshot"))
-    json.dump({"after_edit": False, **settings}, open(os.path.join(home, ".config", "bloodshot", "settings.json"), "w"))
-    json.dump({"token": "", "window": name == "window", "countdown": 3 if name == "restart" else 0}, open(os.path.join(home, ".local", "state", "bloodshot", "recorder.json"), "w"))
+    os.makedirs(os.path.join(home, ".config", "hemoshot"))
+    os.makedirs(os.path.join(home, ".local", "state", "hemoshot"))
+    json.dump({"after_edit": False, **settings}, open(os.path.join(home, ".config", "hemoshot", "settings.json"), "w"))
+    json.dump({"token": "", "window": name == "window", "countdown": 3 if name == "restart" else 0}, open(os.path.join(home, ".local", "state", "hemoshot", "recorder.json"), "w"))
     env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home + "/.config", XDG_STATE_HOME=home + "/.local/state",
                LD_LIBRARY_PATH=os.path.join(ROOT, "build", "lib"), PATH=home + "/bin:" + os.environ["PATH"],
-               BLOODSHOT_FREE_FILE=home + "/free")
+               HEMOSHOT_FREE_FILE=home + "/free")
     if name == "encoder-falls-back":
         version = subprocess.run(["gst-launch-1.0", "--version"], capture_output=True, text=True).stdout.splitlines()[0].strip()
-        with open(home + "/.local/state/bloodshot/encoder", "w") as f: f.write(version + "\nnvh264enc\n9000000000\n")
+        with open(home + "/.local/state/hemoshot/encoder", "w") as f: f.write(version + "\nnvh264enc\n9000000000\n")
     # A fake gsettings, so that no setting of the user changes. It writes each value that it gets.
     os.makedirs(home + "/bin")
     with open(home + "/bin/gsettings", "w") as f:
@@ -263,7 +263,7 @@ def outer(name):
     with open(home + "/banners", "w") as f: f.write("true\n")
     with open(home + "/free", "w") as f: f.write("100\n" if name == "disk-refused" else "100000\n")
     # This case reads the settings of the software encoder. The others use the encoder that works here.
-    if name == "quality": env["BLOODSHOT_ENCODER"] = "software"
+    if name == "quality": env["HEMOSHOT_ENCODER"] = "software"
     if name.endswith("-sync"): make_flash(home + "/flash.mkv")
     if name == "large": env["SIZE"] = "3024x1964"
     if name == "window": env["MOCK_WINDOW"] = home + "/choose"
@@ -288,7 +288,7 @@ def outer(name):
     if name == "restart": want = ["false", "true"]
     if name in ("meters-killed",): want = []
     if banners != want: why.append(f"banners changed {banners}, not {want}")
-    if os.path.exists(home + "/.local/state/bloodshot/banners-off"): why.append("the banner note is left")
+    if os.path.exists(home + "/.local/state/hemoshot/banners-off"): why.append("the banner note is left")
     if name in ("quiet-crash", "app-killed") and "banners after crash false" not in text: why.append("the crash did not leave the banners off")
     if name == "quality" and "encoder bitrate=6635520" not in text: why.append("wrong bit rate")
     if name == "disk-full" and "Less than 512 MB" not in got.stderr: why.append("no word about the disk")
@@ -305,7 +305,7 @@ def outer(name):
         return not why
     if len(files) != 1 or len(videos) != 1: why.append(f"wrong files: {files}")
     facts = ""
-    if name == "encoder-falls-back" and "openh264enc" not in open(home + "/.local/state/bloodshot/encoder").read(): why.append("the bad encoder is still saved")
+    if name == "encoder-falls-back" and "openh264enc" not in open(home + "/.local/state/hemoshot/encoder").read(): why.append("the bad encoder is still saved")
     if videos:
         p = json.loads(subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", videos[0]], capture_output=True, text=True).stdout)
         if not p.get("streams"):
@@ -348,7 +348,7 @@ def outer(name):
         crop = subprocess.run(["ffmpeg", "-v", "error", "-sseof", "-0.6", "-i", videos[0], "-frames:v", "1", "-vf", "crop=40:40:96:596,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
         facts += f", contrast at the pointer {max(crop, default=0) - min(crop, default=0)}"
         if not crop or max(crop) - min(crop) < 60: why.append("the pointer is not in the picture")
-        if os.path.exists(home + "/.local/share/bloodshot/pointer"): why.append("there is pointer data")
+        if os.path.exists(home + "/.local/share/hemoshot/pointer"): why.append("there is pointer data")
         if "after you export" in got.stderr or "Recording saved" not in got.stderr: why.append("wrong notification")
     print("FAIL" if why else "ok  ", name, facts, "; ".join(why), flush=True)
     if why: tail(home, text + got.stderr)

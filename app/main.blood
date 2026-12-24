@@ -1,9 +1,9 @@
 /// The entry point. Each command loads the settings, does one job, and returns an exit status.
-namespace bloodshot
+namespace hemoshot
 
 /// The full path of this program. GNOME starts a shortcut with its own PATH.
 priv fn program() -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "bloodshot" }
+    std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "hemoshot" }
 }
 
 priv fn from_portal(e: bus.Error) -> base.Stop {
@@ -120,8 +120,8 @@ pub fn main() -> u8 {
             .Hotkeys { install } => plain(try hotkeys(install))
             .Extension { word } => plain(try extension(word))
             .Help => { base.say(HELP); 0 }
-            .Version => { base.say("bloodshot $VERSION"); 0 }
-            .Bad { why } => { let _ = base.complain("$why. Try: bloodshot --help"); 2 }
+            .Version => { base.say("hemoshot $VERSION"); 0 }
+            .Bad { why } => { let _ = base.complain("$why. Try: hemoshot --help"); 2 }
         }
     }
 }

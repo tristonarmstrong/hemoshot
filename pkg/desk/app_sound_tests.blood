@@ -10,7 +10,7 @@ pipewire-0>> ls Node
 	id 6, type PipeWire:Interface:Node/3
  		object.serial = "60"
  		node.name = "h"
- 		media.class = "Bloodshot/Hub"
+ 		media.class = "Hemoshot/Hub"
 pipewire-0>> ls Port
 	id 11, type PipeWire:Interface:Port/3
  		node.id = "5"
@@ -43,7 +43,7 @@ test "the answer of pw-cli gives the links that are missing" {
     r.take(std.bytes.of_str(GRAPH).view_of())
     assert !r.done && !r.news
     // A change that comes between the answers. It also removes the prompt.
-    r.take(std.bytes.of_str("\nremote 0 added global: \tid 9, type PipeWire:Interface:Port/3\n \t\tlink.input.port = \"7\"\nls blood").view_of())
+    r.take(std.bytes.of_str("\nremote 0 added global: \tid 9, type PipeWire:Interface:Port/3\n \t\tlink.input.port = \"7\"\nls hemo").view_of())
     r.take(std.bytes.of_str("shot-end\n").view_of())
     assert r.done && r.news && playing(r.items) == [50u32]
     let wires: Vec<Wire> = []

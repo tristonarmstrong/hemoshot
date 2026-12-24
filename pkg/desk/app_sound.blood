@@ -37,7 +37,7 @@ struct GraphReader {
     news: bool = false
 }
 
-priv const ASK: str = "ls Node\nls Port\nls Link\nls bloodshot-end\n"
+priv const ASK: str = "ls Node\nls Port\nls Link\nls hemoshot-end\n"
 
 priv fn id_number(text: str) -> u32 { std.num.min(std.num.parse_u64(text) ?? 0, std.u32.MAX.to_u64()).to_u32() }
 
@@ -59,7 +59,7 @@ priv fn keep_property(mut i: GraphItem, key: str, value: str) {
 /// Between the answers, `pw-cli` also tells what changes. These lines start with "remote".
 priv fn read_line(mut r: GraphReader, raw: str) {
     let line = raw.trim()
-    if line.ends_with("ls bloodshot-end") {
+    if line.ends_with("ls hemoshot-end") {
         r.done = true
         return
     }
@@ -181,7 +181,7 @@ priv fn start_hub(hub: str) -> std.sys.IoChild needs { std.sys.Process } fails {
     let child = std.sys.spawn_io(cmd, options) catch {
         std.sys.IoError { kind, path } => fail spawn_error("setpriv", std.sys.io(kind, path))
     }
-    let _ = send(mut child, std.bytes.of_str("create-node adapter { factory.name=support.null-audio-sink node.name=$hub media.class=Bloodshot/Hub audio.position=[FL FR] priority.driver=-1 adapter.auto-port-config={ mode=dsp monitor=true position=preserve } }\n").view_of())
+    let _ = send(mut child, std.bytes.of_str("create-node adapter { factory.name=support.null-audio-sink node.name=$hub media.class=Hemoshot/Hub audio.position=[FL FR] priority.driver=-1 adapter.auto-port-config={ mode=dsp monitor=true position=preserve } }\n").view_of())
     child
 }
 

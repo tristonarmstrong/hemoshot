@@ -7,12 +7,12 @@ test "the installer is beside the program, or in the repository of a build" {
         let dir = tmp.path().clone()
         for d in ["app/tools", "repo/tools", "repo/build", "other/bin", "other/tools"] { std.sys.Fs.make_dir_all("$dir/$d")? }
         for f in ["app/tools/extension.sh", "repo/tools/extension.sh", "other/tools/extension.sh"] { std.sys.write_text("$dir/$f", "x")? }
-        assert extension_script("$dir/app/bloodshot") == .Some("$dir/app/tools/extension.sh")
-        assert extension_script("$dir/repo/build/bloodshot") == .Some("$dir/repo/tools/extension.sh")
+        assert extension_script("$dir/app/hemoshot") == .Some("$dir/app/tools/extension.sh")
+        assert extension_script("$dir/repo/build/hemoshot") == .Some("$dir/repo/tools/extension.sh")
         // Only a build folder looks above itself.
-        assert extension_script("$dir/other/bin/bloodshot").is_none()
-        assert extension_script("bloodshot").is_none()
-        let got = try run_extension("bloodshot", "status")
+        assert extension_script("$dir/other/bin/hemoshot").is_none()
+        assert extension_script("hemoshot").is_none()
+        let got = try run_extension("hemoshot", "status")
         assert got is .Err(.Invalid { .. })
     }
 }

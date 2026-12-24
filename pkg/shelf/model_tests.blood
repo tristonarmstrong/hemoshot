@@ -8,7 +8,7 @@ priv fn sample() -> Vec<desk.Entry> {
     [
         entry("/p/Old.png", .Image, 1),
         entry("/p/clip.mp4", .Video, 3),
-        entry("/p/draft.bloodshot.json", .Project, 2),
+        entry("/p/draft.hemoshot.json", .Project, 2),
         entry("/p/new.png", .Image, 4),
         entry("/p/also-new.png", .Image, 4),
     ]
@@ -40,11 +40,11 @@ test "tabs and search filter the list" {
 test "names without the folder and the project ending" {
     assert base_name("/a/b/c.png") == "c.png"
     assert base_name("c.png") == "c.png"
-    assert display_name("/a/shot.bloodshot.json") == "shot"
+    assert display_name("/a/shot.hemoshot.json") == "shot"
     assert display_name("/a/shot.png") == "shot.png"
     assert middle_cut("short", 10) == "short"
-    let cut = middle_cut("bloodshot-2026-12-23-14-03-09.png", 18)
-    assert cut.starts_with("blood") && cut.ends_with("03-09.png")
+    let cut = middle_cut("hemoshot-2026-12-23-14-03-09.png", 18)
+    assert cut.starts_with("hemos") && cut.ends_with("03-09.png")
 }
 
 test "the grid fits the width" {
@@ -163,7 +163,7 @@ test "token, address, name example and languages" {
     assert is_plain_http(" HTTP://x") && !is_plain_http("https://x")
     let at = desk.Stamp { year: 2026, month: 3, day: 7, hour: 9, minute: 5, second: 1 }
     assert name_example("shot-{date}", at, .Jpeg) == "shot-2026-03-07.jpg"
-    assert name_example("", at, .Png) == "bloodshot.png"
+    assert name_example("", at, .Png) == "hemoshot.png"
     assert toggle_language("eng", "deu") == "eng+deu"
     assert toggle_language("eng+deu", "eng") == "deu"
     assert toggle_language("eng", "eng") == "eng"

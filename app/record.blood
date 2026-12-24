@@ -1,9 +1,9 @@
 /// The jobs for the recorder part. The core has no recorder code: it only asks `part.Recorder`.
-namespace bloodshot
+namespace hemoshot
 
 /// The program of the recorder part. It is in the folder of this program.
 priv fn recorder_path() -> str needs { std.sys.Fs } {
-    std.path.join(std.path.parent(program()) ?? ".", "bloodshot-recorder")
+    std.path.join(std.path.parent(program()) ?? ".", "hemoshot-recorder")
 }
 
 priv fn ask_recorder(r: part.Request) needs { part.Recorder } fails { base.Stop } {

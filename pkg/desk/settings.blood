@@ -20,13 +20,13 @@ pub fn VideoFormat.extension(f: VideoFormat) -> str {
 }
 
 @derive(Eq, std.Json) pub struct Settings {
-    /// Empty means the XDG Pictures folder plus `bloodshot`.
+    /// Empty means the XDG Pictures folder plus `hemoshot`.
     pub save_dir: str = ""
-    /// Empty means the XDG Videos folder plus `bloodshot`.
+    /// Empty means the XDG Videos folder plus `hemoshot`.
     pub record_dir: str = ""
     pub format: ImageFormat = .Png
     pub jpeg_quality: u32 = 90
-    pub name_template: str = "bloodshot-{date}-{time}"
+    pub name_template: str = "hemoshot-{date}-{time}"
     pub delay_seconds: u32 = 0
     pub after_copy: bool = true
     pub after_save: bool = true
@@ -185,11 +185,11 @@ priv fn next_free(path: str) -> str needs { std.sys.Fs } {
 /// The folder for saved images, as a full path.
 pub fn save_folder(s: Settings) -> str needs { std.sys.Env, std.sys.Fs } {
     if s.save_dir != "" { return expand_home(s.save_dir, home_dir()) }
-    std.path.join(pictures_dir(), "bloodshot")
+    std.path.join(pictures_dir(), "hemoshot")
 }
 
 /// The folder for recordings, as a full path.
 pub fn record_folder(s: Settings) -> str needs { std.sys.Env, std.sys.Fs } {
     if s.record_dir != "" { return expand_home(s.record_dir, home_dir()) }
-    std.path.join(videos_dir(), "bloodshot")
+    std.path.join(videos_dir(), "hemoshot")
 }

@@ -1,4 +1,4 @@
-// The menu in the top bar. Each item runs the bloodshot command line.
+// The menu in the top bar. Each item runs the hemoshot command line.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -21,8 +21,8 @@ const IDLE = [
 
 /** The program comes only from these places, never from a caller. */
 function program() {
-    const own = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'bloodshot']);
-    return GLib.file_test(own, GLib.FileTest.IS_EXECUTABLE) ? own : GLib.find_program_in_path('bloodshot') ?? 'bloodshot';
+    const own = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'hemoshot']);
+    return GLib.file_test(own, GLib.FileTest.IS_EXECUTABLE) ? own : GLib.find_program_in_path('hemoshot') ?? 'hemoshot';
 }
 
 function clock(ms) {
@@ -33,12 +33,12 @@ function clock(ms) {
 }
 
 export const Menu = GObject.registerClass(
-class BloodshotMenu extends PanelMenu.Button {
+class HemoshotMenu extends PanelMenu.Button {
     _init() {
-        super._init(0.5, 'bloodshot');
+        super._init(0.5, 'hemoshot');
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
         this._icon = new St.Icon({style_class: 'system-status-icon'});
-        this._time = new St.Label({style_class: 'bloodshot-time', y_align: Clutter.ActorAlign.CENTER});
+        this._time = new St.Label({style_class: 'hemoshot-time', y_align: Clutter.ActorAlign.CENTER});
         this._box.add_child(this._icon);
         this._box.add_child(this._time);
         this.add_child(this._box);
@@ -52,7 +52,7 @@ class BloodshotMenu extends PanelMenu.Button {
 
     /** The settings file of the app has the choice to show the menu all the time. */
     _watchSettings() {
-        this._settings = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'bloodshot', 'settings.json']));
+        this._settings = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'hemoshot', 'settings.json']));
         this._readSettings();
         try {
             this._monitor = this._settings.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
@@ -61,7 +61,7 @@ class BloodshotMenu extends PanelMenu.Button {
                 this._draw();
             });
         } catch (e) {
-            console.warn(`bloodshot: cannot watch the settings: ${e.message}`);
+            console.warn(`hemoshot: cannot watch the settings: ${e.message}`);
         }
     }
 
@@ -87,7 +87,7 @@ class BloodshotMenu extends PanelMenu.Button {
         const active = running || this._state === 'paused';
         this.visible = active || this._always;
         this._icon.icon_name = running ? 'media-record-symbolic' : active ? 'media-playback-pause-symbolic' : 'camera-photo-symbolic';
-        this._icon.style_class = `system-status-icon${running ? ' bloodshot-dot' : ''}`;
+        this._icon.style_class = `system-status-icon${running ? ' hemoshot-dot' : ''}`;
         this._time.visible = active;
         this._tick();
         this._setTimer(running);

@@ -7,11 +7,11 @@ namespace desk
 /// How much of the start and of the end of a video goes in its name. The end of a video has its index or its last frames.
 priv const MARK_BYTES: u64 = 65536
 
-/// `$XDG_DATA_HOME/bloodshot/pointer`. A relative value of XDG_DATA_HOME does not count.
+/// `$XDG_DATA_HOME/hemoshot/pointer`. A relative value of XDG_DATA_HOME does not count.
 pub fn pointer_dir() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     let root = if xdg.starts_with("/") { xdg } else { std.path.join(home_dir(), ".local/share") }
-    std.path.join(root, "bloodshot/pointer")
+    std.path.join(root, "hemoshot/pointer")
 }
 
 /// The path of the data for a video. The video must exist.

@@ -16,7 +16,7 @@ fn zoom_page(s: CutterState, mut v: ui.View<CutMsg>) {
     let tracked = !s.track.samples.is_empty()
     group(mut v, "Automatic", "") { mut v =>
         wide_button(mut v, "auto", "Zoom to the clicks", .Some(.Lens), tracked, CutMsg.Span { tool: .AutoZoom })
-        if !tracked { lines(mut v, "why", "This recording has no pointer data. bloodshot saves it only for its own new recordings.", FAINT) }
+        if !tracked { lines(mut v, "why", "This recording has no pointer data. hemoshot saves it only for its own new recordings.", FAINT) }
         else if !s.project.zooms.is_empty() { lines(mut v, "note", "This replaces your ${s.project.zooms.len()} zooms. You can undo it.", FAINT) }
     }
     if !s.project.zooms.is_empty() { lines(mut v, "help", "Click a zoom on the timeline to change it.", FAINT) }

@@ -4,7 +4,7 @@ namespace desk
 test "tesseract reads a fixture and lists languages" {
     provide { std.sys.Host } {
         let png = std.sys.Fs.read("pkg/desk/fixtures/ocr.png")?
-        assert recognize_text(png.view_of(), "eng")? == "bloodshot reads text 2026"
+        assert recognize_text(png.view_of(), "eng")? == "hemoshot reads text 2026"
         assert ocr_languages()?.contains("eng")
         let bad = try { recognize_text(png.view_of(), "zzz")?; "" } catch { e => e.message() }
         assert bad != ""

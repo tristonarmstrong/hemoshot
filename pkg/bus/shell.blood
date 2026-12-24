@@ -2,11 +2,11 @@
 /// The calls use the connection of the screen cast. So the extension stops by itself when the recorder dies.
 namespace bus
 
-priv const SHELL: str = "dev.klectr.Bloodshot"
+priv const SHELL: str = "dev.klectr.Hemoshot"
 /// The shell answers in some milliseconds. A shell that hangs must not stop the recording for long.
 priv const SHELL_MS: u64 = 1500
 
-priv fn shell() -> Object { Object { dest: SHELL.clone(), path: "/dev/klectr/Bloodshot", iface: SHELL.clone() } }
+priv fn shell() -> Object { Object { dest: SHELL.clone(), path: "/dev/klectr/Hemoshot", iface: SHELL.clone() } }
 
 /// The version of the extension that runs now. `.None` when there is none.
 pub fn Conn.shell_version(mut c: Conn) -> Option<u32> needs { Wire } {

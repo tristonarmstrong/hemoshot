@@ -295,7 +295,7 @@ priv fn extension_rows(mut v: ui.View<PrefsMsg>, s: Prefs) {
     if s.extension == .Missing {
         dead_row(mut v, "apart", "Editable pointer", apart)
         dead_row(mut v, "top-menu", "Menu in the top bar", menu)
-        help(mut v, "extension-help", "These two need the bloodshot extension of GNOME.")
+        help(mut v, "extension-help", "These two need the hemoshot extension of GNOME.")
         v.row("extension-buttons", ui.Box { w: .Hug, h: .Hug }) { mut v =>
             button(mut v, "install-extension", "Install the extension", 168.0, .Primary, .InstallExtension)
         }
@@ -343,7 +343,7 @@ priv fn stepper(mut v: ui.View<PrefsMsg>, value: str, less: bool, more: bool, mo
 priv fn input(mut v: ui.View<PrefsMsg>, key: str, title: str, value: str, field: Field) {
     let hint: str = match field {
         .SaveDir | .RecordDir => "Default folder"
-        .Template => "bloodshot-{date}-{time}"
+        .Template => "hemoshot-{date}-{time}"
         .Url => "https://files.example.org"
     }
     name_of(mut v, "$key-title", title)

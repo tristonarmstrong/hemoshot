@@ -32,9 +32,9 @@ pub fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "/"
 }
 
-/// `$XDG_CONFIG_HOME/bloodshot`.
+/// `$XDG_CONFIG_HOME/hemoshot`.
 pub fn config_dir() -> str needs { std.sys.Env } {
-    std.path.join(config_root(std.sys.Env.var("XDG_CONFIG_HOME"), home_dir()), "bloodshot")
+    std.path.join(config_root(std.sys.Env.var("XDG_CONFIG_HOME"), home_dir()), "hemoshot")
 }
 
 priv fn optional_text(path: str) -> Option<str> needs { std.sys.Fs } {

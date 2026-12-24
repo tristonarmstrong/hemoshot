@@ -53,7 +53,7 @@ pub fn Job.progress(j: Job) -> str {
 pub struct State {
     pub image: image.Image = image.Image { w: 0, h: 0, pixels: [] }
     /// The window title and the name in the top bar.
-    pub title: str = "bloodshot"
+    pub title: str = "hemoshot"
     pub scene: mark.Scene = mark.Scene {}
     /// The picture is a new capture that is in no file and not in the clipboard.
     pub unsaved: bool = false

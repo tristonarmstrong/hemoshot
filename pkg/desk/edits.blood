@@ -36,11 +36,11 @@ pub struct EditEntry {
 
 priv const EDIT_SUFFIX: str = ".edit.json"
 
-/// `$XDG_DATA_HOME/bloodshot/edits`.
+/// `$XDG_DATA_HOME/hemoshot/edits`.
 pub fn edits_dir() -> str needs { std.sys.Env } {
     let root = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     if !root.starts_with("/") { root = std.path.join(home_dir(), ".local/share") }
-    std.path.join(root, "bloodshot/edits")
+    std.path.join(root, "hemoshot/edits")
 }
 
 /// The file for the edits of a video. The name comes from the full path of the video.

@@ -5,9 +5,9 @@ import GLib from 'gi://GLib';
 import {PointerLog} from './pointer.js';
 import {findTarget} from './target.js';
 
-const NAME = 'dev.klectr.Bloodshot';
-const PATH = '/dev/klectr/Bloodshot';
-const IFACE = `<node><interface name="dev.klectr.Bloodshot">
+const NAME = 'dev.klectr.Hemoshot';
+const PATH = '/dev/klectr/Hemoshot';
+const IFACE = `<node><interface name="dev.klectr.Hemoshot">
   <method name="Begin"><arg type="s" direction="in" name="target"/><arg type="s" direction="out" name="answer"/></method>
   <method name="State"><arg type="s" direction="in" name="state"/><arg type="t" direction="in" name="done_ms"/></method>
   <method name="Take"><arg type="s" direction="out" name="batch"/></method>
@@ -16,7 +16,7 @@ const IFACE = `<node><interface name="dev.klectr.Bloodshot">
 </interface></node>`;
 const STATES = ['waiting', 'recording', 'paused', 'saving'];
 // Only these programs get data. A program outside a sandbox can still give itself such a name.
-const PROGRAMS = ['bloodshot-recorder', 'bloodshot'];
+const PROGRAMS = ['hemoshot-recorder', 'hemoshot'];
 
 /** The name of the program that owns a bus name. */
 async function programOf(bus, sender) {

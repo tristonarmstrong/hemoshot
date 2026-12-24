@@ -1,8 +1,8 @@
-# bloodshot v1 spec
+# hemoshot v1 spec
 
 Status: approved on 2026-12-23. The user asked for feature parity with ApexShot, and for assumptions instead of questions.
 
-bloodshot is a screenshot and annotation app in Blood. This spec describes behavior only.
+hemoshot is a screenshot and annotation app in Blood. This spec describes behavior only.
 Write all code new. Do not copy code from ApexShot (GPL-3.0-or-later).
 
 ## Hard requirement: a light build
@@ -55,7 +55,7 @@ Scroll capture is done. The tray icon and the webcam picture are not: GNOME show
 | Annotations | A list of shapes. The original image does not change until export. |
 | Export | A CPU renderer draws the shapes into the pixels. |
 | Clipboard | `wl-copy --type image/png` |
-| Hotkey | A GNOME custom shortcut that runs `bloodshot area` |
+| Hotkey | A GNOME custom shortcut that runs `hemoshot area` |
 
 `pkg/ui` is a local copy from Blood 0.0.19 with two changes. Blood blocks inline assembly in
 external packages, so the released `ui` does not compile here. The Apple GPU driver also needs one `wgpu` flag.
@@ -70,7 +70,7 @@ external packages, so the released `ui` does not compile here. The Apple GPU dri
 
 ## Milestones
 
-1. D-Bus client and `bloodshot screen`: saves a PNG.
+1. D-Bus client and `hemoshot screen`: saves a PNG.
 2. Area select, crop, save, copy. The app is useful at this point.
 3. Editor with rectangle, arrow, pen, undo, and export.
 4. Text, numbered step, highlight, pixelate, crop.

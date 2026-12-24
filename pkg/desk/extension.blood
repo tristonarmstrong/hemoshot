@@ -2,7 +2,7 @@
 /// The CLI and the settings window use the same one.
 namespace desk
 
-pub const EXTENSION_UUID: str = "bloodshot@klectr.dev"
+pub const EXTENSION_UUID: str = "hemoshot@klectr.dev"
 
 /// The installer of the program `program`, a full path. It is beside the installed program.
 /// A program that runs from `build/` uses the one of the repository. No other path counts.

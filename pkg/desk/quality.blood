@@ -83,7 +83,7 @@ priv fn has_u32(list: [u32], n: u32) -> bool {
 pub fn choices_path() -> str needs { std.sys.Env } {
     let root = std.sys.Env.var("XDG_STATE_HOME") ?? ""
     if !root.starts_with("/") { root = std.path.join(home_dir(), ".local/state") }
-    std.path.join(root, "bloodshot/export.json")
+    std.path.join(root, "hemoshot/export.json")
 }
 
 /// `.None` if there is no file, or if it is damaged.

@@ -38,7 +38,7 @@ fn choose_sound(mut spec: desk.Recording, sound: SoundChoice, mut notes: Vec<str
         let streams: Vec<u32> = if found is .Some(d) { d.streams(sound.app) } else { [] }
         if streams.len() == 0 { fail .Failed(silent_app(sound.app)) }
         // A name that no other recording has.
-        spec.hub = "bloodshot-hub-${std.sys.Clock.now()}"
+        spec.hub = "hemoshot-hub-${std.sys.Clock.now()}"
     }
 }
 

@@ -1,25 +1,25 @@
 /// Reads the command line into one `Command`.
-namespace bloodshot
+namespace hemoshot
 
 pub const VERSION: str = "0.1.0"
 
 pub const HELP: str = """
-bloodshot: screenshots, annotation, and screen recording
+hemoshot: screenshots, annotation, and screen recording
 
-  bloodshot screen [--delay N]    capture all monitors
-  bloodshot area [--delay N]      select an area
-  bloodshot scroll                select an area, scroll it, and get one tall picture
-  bloodshot window                select a window in the desktop dialog
-  bloodshot edit [FILE]           open the image editor
-  bloodshot record [stop|pause|restart|discard]
-  bloodshot video [FILE]          open the video editor
-  bloodshot text FILE             print the text in an image
-  bloodshot qr FILE               print the QR codes in an image
-  bloodshot history               open the history window
-  bloodshot settings              open the settings window
-  bloodshot hotkeys install|remove
-  bloodshot extension install|remove|status
-  bloodshot --version
+  hemoshot screen [--delay N]    capture all monitors
+  hemoshot area [--delay N]      select an area
+  hemoshot scroll                select an area, scroll it, and get one tall picture
+  hemoshot window                select a window in the desktop dialog
+  hemoshot edit [FILE]           open the image editor
+  hemoshot record [stop|pause|restart|discard]
+  hemoshot video [FILE]          open the video editor
+  hemoshot text FILE             print the text in an image
+  hemoshot qr FILE               print the QR codes in an image
+  hemoshot history               open the history window
+  hemoshot settings              open the settings window
+  hemoshot hotkeys install|remove
+  hemoshot extension install|remove|status
+  hemoshot --version
 """
 
 @derive(Eq) pub enum Command {

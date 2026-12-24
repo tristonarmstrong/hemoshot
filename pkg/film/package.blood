@@ -6,7 +6,7 @@ Package {
     test_caps: [.Fs, .Stdio]
     deps: [Dep { name: "image" }]
     ffi: .Some { value: Ffi {
-        symbols: ["bloodshot_film_*"]
+        symbols: ["hemoshot_film_*"]
         linux: Link {
             c_sources: ["c/loops.c"]
             c_flags: ["-std=c23", "-O3"]

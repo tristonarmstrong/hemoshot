@@ -10,8 +10,8 @@ priv fn open_job(s: RecorderState, o: RecordOptions) -> Job needs { bus.Sys } fa
     let plan = Plan {
         choices: c, area: s.area, token: s.token.clone(), folder: o.folder.clone(), stem: o.stem.clone(), control: control_dir() ?? ""
         sound: s.sound.clone(), state_dir: o.state_dir.clone()
-        software: (std.sys.Env.var("BLOODSHOT_ENCODER") ?? "") == "software"
-        free_file: std.sys.Env.var("BLOODSHOT_FREE_FILE") ?? ""
+        software: (std.sys.Env.var("HEMOSHOT_ENCODER") ?? "") == "software"
+        free_file: std.sys.Env.var("HEMOSHOT_FREE_FILE") ?? ""
         pointer: pointer_plan(if c.apart { .Editable } else { .Video })
     }
     Job { conn: bus.connect()?, plan: move plan }

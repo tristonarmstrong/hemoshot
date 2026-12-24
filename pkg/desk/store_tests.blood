@@ -48,9 +48,9 @@ test "projects and history" {
         let dir = tmp.path().clone()
         defer tmp.close_quiet()
 
-        assert project_path("/a/b.png") == "/a/b.bloodshot.json"
-        assert project_path("/a.d/.hidden") == "/a.d/.hidden.bloodshot.json"
-        assert project_path("/a/b.bloodshot.json") == "/a/b.bloodshot.json"
+        assert project_path("/a/b.png") == "/a/b.hemoshot.json"
+        assert project_path("/a.d/.hidden") == "/a.d/.hidden.hemoshot.json"
+        assert project_path("/a/b.hemoshot.json") == "/a/b.hemoshot.json"
 
         std.sys.write_text("$dir/old.png", "1")?
         std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
@@ -59,7 +59,7 @@ test "projects and history" {
         std.sys.write_text("$dir/.hidden.png", "x")?
         std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
         let p = save_project("$dir/old.png", "/orig/old.png", "{\"w\":1}")?
-        assert p == "$dir/old.bloodshot.json"
+        assert p == "$dir/old.hemoshot.json"
         let back = load_project("$dir/old.png")?
         assert back.image == "/orig/old.png"
         assert back.scene == "{\"w\":1}"

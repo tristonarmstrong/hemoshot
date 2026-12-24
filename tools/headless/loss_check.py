@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Checks that a problem never loses a picture or a recording: tools/headless/loss_check.py [NAME...]
 
-It runs `build/bloodshot` in the private headless desktop with the mock portal.
+It runs `build/hemoshot` in the private headless desktop with the mock portal.
 """
 import json, os, shutil, stat, subprocess, sys, time
 from suite import no_gpu_memory
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-APP, WORK = os.path.join(ROOT, "build", "bloodshot"), os.path.join(ROOT, "build", "loss-check")
+APP, WORK = os.path.join(ROOT, "build", "hemoshot"), os.path.join(ROOT, "build", "loss-check")
 CHECKS = []
 
 
@@ -20,7 +20,7 @@ WAIT = r'''"$@" & app=$!
 trap 'kill $app' TERM
 wait $app; status=$?
 wait $app 2>/dev/null
-ls "$XDG_RUNTIME_DIR" | grep bloodshot-upload > "$HOME/left"
+ls "$XDG_RUNTIME_DIR" | grep hemoshot-upload > "$HOME/left"
 exit $status
 '''
 
@@ -33,10 +33,10 @@ class Home:
         self.dir = os.path.join(WORK, name)
         subprocess.run(["chmod", "-R", "u+w", self.dir], stderr=subprocess.DEVNULL)
         shutil.rmtree(self.dir, ignore_errors=True)
-        self.pictures = os.path.join(self.dir, "Pictures", "bloodshot")
+        self.pictures = os.path.join(self.dir, "Pictures", "hemoshot")
         self.bin = os.path.join(self.dir, "bin")
-        for d in (self.pictures, self.bin, os.path.join(self.dir, ".config", "bloodshot")): os.makedirs(d)
-        json.dump(settings, open(os.path.join(self.dir, ".config", "bloodshot", "settings.json"), "w"))
+        for d in (self.pictures, self.bin, os.path.join(self.dir, ".config", "hemoshot")): os.makedirs(d)
+        json.dump(settings, open(os.path.join(self.dir, ".config", "hemoshot", "settings.json"), "w"))
         tool = os.path.join(self.bin, "wl-copy")
         with open(tool, "w") as f: f.write('#!/bin/sh\ncat > "$HOME/clip.bin"\n' if clip else "#!/bin/sh\nexit 1\n")
         os.chmod(tool, 0o755)
@@ -118,10 +118,10 @@ def project_stays():
     for key in "ro": h.run(f"wait 2.5, key {key}, move 500 380, down, move 700 420, up, {save}", "edit", picture)
     names = [f for f in h.files() if f.endswith(".json")]
     assert len(names) == 2, f"projects: {names}"
-    before = open(os.path.join(h.pictures, "a.bloodshot.json")).read()
+    before = open(os.path.join(h.pictures, "a.hemoshot.json")).read()
     # The same window replaces its own project.
-    h.run(f"wait 2.5, key r, move 400 380, down, move 450 400, up, {save}", "edit", os.path.join(h.pictures, "a.bloodshot.json"))
-    assert len(h.files()) == 3 and open(os.path.join(h.pictures, "a.bloodshot.json")).read() != before, "the opened project was not saved"
+    h.run(f"wait 2.5, key r, move 400 380, down, move 450 400, up, {save}", "edit", os.path.join(h.pictures, "a.hemoshot.json"))
+    assert len(h.files()) == 3 and open(os.path.join(h.pictures, "a.hemoshot.json")).read() != before, "the opened project was not saved"
 
 
 @check
@@ -171,7 +171,7 @@ def stopped(h, within):
     assert not os.path.exists("/proc/" + h.read("pid")), "the program still runs"
     start, end = map(float, h.read("died").split())
     assert end - start < within, f"it ran for {end - start:.1f} s"
-    if "bloodshot-upload" in (h.read("sent") or ""): assert h.read("left") == "", f"the temporary upload file stayed: {h.read('left')}"
+    if "hemoshot-upload" in (h.read("sent") or ""): assert h.read("left") == "", f"the temporary upload file stayed: {h.read('left')}"
     assert h.clip() is None, "something was copied"
 
 

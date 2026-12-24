@@ -21,7 +21,7 @@ pub fn Filter.accepts(f: Filter, kind: desk.EntryKind) -> bool {
     }
 }
 
-pub const PROJECT_SUFFIX: str = ".bloodshot.json"
+pub const PROJECT_SUFFIX: str = ".hemoshot.json"
 
 /// The last part of a path.
 pub fn base_name(path: str) -> str {

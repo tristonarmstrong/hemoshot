@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build bloodshot into build/: ./build.sh [core|recorder]. Without a name, it builds both parts, one after the other.
+# Build hemoshot into build/: ./build.sh [core|recorder]. Without a name, it builds both parts, one after the other.
 # Needs: blood 0.0.19, Clang, and the headers that it lists below.
 set -eu
 cd "$(dirname "$0")"
@@ -59,8 +59,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
 export BLOOD_JOBS="${BLOOD_JOBS:-$jobs}"
 for part in $parts; do
     case $part in
-        core) entry=bloodshot.main program=bloodshot ;;
-        recorder) entry=recorder.main program=bloodshot-recorder ;;
+        core) entry=hemoshot.main program=hemoshot ;;
+        recorder) entry=recorder.main program=hemoshot-recorder ;;
     esac
     tools/stage "$part"
     (cd "build/$part" && blood build "$entry" -o "../$program")

@@ -199,7 +199,7 @@ def main():
     p.add_argument("--mode", default="ok")
     p.add_argument("--out", required=True)
     a = p.parse_args()
-    if "BLOODSHOT_MOCK" not in os.environ:
+    if "HEMOSHOT_MOCK" not in os.environ:
         sys.exit("Start this program through run.py. It must not run on the real session bus.")
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
     mock = Mock(bus, a.mode, a.out)

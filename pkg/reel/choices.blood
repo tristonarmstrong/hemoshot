@@ -48,7 +48,7 @@ pub struct RecordOptions {
     /// Start at once, without the settings window.
     pub start_now: bool = false
     /// The text of the notification when the bar hides. Tell the user how to stop.
-    pub stop_hint: str = "To stop, run: bloodshot record stop. You can also use the recording mark in the top bar."
+    pub stop_hint: str = "To stop, run: hemoshot record stop. You can also use the recording mark in the top bar."
 }
 
 /// The result of `record`.

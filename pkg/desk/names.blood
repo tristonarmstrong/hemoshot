@@ -40,13 +40,13 @@ pub fn safe_name(text: str) -> str {
             out.push_byte(c)
         }
     }
-    let s = out.to_str() ?? "bloodshot"
+    let s = out.to_str() ?? "hemoshot"
     let from: u64 = 0
     while from < s.len() && (s.byte(from) == '.' || s.byte(from) == '-' || s.byte(from) == ' ') { from += 1 }
     let to = s.len()
     if to - from > NAME_LIMIT { to = s.floor_char_boundary(from + NAME_LIMIT) }
     while to > from && (s.byte(to - 1) == ' ' || s.byte(to - 1) == '.') { to -= 1 }
-    if to <= from { return "bloodshot" }
+    if to <= from { return "hemoshot" }
     s[from..to].clone()
 }
 

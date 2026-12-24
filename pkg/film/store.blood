@@ -16,7 +16,7 @@ namespace film
 pub fn Error.message(e: Error) -> str {
     match e {
         .Broken => "the project file is damaged"
-        .Newer { version } => "a newer version of bloodshot wrote this project (format $version)"
+        .Newer { version } => "a newer version of hemoshot wrote this project (format $version)"
         .Size => "this output size is not possible"
         .Frame => "the video frame has a wrong size"
     }

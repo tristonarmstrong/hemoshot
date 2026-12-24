@@ -370,7 +370,7 @@ pub fn main() -> u8 {
             reel.play_export(mut spec, number(args, "stop").to_u32())
             return 0
         }
-        if std.sys.Env.var("BLOODSHOT_MOCK") is .None {
+        if std.sys.Env.var("HEMOSHOT_MOCK") is .None {
             reel.say("run this command through tools/mock-portal/run.py")
             return 2
         }
@@ -380,7 +380,7 @@ pub fn main() -> u8 {
         let rig = reel.test_rig(flag(args, "size", ""))
         if flag(args, "broken", "0") == "1" { rig.video = ["no-such-element"] }
         let p = reel.Plan { choices: c, area, token: "old", folder: args[1].clone(), stem: flag(args, "stem", "take"), control: reel.control_dir() ?? ""
-            software: (std.sys.Env.var("BLOODSHOT_ENCODER") ?? "") == "software", free_file: std.sys.Env.var("BLOODSHOT_FREE_FILE") ?? ""
+            software: (std.sys.Env.var("HEMOSHOT_ENCODER") ?? "") == "software", free_file: std.sys.Env.var("HEMOSHOT_FREE_FILE") ?? ""
         }
         if args[0] == "engine" { 
             let got = try reel.play_engine(move p, rig, flag(args, "script", "go,1000,stop"))

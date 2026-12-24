@@ -3,14 +3,14 @@
 
 usage: run.py MODE tools/headless/drive.py [--size WxH] SCRIPT -- PROGRAM ARGS...
 SCRIPT is steps with commas: "wait 1, move 100 100, down, move 500 400, up, key Return, click 20 20, rclick, type abc, combo Control_L+s"
-"until Return bloodshot/record.lock" presses the key each second until the file is in XDG_RUNTIME_DIR.
+"until Return hemoshot/record.lock" presses the key each second until the file is in XDG_RUNTIME_DIR.
 It must run inside tools/mock-portal/run.py, which gives a private session bus.
 MOCK_COMPOSITOR="gnome-shell --unsafe-mode" takes the place of `mutter`. MOCK_GSETTINGS=keyfile gives it settings from XDG_CONFIG_HOME.
 """
 import os, shlex, subprocess, sys, tempfile, time
 from gi.repository import Gio, GLib
 
-if not os.environ.get("BLOODSHOT_MOCK"):
+if not os.environ.get("HEMOSHOT_MOCK"):
     sys.exit("run this through tools/mock-portal/run.py")
 args = sys.argv[1:]
 size = "1920x1080"
@@ -20,7 +20,7 @@ script, command = args[0], args[args.index("--") + 1:]
 KEYS = {"Return": 0xFF0D, "Escape": 0xFF1B, "Tab": 0xFF09, "BackSpace": 0xFF08, "Delete": 0xFFFF, "Left": 0xFF51,
         "Up": 0xFF52, "Right": 0xFF53, "Down": 0xFF54, "Shift_L": 0xFFE1, "Control_L": 0xFFE3, "space": 0x20, "Home": 0xFF50, "End": 0xFF57, "Alt_L": 0xFFE9, "F4": 0xFFC1}
 status = 1
-with tempfile.TemporaryDirectory(prefix="bloodshot-") as run:
+with tempfile.TemporaryDirectory(prefix="hemoshot-") as run:
     os.chmod(run, 0o700)
     env = dict(os.environ, XDG_RUNTIME_DIR=run, GSETTINGS_BACKEND=os.environ.get("MOCK_GSETTINGS", "memory"), NO_AT_BRIDGE="1")
     env.pop("WAYLAND_DISPLAY", None); env.pop("DISPLAY", None)

@@ -31,7 +31,7 @@ def environment(folder):
     os.makedirs(run, mode=0o700, exist_ok=True)
     # The editor keeps the last export choices, so it must not see the folders of the user.
     # The software encoder, so that the times do not depend on this computer.
-    return dict(os.environ, BLOODSHOT_ENCODER="software", PATH=os.path.join(folder, "bin") + ":" + os.environ["PATH"],
+    return dict(os.environ, HEMOSHOT_ENCODER="software", PATH=os.path.join(folder, "bin") + ":" + os.environ["PATH"],
                 XDG_RUNTIME_DIR=run, HOME=folder, XDG_DATA_HOME=os.path.join(folder, "data"),
                 XDG_CONFIG_HOME=os.path.join(folder, "config"),
                 XDG_STATE_HOME=os.path.join(folder, "state"), LD_LIBRARY_PATH=os.path.join(ROOT, "build", "lib"), SDL_AUDIODRIVER="dummy")
@@ -208,7 +208,7 @@ def engine_disk_full(folder):
     # The check of the free space must pass, so that the disk is full while it records.
     room = os.path.join(folder, "free")
     with open(room, "w") as f: f.write("100000\n")
-    t = Take(folder, "ok", "engine", "script=go,9000,stop", wrap=("env", f"BLOODSHOT_FREE_FILE={room}", "unshare", "-rm", "sh", "-c", script, "sh")).end()
+    t = Take(folder, "ok", "engine", "script=go,9000,stop", wrap=("env", f"HEMOSHOT_FREE_FILE={room}", "unshare", "-rm", "sh", "-c", script, "sh")).end()
     assert t.last().startswith("Saved ") and "space" in t.last(), (t.lines, t.log)
     assert "duration=" in t.log, t.log
 
@@ -462,7 +462,7 @@ def track_x(part):
 
 
 def edits(folder):
-    place = os.path.join(folder, "data", "bloodshot", "edits")
+    place = os.path.join(folder, "data", "hemoshot", "edits")
     return sorted(os.listdir(place)) if os.path.isdir(place) else []
 
 
@@ -501,7 +501,7 @@ def cut_saved_edits(folder):
     run = lambda steps: Take(folder, "ok", "edit", f"path={src}", f"steps=until Ready;{steps}").end()
     run(f"click {track_x(0.5)} {LANE};wait 100;key 105;wait 100")
     names = edits(folder)
-    path = os.path.join(folder, "data", "bloodshot", "edits", names[0])
+    path = os.path.join(folder, "data", "hemoshot", "edits", names[0])
     assert len(names) == 1 and os.stat(path).st_mode & 0o777 == 0o600, names
     t = run("wait 300")
     assert any("pieces=90-180" in l and "Your earlier edits are back" in l for l in t.lines), t.lines
@@ -535,7 +535,7 @@ def cut_saved_edits(folder):
 def write_edits(folder, src, change):
     """Saves edits for a video, as an earlier run of the editor."""
     Take(folder, "ok", "edit", f"path={src}", f"steps=until Ready;key 109;wait 100").end()
-    path = os.path.join(folder, "data", "bloodshot", "edits", edits(folder)[0])
+    path = os.path.join(folder, "data", "hemoshot", "edits", edits(folder)[0])
     outer = json.load(open(path))
     project = json.loads(outer["project"])
     project["pieces"][0]["mute"] = False
@@ -624,7 +624,7 @@ COLOR, GRADIENT, PADDING = "click 946 193", "click 1007 193", 370
 
 def saved_project(folder, n=0):
     """The edits on the disk."""
-    path = os.path.join(folder, "data", "bloodshot", "edits", edits(folder)[n])
+    path = os.path.join(folder, "data", "hemoshot", "edits", edits(folder)[n])
     return json.loads(json.load(open(path))["project"])
 
 
@@ -699,7 +699,7 @@ def cut_slider(folder):
     # The knob is in the middle of its track at x = 976.
     near(frame["padding"], 0.4 * (1000 - 855) / 242, 0.006)
     assert frame["fill"] == "Color", frame
-    os.remove(os.path.join(folder, "data", "bloodshot", "edits", edits(folder)[0]))
+    os.remove(os.path.join(folder, "data", "hemoshot", "edits", edits(folder)[0]))
     run(f"{UNDO};wait 100;")
     near(saved_project(folder)["frame"]["padding"], 0.08, 0.001)
 
@@ -711,7 +711,7 @@ def cut_presets(folder):
     second = clip(folder, "second.mp4", seconds=3)
     run = lambda path, more: Take(folder, "ok", "edit", f"path={path}", f"steps=until Ready;{more};wait 200").end()
     run(first, f"{FRAME};wait 200;{GRADIENT};wait 300;click 884 26;wait 300;click 860 218;wait 200;type W;type k;wait 100;key {ENTER};wait 300;click 981 185")
-    place = os.path.join(folder, "data", "bloodshot", "looks.json")
+    place = os.path.join(folder, "data", "hemoshot", "looks.json")
     book = json.load(open(place))
     assert [l["name"] for l in book["looks"]] == ["Wk"] and book["first"] == "Wk" and os.stat(place).st_mode & 0o777 == 0o600, book
     # The first video gets a plain color. The present look of the second one comes from the preset.
@@ -722,7 +722,7 @@ def cut_presets(folder):
     run(second, "wait 200")
     assert edits(folder) == one, "a video without a change needs no file"
     run(second, "key 109;wait 100")
-    two = json.loads(json.load(open(os.path.join(folder, "data", "bloodshot", "edits", next(n for n in edits(folder) if n not in one))))["project"])
+    two = json.loads(json.load(open(os.path.join(folder, "data", "hemoshot", "edits", next(n for n in edits(folder) if n not in one))))["project"])
     assert two["frame"] == book["looks"][0]["frame"] and two["pieces"][0]["mute"], two
     # A damaged file does not stop the editor.
     open(place, "w").write("{")
@@ -744,7 +744,7 @@ def cut_missing_picture(folder):
         t = Take(folder, "ok", "edit", f"path={src}", f"steps=until Ready;{FRAME};wait 200;click 976 233;wait 1200").end()
     finally:
         del os.environ["MOCK_FILE"]
-    book = json.load(open(os.path.join(folder, "data", "bloodshot", "looks.json")))
+    book = json.load(open(os.path.join(folder, "data", "hemoshot", "looks.json")))
     assert saved_project(folder)["frame"]["image"] == wall and book["pictures"] == [wall], (t.lines, book)
 
 

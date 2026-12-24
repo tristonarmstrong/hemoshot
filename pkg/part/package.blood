@@ -1,4 +1,4 @@
-/// The adapter between the core of bloodshot and its recorder part. See `docs/architecture.md`.
+/// The adapter between the core of hemoshot and its recorder part. See `docs/architecture.md`.
 Package {
     name: "part"
     caps: [.Fs, .Process]

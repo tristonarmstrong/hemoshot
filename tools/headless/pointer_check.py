@@ -12,7 +12,7 @@ from suite import REGISTRY, run_cases
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORK = os.path.join(ROOT, "build", "pointer-check")
-UUID = "bloodshot@klectr.dev"
+UUID = "hemoshot@klectr.dev"
 LONG = "1500,go,5000,stop"
 PAUSES = "1500,go,2500,pause,1300,pause,2600,pause,700,pause,2000,stop"
 #        arguments of the recorder, size of the video, other choices
@@ -130,7 +130,7 @@ def inner(name):
         open(os.environ["MOCK_WINDOW"], "w").close()
         while os.path.exists(os.environ["MOCK_WINDOW"]): time.sleep(0.1)
     if name == "menu": windows[0].kill()
-    app = subprocess.Popen([home + "/bloodshot-recorder", "pointer", home + "/Videos", *args])
+    app = subprocess.Popen([home + "/hemoshot-recorder", "pointer", home + "/Videos", *args])
     try:
         # Only where the desktop draws the pointer: a window gets no event when it moves below a pointer that rests.
         if name == "window":
@@ -161,7 +161,7 @@ def menu_steps(app):
     shell(f"{menu}.close()")
     app.kill(); time.sleep(0.5)
     print("hidden:", shell(STATUS), flush=True)
-    settings = os.path.join(os.environ["HOME"], ".config", "bloodshot", "settings.json")
+    settings = os.path.join(os.environ["HOME"], ".config", "hemoshot", "settings.json")
     open(settings, "w").write('{"top_bar_menu": true}')
     time.sleep(1.5); shell(f"{menu}.open()"); time.sleep(0.7); picture("menu-idle.png")
     print("shown:", shell(STATUS), flush=True)
@@ -169,7 +169,7 @@ def menu_steps(app):
     time.sleep(0.5)
     print("commands:", open(os.environ["HOME"] + "/commands").read().split("\n"), flush=True)
     # This program has another name than the recorder.
-    got = subprocess.run("busctl --user call dev.klectr.Bloodshot /dev/klectr/Bloodshot dev.klectr.Bloodshot Begin s {}".split(), capture_output=True, text=True)
+    got = subprocess.run("busctl --user call dev.klectr.Hemoshot /dev/klectr/Hemoshot dev.klectr.Hemoshot Begin s {}".split(), capture_output=True, text=True)
     print("other program:", got.returncode, got.stderr.strip(), flush=True)
 
 
@@ -195,16 +195,16 @@ def moves(name):
 def prepare(home, more):
     shutil.rmtree(home, ignore_errors=True)
     extensions = os.path.join(home, ".local/share/gnome-shell/extensions")
-    for d in (extensions, home + "/.config/glib-2.0/settings", home + "/.local/bin", home + "/Videos", home + "/.config/bloodshot"): os.makedirs(d)
+    for d in (extensions, home + "/.config/glib-2.0/settings", home + "/.local/bin", home + "/Videos", home + "/.config/hemoshot"): os.makedirs(d)
     if more.get("extension", True): shutil.copytree(os.path.join(ROOT, "extension", UUID), os.path.join(extensions, UUID))
     with open(home + "/.config/glib-2.0/settings/keyfile", "w") as f:
         f.write(f"[org/gnome/shell]\nenabled-extensions=['{UUID}']\nwelcome-dialog-last-shown-version='99'\n"
                 "[org/gnome/desktop/interface]\nenable-animations=false\nenable-hot-corners=false\n")
     with open(home + "/system-bus.conf", "w") as f: f.write(SYSTEM_BUS)
-    with open(home + "/.local/bin/bloodshot", "w") as f: f.write('#!/bin/sh\necho "$@" >> "$HOME/commands"\n')
-    os.chmod(home + "/.local/bin/bloodshot", 0o755)
+    with open(home + "/.local/bin/hemoshot", "w") as f: f.write('#!/bin/sh\necho "$@" >> "$HOME/commands"\n')
+    os.chmod(home + "/.local/bin/hemoshot", 0o755)
     # The extension answers only a program with this name.
-    shutil.copy(os.path.join(ROOT, "build", "reel-probe"), home + "/bloodshot-recorder")
+    shutil.copy(os.path.join(ROOT, "build", "reel-probe"), home + "/hemoshot-recorder")
 
 
 def sandbox(home, name, more):
@@ -325,7 +325,7 @@ def outer(name):
         else: facts = f"pictures: {home}/menu-*.png"
     else:
         videos = os.listdir(home + "/Videos")
-        data = os.path.join(home, ".local/share/bloodshot/pointer")
+        data = os.path.join(home, ".local/share/hemoshot/pointer")
         tracks = os.listdir(data) if os.path.isdir(data) else []
         if len(videos) != 1: why.append(f"wrong files: {videos}")
         if "recorder exit 0" not in out or "Saved" not in out: why.append("no recording")
