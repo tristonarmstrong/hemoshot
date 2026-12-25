@@ -11,6 +11,10 @@
 - The pointer kept the resize shape inside our windows.
 - No pointer data for a window when another window had the same size, or when the portal did not tell the size. Now the extension uses the
   window of that size that was used last. Not done: the app does not tell the user when there is no pointer data.
+- The app stopped at the start with "Not enough memory left" when the programs of the user were at their memory limit.
+  Now it releases file cache first (`make_room` in `pkg/ui/linux/wgpu_linux.c`).
+- A recording stopped at once and saved nothing when the computer had no microphone (headset gone, internal microphone off).
+  Now it records without the microphone, and tells the user. Tests: `no-mic` and `no-mic-both` in `record_check.py`.
 - The frame rate choice is gone. A recording has 30 pictures a second. The export panel keeps its choice.
 
 ## Seen in tests
@@ -20,3 +24,5 @@
   but not tested under load.
 - On a busy computer, pointer clicks near a pause and the pause time can be a little wrong (`webm-sound-pauses`, `engine_pause`).
 - A Bluetooth microphone is not tested.
+- Two tests in `pkg/ui/linux_shell_tests.blood` fail because their C test programs do not compile: "a Wayland window the compositor stops
+  showing" and "present_scene enforces live_frame_limit". They also failed before the memory correction.

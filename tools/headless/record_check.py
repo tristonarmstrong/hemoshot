@@ -49,6 +49,9 @@ CASES = {
     "mic-chosen": ({"record_mic": True, "record_mic_device": "microphone"}, ["record"], ["rec 2.5", "stop"], 2.5),
     "mic-gone": ({"record_mic": True, "record_mic_device": "no-such-device"}, ["record"], ["rec 2.5", "stop"], 2.5),
     # The level meters run while the setup window is open, and end when the recording starts or the program dies.
+    # The computer has no microphone at all: the headset is gone, and the lid of the laptop is closed.
+    "no-mic": ({"record_mic": True, "record_mic_device": "no-such-device"}, ["record"], ["rec 2.5", "stop"], 2.5),
+    "no-mic-both": ({"record_mic": True, "record_system_audio": True, "record_mic_device": "no-such-device"}, ["record"], ["rec 2.5", "stop"], 2.5),
     "meters": ({"record_mic": True, "record_system_audio": True}, ["record"], ["rec 1", "discard"], 0),
     "meters-killed": ({"record_mic": True, "record_app": "Loud App", "record_system_audio": True}, ["record"], [], 0),
     # The saved answer of the trials names an encoder that cannot work. The software encoder takes over.
@@ -265,6 +268,7 @@ def outer(name):
     # This case reads the settings of the software encoder. The others use the encoder that works here.
     if name == "quality": env["HEMOSHOT_ENCODER"] = "software"
     if name.endswith("-sync"): make_flash(home + "/flash.mkv")
+    if name.startswith("no-mic"): env["MOCK_NO_MIC"] = "1"
     if name == "large": env["SIZE"] = "3024x1964"
     if name == "window": env["MOCK_WINDOW"] = home + "/choose"
     if name.startswith("top-bar"): env["MOCK_END_MS"] = "5500"
@@ -297,6 +301,7 @@ def outer(name):
     if name == "meters" and ("meters in setup 2" not in text or "meters while recording 0" not in text): why.append("wrong meters")
     if name == "meters-killed" and ("meters in setup 2" not in text or "meters after kill 0" not in text): why.append("a meter did not end")
     if name == "mic-gone" and "not connected" not in got.stderr: why.append("no word about the microphone")
+    if name.startswith("no-mic") and "No microphone is connected" not in got.stderr: why.append("no word about the microphone")
     if name == "mp4" and "Recording saved" not in got.stderr: why.append("no notification")
     if seconds == 0:
         if files: why.append(f"files are left: {files}")
@@ -318,6 +323,7 @@ def outer(name):
         if not seconds - 0.8 <= length <= seconds + 1.5: why.append(f"the length is not about {seconds} s")
         if frames < length * 24: why.append("too few frames")
         sound = bool(settings.get("record_system_audio") or settings.get("record_mic"))
+        if name == "no-mic": sound = False
         if bool(a) != sound: why.append("wrong sound tracks")
         if a:
             vol = subprocess.run(["ffmpeg", "-hide_banner", "-i", videos[0], "-vn", "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr

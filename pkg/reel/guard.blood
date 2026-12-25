@@ -23,12 +23,18 @@ fn silent_app(app: str) -> str { "$app does not play sound now. Start its sound 
 /// Sets the sound devices of `spec`. It fails when the chosen program plays no sound.
 /// `notes` gets a sentence when a device is not there.
 fn choose_sound(mut spec: desk.Recording, sound: SoundChoice, mut notes: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    let wants_mic = spec.mic && sound.mic != ""
+    let wants_mic = spec.mic
     let wants_app = spec.system_audio && sound.app != ""
     if !wants_mic && !wants_app { return }
     let found = desk.sound_devices()
     if wants_mic {
-        if found is .Some(d) && d.mic_label(sound.mic).is_none() {
+        if found is .Some(d) && d.mics.len() == 0 {
+            // GStreamer stops at once when it opens a microphone and there is none.
+            spec.mic = false
+            notes.push("No microphone is connected. The recording has no microphone sound.")
+        } else if sound.mic == "" {
+            // The default microphone.
+        } else if found is .Some(d) && d.mic_label(sound.mic).is_none() {
             notes.push("The chosen microphone is not connected. The recording has the default microphone.")
         } else {
             spec.mic_device = sound.mic.clone()
