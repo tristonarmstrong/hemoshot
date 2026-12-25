@@ -33,6 +33,8 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
@@ -306,6 +308,55 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
+// Reads the number in `dir`/`name`. False without the file, and for the word "max".
+static bool group_number(const char *dir, const char *name, uint64_t *out) {
+    char path[4352], text[32];
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0 || text[0] < '0' || text[0] > '9') return false;
+    text[n] = 0;
+    *out = strtoull(text, NULL, 10);
+    return true;
+}
+
+// Makes `need` bytes free below the memory limit of each control group of this process.
+// The Apple GPU driver does not wait for the kernel to drop file cache. In a group that is full of
+// cache, a GPU allocation fails, and wgpuSurfaceConfigure then stops the program.
+// It drops file cache first, and moves idle pages to swap only if that is not enough. It is best effort.
+static void make_room(uint64_t need) {
+    char line[4096], dir[4200];
+    FILE *f = fopen("/proc/self/cgroup", "re");
+    if (!f) return;
+    dir[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "0::/", 4) != 0) continue;
+        line[strcspn(line, "\n")] = 0;
+        snprintf(dir, sizeof dir, "/sys/fs/cgroup%s", line + 3);
+    }
+    fclose(f);
+    const size_t root = strlen("/sys/fs/cgroup");
+    while (strlen(dir) > root + 1) {
+        for (int pass = 0; pass < 2; pass++) {
+            uint64_t max, used;
+            if (!group_number(dir, "memory.max", &max) || !group_number(dir, "memory.current", &used)) break;
+            uint64_t want = need < max / 2 ? need : max / 2, room = max > used ? max - used : 0;
+            if (room >= want) break;
+            char path[4352], ask[64];
+            snprintf(path, sizeof path, "%s/memory.reclaim", dir);
+            int fd = open(path, O_WRONLY | O_CLOEXEC);
+            if (fd < 0) break;
+            int n = snprintf(ask, sizeof ask, "%llu%s", (unsigned long long)(want - room), pass == 0 ? " swappiness=0" : "");
+            ssize_t done = write(fd, ask, (size_t)n);
+            (void)done;
+            close(fd);
+        }
+        *strrchr(dir, '/') = 0;
+    }
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
@@ -325,6 +376,8 @@ static bool configure_targets(UiGpu *g) {
         return g->target_view != NULL;
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
+    // Four pictures of the window, and space for the images and the buffers.
+    make_room((uint64_t)pw * ph * 16u + (256uLL << 20));
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;

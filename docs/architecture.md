@@ -72,6 +72,8 @@ Rules:
 ## Changes in `pkg/ui`
 
 - `linux/wgpu_linux.c`: allow the Apple GPU driver, which reports itself as non-conformant.
+- `linux/wgpu_linux.c`: `make_room` releases file cache in a control group that is at its memory limit, before the window gets
+  its GPU memory. Without it, `wgpuSurfaceConfigure` stops the program with "Not enough memory left".
 - `package.blood`: find `wgpu-native` in `linux/third_party/lib`, and at run time in `lib/` beside the program.
 - `linux/wayland_linux.c`: bind `xdg-output`, so the display rects are correct with fractional scale and rotation.
   `WindowHost.window_display` fills all outputs if the slice has room. The output of the window is the first one.

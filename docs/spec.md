@@ -57,7 +57,7 @@ Scroll capture is done. The tray icon and the webcam picture are not: GNOME show
 | Clipboard | `wl-copy --type image/png` |
 | Hotkey | A GNOME custom shortcut that runs `hemoshot area` |
 
-`pkg/ui` is a local copy from Blood 0.0.19 with two changes. Blood blocks inline assembly in
+`pkg/ui` is a local copy from Blood 0.0.19 with changes (see `architecture.md`). Blood blocks inline assembly in
 external packages, so the released `ui` does not compile here. The Apple GPU driver also needs one `wgpu` flag.
 
 ## Risks
