@@ -1,0 +1,7 @@
+namespace desk
+
+test "the UI and capture agree on X11" {
+    assert uses_x11("", ":0")
+    assert !uses_x11("wayland-0", ":0")
+    assert !uses_x11("", "")
+}

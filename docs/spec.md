@@ -47,7 +47,8 @@ Scroll capture is done. The tray icon and the webcam picture are not: GNOME show
 
 | Part | Method |
 |---|---|
-| Capture | `org.freedesktop.portal.Screenshot` over D-Bus. It returns a file path to a PNG. |
+| Capture | `org.freedesktop.portal.Screenshot` over D-Bus. It returns a file path to a PNG. On X11, XCB reads the root window. |
+| Recording | `org.freedesktop.portal.ScreenCast` and PipeWire on Wayland; GStreamer `ximagesrc` on X11. |
 | D-Bus | A small Blood client on `std.os.unix_connect`. It has only the calls we need. |
 | Area select | A full-screen window shows the captured image. The user drags a rectangle on it. |
 | Editor window | `ui` and `ui.app` |

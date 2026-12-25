@@ -27,17 +27,22 @@ fn frame_size(node: u32) -> Option<(u32, u32)> needs { std.sys.Process } {
 }
 
 /// The command that writes the frames of the part `c` of a stream of the size `frame`.
-priv fn grab_command(node: u32, c: Crop, frame: (u32, u32), start: str) -> std.sys.Command {
+priv fn grab_command(node: u32, c: Crop, frame: (u32, u32), start: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("gst-launch-1.0")
-    let args: Vec<str> = [
-        "-q", "pipewiresrc", "path=$node", "do-timestamp=true",
-        // Send the last frame again while the screen does not change.
-        "keepalive-time=100",
+    let args: Vec<str> = ["-q"]
+    let head: Vec<str> = if desk.on_x11() {
+        desk.x11_source(false)
+    } else {
+        ["pipewiresrc", "path=$node", "do-timestamp=true", "keepalive-time=100"]
+    }
+    for a in head { args.push(a.clone()) }
+    let tail: Vec<str> = [
         "!", "videorate", "!", "video/x-raw,framerate=10/1",
         "!", "videocrop", "left=${c.x}", "top=${c.y}", "right=${frame.0 - c.x - c.w}", "bottom=${frame.1 - c.y - c.h}",
         "!", "videoconvert", "!", "video/x-raw,format=RGBA",
         "!", "multifilesink", "location=$start%08d.rgba", "max-files=8", "sync=false",
     ]
+    for a in tail { args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
     cmd
 }

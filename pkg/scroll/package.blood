@@ -8,7 +8,7 @@ Package {
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "image" }
         Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
-        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process], allow_ffi: true }
         Dep { name: "scroll.stitch" }
     ]
 }

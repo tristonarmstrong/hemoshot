@@ -14,6 +14,8 @@ namespace desk
 @derive(Eq) pub struct Recording {
     /// The PipeWire node that the ScreenCast portal gave.
     pub node: u32 = 0
+    /// Read the X11 root window with `ximagesrc` instead of the PipeWire node.
+    pub x11: bool = false
     pub area: Option<Area> = .None
     pub fps: u32 = 30
     pub format: VideoFormat = .Mp4
@@ -45,6 +47,12 @@ priv fn screen_source(node: u32) -> Vec<str> {
     // half of the gap with the next frame, so a change shows too early.
     // The clock of `pipewiresrc` stops each time that the stream pauses, and that also occurs at the start.
     ["pipewiresrc", "path=$node", "provide-clock=false", "do-timestamp=true", "keepalive-time=20"]
+}
+
+/// The GStreamer source that reads an X11 screen.
+pub fn x11_source(show_pointer: bool) -> Vec<str> {
+    let pointer = if show_pointer { "true" } else { "false" }
+    ["ximagesrc", "use-damage=false", "do-timestamp=true", "show-pointer=$pointer"]
 }
 
 /// The margins that `videocrop` removes. The result has an even width and height.
@@ -158,9 +166,10 @@ pub fn pipeline_argv(r: Recording, source: Vec<str>, audio_test: bool) -> Vec<st
     out
 }
 
-/// The command that records the PipeWire node.
+/// The command that records the PipeWire node or the X11 screen.
 pub fn record_argv(r: Recording) -> Vec<str> fails { Error } {
-    pipeline_argv(r, screen_source(r.node), false)?
+    let source = if r.x11 { x11_source(true) } else { screen_source(r.node) }
+    pipeline_argv(r, source, false)?
 }
 
 /// The source name of the system sound of the default output.

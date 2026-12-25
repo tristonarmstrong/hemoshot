@@ -4,4 +4,12 @@ Package {
     deps: [Dep { name: "image" }]
     caps: [.Fs, .Env, .Process]
     test_caps: [.Clock]
+    ffi: .Some { value: Ffi {
+        symbols: ["hemoshot_x11_*"]
+        linux: Link {
+            c_sources: ["c/x11.c"]
+            c_flags: ["-std=c23"]
+            libs: ["xcb"]
+        }
+    } }
 }

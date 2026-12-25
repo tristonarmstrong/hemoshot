@@ -46,7 +46,7 @@ priv fn remember(done: reel.Recorded, s: desk.Settings) needs { std.sys.Host } f
 }
 
 /// Opens the recorder. With an area, it records only that part of the screen.
-priv fn record(area: Option<reel.ScreenArea>) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
+priv fn record(area: Option<reel.ScreenArea>) needs { film.Loops, std.sys.Host, std.tasks.Tasks, desk.Xcb, ui.WindowHost } fails { base.Stop } {
     let s = base.load()
     let old = load_memory()
     let stem = desk.expand_template(s.name_template, desk.local_stamp() catch { e => fail base.Stop.Why(e.message()) })
@@ -96,7 +96,7 @@ priv fn restore_banners() needs { std.sys.Host } {
 }
 
 /// A `record` without an area stops the recording that runs, so that one shortcut starts and stops.
-priv fn answer(r: part.Request) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.WindowHost } fails { base.Stop } {
+priv fn answer(r: part.Request) needs { film.Loops, std.sys.Host, std.tasks.Tasks, desk.Xcb, ui.WindowHost } fails { base.Stop } {
     match r {
         .Record { area: .Some(a) } => record(.Some(reel.ScreenArea {
             x: a.x, y: a.y, w: a.w, h: a.h, image_w: a.image_w, image_h: a.image_h
@@ -124,7 +124,7 @@ priv fn video(file: str) needs { film.Loops, std.sys.Host, std.tasks.Tasks, ui.W
 }
 
 pub fn main() -> u8 {
-    provide { film.Loops, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { film.Loops, std.sys.Host, std.tasks.PoolTasks, desk.Xcb, ui.WindowHost } {
         let got = try part.parse_request(std.os.args())
         match got {
             .Ok(r) => {

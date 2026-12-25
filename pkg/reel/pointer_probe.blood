@@ -19,7 +19,7 @@ priv fn area_of(text: str, size: str) -> Option<reel.ScreenArea> {
 
 /// Runs the engine: FOLDER [mode=video|editable|none] [area=X,Y,W,H] [size=WxH] [window=1] [format=webm] [sound=1]
 /// [max=480] [software=1] [script=...]
-pub fn run(args: Vec<str>) needs { std.sys.Env, bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { bus.Error } {
+pub fn run(args: Vec<str>) needs { std.sys.Env, bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, desk.Xcb } fails { bus.Error } {
     let c = reel.Choices {
         window: flag(args, "window", "") == "1", system_audio: flag(args, "sound", "") == "1"
         format: if flag(args, "format", "") == "webm" { .Webm } else { .Mp4 }

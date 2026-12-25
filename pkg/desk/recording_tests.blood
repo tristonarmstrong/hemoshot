@@ -35,6 +35,15 @@ test "mono, one program and a hardware encoder in the pipeline" {
     assert !one.contains("pulsesrc") && one.contains("audiomixer")
 }
 
+test "X11 recording reads the root window with ximagesrc" {
+    let r = Recording { output: "a.mp4", x11: true, area: .Some(Area { x: 20, y: 10, w: 640, h: 480, source_w: 1920, source_h: 1080 }) }
+    let line = std.text.join(record_argv(r)?, " ")
+    assert line.contains("ximagesrc use-damage=false do-timestamp=true show-pointer=true")
+    assert !line.contains("pipewiresrc")
+    assert line.contains("videocrop left=20 top=10 right=1260 bottom=590")
+    assert x11_source(false).contains("show-pointer=false")
+}
+
 test "pw-dump gives the microphones and the programs" {
     let text = """
 [

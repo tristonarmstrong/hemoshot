@@ -1,0 +1,47 @@
+/// X11 capture and window selection through XCB. Used when the desktop session runs on X11.
+namespace desk
+
+/// Whether the UI opens an X11 window: no Wayland display name, and an X11 display name.
+pub fn uses_x11(wayland_display: str, display: str) -> bool {
+    wayland_display == "" && display != ""
+}
+
+pub fn on_x11() -> bool needs { std.sys.Env } {
+    uses_x11(std.sys.Env.var("WAYLAND_DISPLAY") ?? "", std.sys.Env.var("DISPLAY") ?? "")
+}
+
+/// The XCB functions of `c/x11.c`. A root provides them with `provide { desk.Xcb } { ... }`.
+pub shareable extern service Xcb {
+    fn screen(mut out: [u32]) -> i32 = "hemoshot_x11_screen"
+    fn screenshot(w: u32, h: u32, mut out: [u8]) -> i32 = "hemoshot_x11_screenshot"
+    fn pick_window(mut out: [i32]) -> i32 = "hemoshot_x11_pick_window"
+}
+
+/// The size of the X11 root window, in pixels.
+pub fn x11_screen_size() -> Option<(u32, u32)> needs { Xcb } {
+    let out: [u32; 2] = [0, 0]
+    if Xcb.screen(mut out) != 1 || out[0] == 0 || out[1] == 0 { return .None }
+    .Some((out[0], out[1]))
+}
+
+/// The whole X11 root window as straight RGBA.
+pub fn x11_screenshot() -> image.Image needs { Xcb } fails { Error } {
+    let .Some((w, h)) = x11_screen_size() else { fail .Failed { program: "X11", message: "cannot connect to the display" } }
+    let count = w.to_u64() * h.to_u64() * 4
+    if count > 1_000_000_000 { fail .Failed { program: "X11", message: "the screen is too large" } }
+    let px = std.Vec.zeroed_u8(count)
+    let code = Xcb.screenshot(w, h, mut px)
+    if code != 0 {
+        if code == -2 { fail .Failed { program: "X11", message: "the screen changed size while it was captured" } }
+        if code == -3 { fail .Failed { program: "X11", message: "the display uses an unsupported pixel format" } }
+        fail .Failed { program: "X11", message: "cannot capture the display" }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+/// Waits for a click on a window and gives its place in the root window: x, y, w, h.
+pub fn x11_pick_window() -> Option<(i32, i32, u32, u32)> needs { Xcb } {
+    let out: [i32; 4] = [0, 0, 0, 0]
+    if Xcb.pick_window(mut out) != 1 || out[2] <= 0 || out[3] <= 0 { return .None }
+    .Some((out[0], out[1], out[2].to_u32(), out[3].to_u32()))
+}

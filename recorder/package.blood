@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep { name: "base", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process] }
         Dep { name: "part", caps: [.Fs, .Process] }
-        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process], allow_ffi: true }
         Dep { name: "reel", caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Scheduler, .Random], allow_ffi: true }
         Dep { name: "film", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }

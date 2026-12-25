@@ -66,6 +66,7 @@ struct Plan {
     /// For tests: a file that takes the place of the free disk space.
     free_file: str = ""
     pointer: PointerPlan = PointerPlan {}
+    x11: bool = false
 }
 
 /// The files that the recorder keeps in the state folder.
@@ -107,7 +108,7 @@ priv fn next_order(orders: std.sync.Channel<Order>, c: Claim) -> Option<Order> n
 linear struct Job { conn: bus.Conn, plan: Plan }
 
 /// The worker: it makes one recording for each job, until the window closes the channel.
-fn serve(jobs: std.sync.Channel<Job>, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn serve(jobs: std.sync.Channel<Job>, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock, desk.Xcb } {
     loop {
         let got = try jobs.recv()
         match move got {
@@ -139,7 +140,7 @@ fn drop_jobs(move jobs: std.sync.Channel<Job>) needs { bus.Wire } {
 }
 
 /// Makes one recording and tells the window how it goes.
-priv fn run_take(move conn: bus.Conn, p: Plan, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn run_take(move conn: bus.Conn, p: Plan, rig: Rig, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock, desk.Xcb } {
     let got = try claim(p.control)
     let c = match move got {
         .Ok(c) => c
@@ -175,7 +176,7 @@ priv fn refusal(p: Plan) -> str needs { std.sys.Fs, std.sys.Process } {
     ""
 }
 
-priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> News needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> News needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock, desk.Xcb } {
     tell(news, .Asking, 0)
     let why = refusal(p)
     if why != "" {
@@ -183,11 +184,19 @@ priv fn with_cast(move conn: bus.Conn, p: Plan, rig: Rig, c: Claim, orders: std.
         return .Failed { why, token: p.token.clone() }
     }
     let window = p.choices.window && !(p.area.is_some() && p.choices.use_area)
-    let tap = PointerTap.open(mut conn, p.pointer)
-    let asked = try bus.cast_start_on(move conn, bus.CastOptions { monitors: !window, windows: window, cursor: !tap.hidden, restore_token: p.token.clone(), timeout_ms: DIALOG_MS })
-    let cast = match move asked {
-        .Ok(k) => k
-        .Err(e) => return .Failed { why: portal_words(e), token: p.token.clone() }
+    let tap = PointerTap.open(mut conn, if p.x11 { PointerPlan {} } else { p.pointer })
+    let cast = if p.x11 {
+        let .Some((w, h)) = desk.x11_screen_size() else {
+            bus.close(move conn)
+            return .Failed { why: "Cannot connect to the X11 display.", token: p.token.clone() }
+        }
+        bus.cast_local(move conn, bus.Stream { node: 0, size: .Some((w.to_i32(), h.to_i32())), position: .Some((0, 0)) })
+    } else {
+        let asked = try bus.cast_start_on(move conn, bus.CastOptions { monitors: !window, windows: window, cursor: !tap.hidden, restore_token: p.token.clone(), timeout_ms: DIALOG_MS })
+        match move asked {
+            .Ok(k) => k,
+            .Err(e) => return .Failed { why: portal_words(e), token: p.token.clone() },
+        }
     }
     // The old token does not work any more.
     let token = cast.restore_token.clone()
@@ -226,15 +235,39 @@ priv fn repair(mut spec: desk.Recording, p: Plan, segment_ms: u64, mut notes: Ve
 }
 
 /// The size of the picture that the video shows, in pixels. 1920x1080 when nothing tells it.
-priv fn picture_size(s: bus.Stream, area: Option<desk.Area>, rig: Rig) -> (u32, u32) needs { std.sys.Process } {
+priv fn picture_size(s: bus.Stream, area: Option<desk.Area>, rig: Rig, x11: bool) -> (u32, u32) needs { std.sys.Process } {
     if area is .Some(a) { return (a.w, a.h) }
+    if x11 {
+        let (w, h) = s.size ?? (0, 0)
+        if w > 0 && h > 0 { return (w.to_u32(), h.to_u32()) } else { return (1920, 1080) }
+    }
     if frame_size(s.node, rig) is .Some(size) { return size }
     let (w, h) = s.size ?? (0, 0)
     if w > 0 && h > 0 { (w.to_u32(), h.to_u32()) } else { (1920, 1080) }
 }
 
 /// The part of the stream that shows the area or the window. `.None` records the full stream.
-priv fn part_of_stream(cast: bus.Cast, p: Plan, rig: Rig) -> Option<desk.Area> needs { std.sys.Process } fails { Error } {
+priv fn part_of_stream(cast: bus.Cast, p: Plan, rig: Rig) -> Option<desk.Area> needs { std.sys.Process, desk.Xcb } fails { Error } {
+    if p.x11 {
+        let (w, h) = cast.stream.size ?? (0, 0)
+        let root_w = std.num.max(w, 0).to_u32()
+        let root_h = std.num.max(h, 0).to_u32()
+        if p.choices.use_area && p.area is .Some(a) {
+            let shape = StreamShape { x: .Some(0), y: .Some(0), w: root_w, h: root_h, frame_w: root_w, frame_h: root_h }
+            let .Some(area) = stream_area(a, shape) else { fail .Failed(WRONG_SCREEN) }
+            return .Some(area)
+        }
+        if p.choices.window {
+            let .Some((x, y, w, h)) = desk.x11_pick_window() else { fail .Failed("You did not choose a window.") }
+            let ux = std.num.max(x, 0).to_u32()
+            let uy = std.num.max(y, 0).to_u32()
+            if w == 0 || h == 0 || ux.to_u64() + w.to_u64() > root_w.to_u64() || uy.to_u64() + h.to_u64() > root_h.to_u64() {
+                fail .Failed("The window is not on the X11 screen.")
+            }
+            return .Some(desk.Area { x: ux, y: uy, w, h, source_w: root_w, source_h: root_h })
+        }
+        return .None
+    }
     if p.choices.use_area && p.area is .Some(a) { .Some(find_area(cast.stream, a, rig)?) }
     else if p.choices.window { find_window(cast.stream.node, rig) }
     else { .None }
@@ -243,7 +276,7 @@ priv fn part_of_stream(cast: bus.Cast, p: Plan, rig: Rig) -> Option<desk.Area> n
 /// Everything that the GStreamer command needs, without the output file.
 priv fn plan_video(cast: bus.Cast, area: Option<desk.Area>, size: (u32, u32), p: Plan, rig: Rig, mut notes: Vec<str>) -> desk.Recording needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let spec = desk.Recording {
-        node: cast.stream.node, area, format: p.choices.format,
+        node: cast.stream.node, x11: p.x11, area, format: p.choices.format,
         mic: p.choices.mic, system_audio: p.choices.system_audio, mono: p.choices.mono
     }
     if spec.system_audio && !rig.tones { spec.monitor = desk.default_monitor() }
@@ -260,10 +293,10 @@ priv fn plan_video(cast: bus.Cast, area: Option<desk.Area>, size: (u32, u32), p:
 }
 
 /// `.None` means that the user threw the recording away.
-priv fn session(mut cast: bus.Cast, mut tap: PointerTap, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn session(mut cast: bus.Cast, mut tap: PointerTap, p: Plan, rig: Rig, c: Claim, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> Option<Finished> needs { bus.Wire, std.sys.Fs, std.sys.Process, std.sys.Clock, desk.Xcb } fails { Error } {
     let notes: Vec<str> = []
     let area = part_of_stream(cast, p, rig)?
-    let size = picture_size(cast.stream, area, rig)
+    let size = picture_size(cast.stream, area, rig, p.x11)
     tap.begin(mut cast, area, p.choices.window && !(p.choices.use_area && p.area.is_some()), size)
     // The countdown runs while the rest is prepared. `Go` waits in the channel.
     tell(news, .Ready, 0)

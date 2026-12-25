@@ -12,7 +12,8 @@ priv fn open_job(s: RecorderState, o: RecordOptions) -> Job needs { bus.Sys } fa
         sound: s.sound.clone(), state_dir: o.state_dir.clone()
         software: (std.sys.Env.var("HEMOSHOT_ENCODER") ?? "") == "software"
         free_file: std.sys.Env.var("HEMOSHOT_FREE_FILE") ?? ""
-        pointer: pointer_plan(if c.apart { .Editable } else { .Video })
+        pointer: if desk.on_x11() { PointerPlan {} } else { pointer_plan(if c.apart { .Editable } else { .Video }) }
+        x11: desk.on_x11()
     }
     Job { conn: bus.connect()?, plan: move plan }
 }
@@ -39,7 +40,7 @@ priv fn withdraw(id: u32) needs { bus.Sys } {
 /// Run it on the main thread. When the user cancels or discards, the path in the result is empty.
 ///
 /// A signal such as SIGTERM stops and saves the recording.
-pub fn record(o: RecordOptions) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+pub fn record(o: RecordOptions) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, desk.Xcb, ui.WindowHost } fails { Error } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     drive_recorder(mut r, o, Rig {}, false) { _r, _s => {} }?
@@ -47,9 +48,9 @@ pub fn record(o: RecordOptions) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys
 
 /// The loop behind `record`. `watch` runs after each turn, so that a test can press buttons and save pictures.
 @inline
-fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, headless: bool, watch: |mut ui.app.Runner<Win, Msg>, RecorderState| -> ()) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, ui.WindowHost } fails { Error } {
+fn drive_recorder(mut r: ui.app.Runner<Win, Msg>, o: RecordOptions, rig: Rig, headless: bool, watch: |mut ui.app.Runner<Win, Msg>, RecorderState| -> ()) -> Recorded needs { bus.Sys, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, desk.Xcb, ui.WindowHost } fails { Error } {
     if o.folder == "" { fail .Failed("there is no folder for the recording") }
-    let s = RecorderState { choices: o.choices, sound: o.sound.clone(), area: o.area, token: o.restore_token.clone(), controlled: control_dir().is_some() }
+    let s = RecorderState { choices: o.choices, sound: o.sound.clone(), area: o.area, token: if desk.on_x11() { "" } else { o.restore_token.clone() }, controlled: control_dir().is_some() }
     s.refresh = !o.start_now
     let mic_meter = Meter {}
     let system_meter = Meter {}
@@ -187,15 +188,16 @@ priv fn caught(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     try { std.sys.Signals.try_recv(w)?.is_some() } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn declare_windows(s: RecorderState, mut sh: ui.app.Shell<Win, Msg>) {
+priv fn declare_windows(s: RecorderState, mut sh: ui.app.Shell<Win, Msg>) needs { std.sys.Env } {
     let before = s.phase == .Setup || s.phase == .Asking || s.phase == .Leaving
     if before {
+        let picking = s.phase == .Asking && s.source() == .Window && desk.on_x11()
         sh.window_with(.Setup, "Record", ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size { w: SETUP_W, h: SETUP_H }
                 min: .Some(ui.app.Size { w: SETUP_W, h: SETUP_H })
                 close: .Ask
-                visible: s.phase != .Leaving
+                visible: s.phase != .Leaving && !picking
             }
             capacity: 1024
         })
