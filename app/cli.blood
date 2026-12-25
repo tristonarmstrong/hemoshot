@@ -9,7 +9,7 @@ hemoshot: screenshots, annotation, and screen recording
   hemoshot screen [--delay N]    capture all monitors
   hemoshot area [--delay N]      select an area
   hemoshot scroll                select an area, scroll it, and get one tall picture
-  hemoshot window                select a window in the desktop dialog
+  hemoshot window                select a window
   hemoshot edit [FILE]           open the image editor
   hemoshot record [stop|pause|restart|discard]
   hemoshot video [FILE]          open the video editor

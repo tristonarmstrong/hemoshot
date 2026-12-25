@@ -34,7 +34,7 @@ in `tools/stage` and in `workspace.blood`. The workspace at the root has all pac
 | `pkg/paint` | CPU renderer: scene + image -> image. FreeType text through a small C file | `mark`, `image` |
 | `pkg/pick` | Area selection window: `pick.area(image, options)` | `mark`, `image`, `ui`, `ui.app` |
 | `pkg/bus` | D-Bus client, portal Screenshot and ScreenCast, and the calls to our GNOME extension | std |
-| `pkg/desk` | Settings, file names, history, clipboard, OCR, QR, hotkeys, upload, ffmpeg and GStreamer commands | std, `image` |
+| `pkg/desk` | Settings, file names, history, clipboard, OCR, QR, hotkeys, upload, X11 capture, ffmpeg and GStreamer commands | std, `image`, `xcb` (Linux) |
 | `pkg/base` | Messages, settings, exit status and state files for both programs | `bus`, `desk` |
 | `pkg/part` | The contract and the adapter between the parts | std |
 | `pkg/scroll` | Scroll capture | `bus`, `desk`, `image`, `ui` |

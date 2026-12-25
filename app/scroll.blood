@@ -12,7 +12,7 @@ priv fn scroll_memory() -> ScrollMemory needs { std.sys.Host } {
     }
 }
 
-priv fn scroll_area(area: scroll.ScreenArea, s: desk.Settings) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+priv fn scroll_area(area: scroll.ScreenArea, s: desk.Settings) needs { std.sys.Host, desk.Xcb, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
     let memory = scroll_memory()
     let got = scroll.capture(scroll.Options { area, restore_token: memory.token.clone() }) { => false }
     memory.token = got.restore_token.clone()

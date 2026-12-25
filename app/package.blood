@@ -7,7 +7,7 @@ Package {
     caps: [.Net, .Env, .Clock, .Stdio, .Fs, .Process, .Tty, .Random]
     deps: [
         Dep { name: "bus", caps: [.Net, .Env, .Clock, .Stdio] }
-        Dep { name: "desk", caps: [.Fs, .Env, .Process] }
+        Dep { name: "desk", caps: [.Fs, .Env, .Process], allow_ffi: true }
         Dep { name: "image" }
         Dep { name: "mark" }
         Dep { name: "pick", caps: [.Env, .Fs, .Stdio], allow_ffi: true }

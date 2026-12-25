@@ -44,11 +44,22 @@ priv fn portal_words(e: bus.Error) -> str {
 /// Enter or the Done button ends it. Escape, the Cancel button, a closed window and the signals
 /// SIGINT, SIGTERM and SIGHUP cancel it. `stop` runs on each turn. When it gives true, the capture
 /// ends as with Done.
-pub fn capture(o: Options, stop: || -> bool) -> Captured needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, ui.WindowHost } {
-    let asked = try bus.cast_start(bus.CastOptions { monitors: true, windows: false, cursor: false, restore_token: o.restore_token.clone(), timeout_ms: DIALOG_MS })
-    let cast = match move asked {
-        .Ok(k) => k
-        .Err(e) => return Captured { picture: .None, restore_token: o.restore_token.clone(), problem: portal_words(e) }
+pub fn capture(o: Options, stop: || -> bool) -> Captured needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, ui.WindowHost, desk.Xcb } {
+    let cast = if desk.on_x11() {
+        let .Some((w, h)) = desk.x11_screen_size() else {
+            return Captured { picture: .None, restore_token: "", problem: "Cannot connect to the X11 display." }
+        }
+        let linked = try bus.connect()
+        match move linked {
+            .Ok(c) => bus.cast_local(move c, bus.Stream { node: 0, size: .Some((w.to_i32(), h.to_i32())), position: .Some((0, 0)) }),
+            .Err(e) => return Captured { picture: .None, restore_token: o.restore_token.clone(), problem: portal_words(e) },
+        }
+    } else {
+        let asked = try bus.cast_start(bus.CastOptions { monitors: true, windows: false, cursor: false, restore_token: o.restore_token.clone(), timeout_ms: DIALOG_MS })
+        match move asked {
+            .Ok(k) => k,
+            .Err(e) => return Captured { picture: .None, restore_token: o.restore_token.clone(), problem: portal_words(e) }
+        }
     }
     // The old token does not work any more.
     let out = Captured { picture: .None, restore_token: cast.restore_token.clone() }
@@ -69,7 +80,7 @@ priv fn with_cast(mut cast: bus.Cast, o: Options, stop: || -> bool) -> (Option<i
     let stream = cast.stream
     let (w, h) = stream.size ?? (0, 0)
     let shape = Shape { w: std.num.max(w, 0).to_u32(), h: std.num.max(h, 0).to_u32() }
-    let frame = frame_size(stream.node) ?? (shape.w, shape.h)
+    let frame = if desk.on_x11() { (shape.w, shape.h) } else { frame_size(stream.node) ?? (shape.w, shape.h) }
     shape.frame_w = frame.0
     shape.frame_h = frame.1
     if stream.position is .Some(at) {

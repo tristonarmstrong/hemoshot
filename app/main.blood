@@ -21,8 +21,15 @@ pub fn portal_message(e: bus.Error) -> str {
     }
 }
 
-/// Takes one picture through the portal and deletes the portal's own file.
-priv fn grab(interactive: bool) -> image.Image needs { std.sys.Host } fails { base.Stop } {
+/// Takes one picture of the screen, or of a clicked window on X11.
+priv fn grab(interactive: bool) -> image.Image needs { std.sys.Host, desk.Xcb } fails { base.Stop } {
+    if desk.on_x11() {
+        if !interactive { return desk.x11_screenshot() catch { e => fail base.Stop.Why(e.message()) } }
+        let .Some((x, y, w, h)) = desk.x11_pick_window() else { fail base.Stop.Cancelled }
+        if w == 0 || h == 0 { fail base.Stop.Why("the window has no picture") }
+        let full = desk.x11_screenshot() catch { e => fail base.Stop.Why(e.message()) }
+        return cut(full, mark.Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() })
+    }
     let path = bus.screenshot(interactive) catch { e => fail from_portal(e) }
     let shot = desk.load_image(path) catch { e => fail base.Stop.Why(e.message()) }
     let _ = try std.sys.Fs.remove(path)
@@ -40,7 +47,7 @@ priv fn store(shot: image.Image, s: desk.Settings) -> str needs { std.sys.Host }
     desk.save_image(shot, desk.save_folder(s), stem, s.format, s.jpeg_quality)?
 }
 
-priv fn screen(delay: Option<u32>, interactive: bool) needs { std.sys.Host, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+priv fn screen(delay: Option<u32>, interactive: bool) needs { std.sys.Host, desk.Xcb, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
     let s = base.load()
     if !interactive { hold(delay ?? s.delay_seconds) }
     after_capture(grab(interactive)?, s)?
@@ -104,7 +111,7 @@ priv fn plain(got: Result<(), desk.Error>) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     let recorder = provide { std.sys.Host } { recorder_path() }
-    provide { std.sys.Host, part.Program(recorder), ui.WindowHost, paint.Glyphs } {
+    provide { std.sys.Host, part.Program(recorder), desk.Xcb, ui.WindowHost, paint.Glyphs } {
         match parse(std.os.args()) {
             .Screen { delay } => base.finish(try screen(delay, false))
             .Area { delay } => base.finish(try area(delay, .Copy))

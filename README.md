@@ -4,11 +4,11 @@
 
 <h1>hemoshot</h1>
 
-<p>Screenshots, annotation and screen recording for GNOME on Wayland.</p>
+<p>Screenshots, annotation and screen recording for GNOME on Wayland and X11.</p>
 
 <p>
   <a href="#quick-start"><img src="https://img.shields.io/badge/platform-Linux-333333?style=flat-square" alt="Platform: Linux"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/desktop-GNOME%20Wayland-4a86cf?style=flat-square" alt="Desktop: GNOME on Wayland"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/desktop-GNOME%20Wayland%20%2F%20X11-4a86cf?style=flat-square" alt="Desktop: GNOME on Wayland and X11"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Blood%200.0.19-b3261e?style=flat-square" alt="Built with Blood 0.0.19"></a>
 </p>
 
@@ -27,7 +27,7 @@
 ## About
 
 hemoshot takes screenshots, adds annotations to them, records the screen and edits the recordings.
-It is for people who use GNOME on Wayland.
+It is for people who use GNOME on Wayland or X11.
 It is written in [Blood](https://github.com/anomalyco/blood).
 It is light and easy to compile: no Rust, Qt, GTK or CMake.
 
@@ -99,7 +99,7 @@ You can change the shortcuts in the settings.
 | `hemoshot area [--delay N]` | Select an area. Then copy, save, edit, read the text, record or scroll. |
 | `hemoshot screen [--delay N]` | Capture all monitors |
 | `hemoshot scroll` | Select an area, scroll it and get one tall picture |
-| `hemoshot window` | Select a window in the desktop dialog |
+| `hemoshot window` | Select a window (click it on X11; right-click cancels) |
 | `hemoshot edit [FILE]` | Annotate a picture or open a project |
 | `hemoshot record` | Record. A second `record` stops the recording. |
 | `hemoshot record stop\|pause\|restart\|discard` | Control the recording |
@@ -132,13 +132,20 @@ hemoshot starts these programs when you use the function:
 
 | Function | Program |
 |---|---|
-| Clipboard | `wl-copy` |
-| Recording | `gst-launch-1.0` with the PipeWire, openh264 and libav plugins |
+| Clipboard | `wl-copy`, or `xclip` on X11 |
+| Recording | `gst-launch-1.0` with the PipeWire (Wayland) or ximagesrc (X11), openh264 and libav plugins |
 | Sound devices and level meters | `pw-dump`, `pw-cli`, `setpriv`, and the GStreamer PulseAudio and level plugins |
 | Do not disturb | `gsettings` |
 | Video editor | `ffmpeg`, `ffprobe`, `ffplay` |
 | Text recognition | `tesseract` and its language data |
 | Upload | `curl` |
+
+### X11
+
+On an X11 session (`DISPLAY` set and no `WAYLAND_DISPLAY`), hemoshot uses X11 directly instead of desktop portals:
+XCB for screenshots and window choice, and GStreamer `ximagesrc` for recordings and scroll capture.
+To pick a window, click it; right-click cancels. The clipboard uses `xclip` when it is installed.
+The GNOME shortcuts still use `gsettings`; on another X11 desktop, start the commands from your shortcut tool.
 
 ### Remove
 
@@ -210,7 +217,7 @@ hemoshot takes the window of that size that you used last.
 - There is no webcam picture.
 - Scroll capture goes down only. Move its small window out of the area before you scroll.
 - The extension supports only GNOME Shell 51. It does not work at the lock screen.
-- X11 is not tested.
+- On X11 the editable pointer data and top bar menu of the extension are not available; the pointer stays in the recorded picture.
 - We ran the build only on aarch64. `build.sh` also accepts x86_64.
 
 ## Contributing

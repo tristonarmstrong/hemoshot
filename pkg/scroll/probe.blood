@@ -67,7 +67,7 @@ pub fn main() -> u8 needs { bus.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, s
     let area = scroll.ScreenArea { x: number(args, 2), y: number(args, 3), w: number(args, 4), h: number(args, 5), image_w: number(args, 6), image_h: number(args, 7) }
     // A file with this name ends the capture, for a test of `stop`.
     let flag = "${args[1]}.stop"
-    let got = provide { ui.WindowHost } {
+    let got = provide { ui.WindowHost, desk.Xcb } {
         scroll.capture(scroll.Options { area }) { => std.sys.Fs.exists(flag) catch { std.sys.IoError { .. } => false } }
     }
     let scroll.Captured { picture, restore_token, problem } = move got

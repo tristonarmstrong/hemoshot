@@ -234,13 +234,13 @@ const SETUP_H: f32 = 600.0
 const BAR_W: f32 = 376.0
 const BAR_H: f32 = 84.0
 
-fn draw_recorder(id: Win, s: RecorderState, mut v: ui.View<Msg>) {
+fn draw_recorder(id: Win, s: RecorderState, mut v: ui.View<Msg>) needs { std.sys.Env } {
     let ground = v.style(paint_box(CHROME, 1.0))
     v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
             if id == .Setup { setup(s, mut v) } else { bar(s, mut v) }
         }
-        if id == .Setup && s.phase == .Asking { waiting(mut v) }
+        if id == .Setup && s.phase == .Asking { waiting(s, mut v) }
         if id == .Setup && s.list is .Some(list) { sound_list(s, list, mut v) }
     }
     if id == .Setup {
@@ -274,7 +274,7 @@ priv fn line(mut v: ui.View<Msg>, name: str, body: |mut ui.View<Msg>| -> ()) {
     }
 }
 
-priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
+priv fn setup(s: RecorderState, mut v: ui.View<Msg>) needs { std.sys.Env } {
     let c = s.choices
     v.col("setup", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 20.0 } }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center }) { mut v =>
@@ -320,7 +320,7 @@ priv fn setup(s: RecorderState, mut v: ui.View<Msg>) {
 }
 
 /// An error, or a word about the saved screen.
-priv fn note(s: RecorderState, mut v: ui.View<Msg>) {
+priv fn note(s: RecorderState, mut v: ui.View<Msg>) needs { std.sys.Env } {
     v.row("note", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
         let problem = if s.message != "" { s.message.clone() } else { sound_warning(s) }
         if problem != "" {
@@ -332,7 +332,18 @@ priv fn note(s: RecorderState, mut v: ui.View<Msg>) {
             v.space()
             button(mut v, "forget", "Choose another", Look { w: 104.0, h: 22.0 }, Msg.ForgetScreen) { mut v => write(mut v, "name", "Choose another", words(INK, 12.0, ui.FACE_MEDIUM)) }
         } else {
-            write(mut v, "ask", if s.source() == .Window { "The desktop asks which window to record." } else { "The desktop asks which screen to record." }, words(FAINT, 12.0, ui.FACE_REGULAR))
+            let ask = if desk.on_x11() {
+                match s.source() {
+                    .Window => "When you record, click the window to record."
+                    .Area => "Records the chosen area."
+                    .Screen => "Records the whole X11 screen."
+                }
+            } else if s.source() == .Window {
+                "The desktop asks which window to record."
+            } else {
+                "The desktop asks which screen to record."
+            }
+            write(mut v, "ask", ask, words(FAINT, 12.0, ui.FACE_REGULAR))
         }
     }
 }
@@ -351,7 +362,7 @@ priv fn source_card(s: RecorderState, mut v: ui.View<Msg>, source: Source, name:
     }
 }
 
-priv fn waiting(mut v: ui.View<Msg>) {
+priv fn waiting(s: RecorderState, mut v: ui.View<Msg>) needs { std.sys.Env } {
     over(mut v, "waiting", true, 0.6) { mut v =>
         // This layer blocks the keys of the window, so it has its own.
         v.key(.Escape, ui.Mods {}, Msg.Cancel)
@@ -360,7 +371,16 @@ priv fn waiting(mut v: ui.View<Msg>) {
             v.col("card", ui.Box { w: .Fixed(280.0), h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.all(20.0), style: card }) { mut v =>
                 icon(mut v, "icon", .Screen, rgb(INK, 1.0))
                 write(mut v, "title", "Choose what to record", words(INK, 15.0, ui.FACE_SEMIBOLD))
-                write(mut v, "more", "The desktop shows its own dialog.", words(SOFT, 13.0, ui.FACE_REGULAR))
+                let more = if desk.on_x11() {
+                    if s.source() == .Window {
+                        "Click the window to record. Right-click cancels."
+                    } else {
+                        "The recording starts now."
+                    }
+                } else {
+                    "The desktop shows its own dialog."
+                }
+                write(mut v, "more", more, words(SOFT, 13.0, ui.FACE_REGULAR))
                 v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
                 word_button(mut v, "stop", "Cancel", .None, Look { w: 84.0, h: 32.0, kind: .Plain }, Msg.Cancel)
             }

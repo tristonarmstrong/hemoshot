@@ -129,6 +129,7 @@ pub struct Stream {
 pub linear struct Cast {
     priv conn: Conn
     priv session: str
+    priv local: bool
     pub stream: Stream
     /// Save this token for the next `cast_start`. Each token works once. It can be empty.
     pub restore_token: str
@@ -147,7 +148,7 @@ pub fn cast_start_on(move c: Conn, source: CastOptions) -> Cast needs { Wire } f
     }
     let got = try c.open_cast(source, deadline_in(source.timeout_ms))
     match move got {
-        .Ok((session, stream, restore_token)) => Cast { conn: move c, session, stream, restore_token },
+        .Ok((session, stream, restore_token)) => Cast { conn: move c, session, local: false, stream, restore_token },
         .Err(e) => {
             // The portal ends the session when its owner leaves the bus.
             close(move c)
@@ -185,6 +186,11 @@ priv fn Conn.open_cast(mut c: Conn, source: CastOptions, deadline: u64) -> (str,
     (session, stream, restore)
 }
 
+/// A cast that does not use the portal, such as an X11 screen. It has the same stream shape as a portal cast.
+pub fn cast_local(move c: Conn, stream: Stream) -> Cast {
+    Cast { conn: move c, session: "", local: true, stream, restore_token: "" }
+}
+
 /// Reads the first item of `streams`, which has the type `a(ua{sv})`.
 priv fn first_stream(started: Value) -> Stream fails { Error } {
     if started.lookup("streams") is .Some(.List { items, .. }) && items.len() > 0 && items[0] is .Struct(parts) {
@@ -202,6 +208,7 @@ priv fn pair_of(v: Option<Value>) -> Option<(i32, i32)> {
 /// Whether the desktop ended the cast, for example with its own stop button.
 /// It returns at once. Call it from time to time while you record.
 pub fn Cast.has_ended(mut k: Cast) -> bool needs { Wire } {
+    if k.local { return false }
     let want = Want { path: k.session.clone(), iface: SESSION.clone(), member: "Closed" }
     let got = try k.conn.wait_signal(want, 1)
     match got { .Ok(_) => true, .Err(e) => !(e is .Timeout) }
@@ -209,8 +216,8 @@ pub fn Cast.has_ended(mut k: Cast) -> bool needs { Wire } {
 
 /// Ends the cast and closes its connection.
 pub fn cast_stop(move k: Cast) needs { Wire } {
-    let Cast { conn, session, .. } = move k
-    let _ = (try conn.call(portal_object(session, SESSION), "Close", [], 2000)).ok()
+    let Cast { conn, session, local, .. } = move k
+    if !local { let _ = (try conn.call(portal_object(session, SESSION), "Close", [], 2000)).ok() }
     close(move conn)
 }
 

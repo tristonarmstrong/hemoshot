@@ -14,7 +14,7 @@ pub fn cut(img: image.Image, r: mark.Rect) -> image.Image {
 }
 
 /// `accept` is the action of Enter.
-priv fn area(delay: Option<u32>, accept: pick.Action) needs { std.sys.Host, part.Recorder, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
+priv fn area(delay: Option<u32>, accept: pick.Action) needs { std.sys.Host, part.Recorder, desk.Xcb, ui.WindowHost, paint.Glyphs } fails { base.Stop } {
     let s = base.load()
     hold(delay ?? s.delay_seconds)
     let full = grab(false)?
